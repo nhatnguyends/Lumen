@@ -728,6 +728,12 @@ impl Image {
         Some((pad, Self::from_rgba(width, height, pixels)?))
     }
     pub fn resized(&self, size: u32) -> Option<Self> {
+        if size == 0 {
+            return None;
+        }
+        if self.width == size && self.height == size {
+            return Self::from_bgra(size, size, self._pixels.as_ref()?.clone());
+        }
         let source =
             image::RgbaImage::from_raw(self.width, self.height, self._pixels.as_ref()?.clone())?;
         let mut pixels =
@@ -778,6 +784,35 @@ impl Image {
             result.refresh_tint();
             Some(result)
         }
+    }
+    pub fn downsample_2x(&self) -> Option<Self> {
+        let pixels = self._pixels.as_ref()?;
+        if self.width < 2 || self.height < 2 || self.width % 2 != 0 || self.height % 2 != 0 {
+            return None;
+        }
+        let in_w = self.width as usize;
+        let out_w = in_w / 2;
+        let out_h = (self.height / 2) as usize;
+        let mut out = vec![0u8; out_w * out_h * 4];
+        for y in 0..out_h {
+            let row0 = (y * 2) * in_w * 4;
+            let row1 = (y * 2 + 1) * in_w * 4;
+            let dst_row = y * out_w * 4;
+            for x in 0..out_w {
+                let s0 = row0 + x * 8;
+                let s1 = row1 + x * 8;
+                let d = dst_row + x * 4;
+                for c in 0..4 {
+                    out[d + c] = ((pixels[s0 + c] as u32
+                        + pixels[s0 + 4 + c] as u32
+                        + pixels[s1 + c] as u32
+                        + pixels[s1 + 4 + c] as u32
+                        + 2)
+                        >> 2) as u8;
+                }
+            }
+        }
+        Self::from_bgra(out_w as u32, out_h as u32, out)
     }
 }
 impl Drop for Image {
@@ -1055,6 +1090,39 @@ impl Batch {
                 GdiFlush();
             }
             target.draw(
+                pixels,
+                [image.width as usize, image.height as usize],
+                r_px,
+                [cx_px, cy_px, scale, 0.],
+                1.,
+                image.tint,
+            );
+        }
+        true
+    }
+    pub fn blit_scaled_smooth(
+        &self,
+        image: &Image,
+        r: [f32; 4],
+        center: [f32; 2],
+        scale: f32,
+    ) -> bool {
+        let (Some(target), Some(pixels)) = (self.target, image._pixels.as_ref()) else {
+            return false;
+        };
+        let _cost = Cost::new(2);
+        let dpi = self.scale;
+        let r_px = r.map(|v| v * dpi);
+        let cx_px = center[0] * dpi;
+        let cy_px = center[1] * dpi;
+        unsafe {
+            if BATCH_DIRTY.with(|d| d.replace(false)) {
+                if let Some((_, g)) = ACTIVE_BATCH.with(|a| a.get()).filter(|(_, g)| *g != 0) {
+                    GdipFlush(g as Ptr, 1);
+                }
+                GdiFlush();
+            }
+            target.draw_area(
                 pixels,
                 [image.width as usize, image.height as usize],
                 r_px,
@@ -1841,13 +1909,16 @@ impl Canvas {
         icon_size: f32,
         dpi: f32,
     ) -> Option<(f32, Image)> {
+        let icon_px = icon.pixel_size()[0].max(1) as f32;
+        let slot_px = (icon_size * dpi).round().max(1.);
+        let slot_dip = slot_px / dpi;
         let mut margin = 7f32;
         if let Some((p, _)) = icon_shadow {
-            let spread = p as f32 / (icon_size * dpi * 1.12).ceil() * icon_size;
+            let spread = p as f32 / icon_px * slot_dip;
             margin = margin
                 .max(spread - 8. - 1.2)
-                .max(spread - (size[0] - icon_size) * 0.5 + 0.65)
-                .max(8. + icon_size + spread + 1.2 - size[1])
+                .max(spread - (size[0] - slot_dip) * 0.5 + 0.65)
+                .max(8. + slot_dip + spread + 1.2 - size[1])
                 + 2.;
         }
         let pad_px = (margin * dpi).ceil() as u32;
@@ -1857,26 +1928,31 @@ impl Canvas {
         let mut image = Image::from_rgba(width, height, vec![0; (width * height * 4) as usize])?;
         unsafe {
             let canvas = Canvas::on_image(&image, dpi)?;
-            let x = pad + size[0] * 0.5 - icon_size * 0.5;
-            let y = pad + 8.;
+            let x = ((pad + size[0] * 0.5) * dpi - slot_px * 0.5).round() / dpi;
+            let y = ((pad + 8.) * dpi).round() / dpi;
             if let Some((p, shadow)) = icon_shadow {
-                let px = (icon_size * dpi * 1.12).ceil();
-                let spread = p as f32 / px * icon_size;
+                let spread = p as f32 / icon_px * slot_dip;
                 canvas.image(
                     shadow,
                     [
                         x - spread + 0.65,
                         y - spread + 1.2,
-                        x + icon_size + spread + 0.65,
-                        y + icon_size + spread + 1.2,
+                        x + slot_dip + spread + 0.65,
+                        y + slot_dip + spread + 1.2,
                     ],
                 );
             }
-            canvas.image(icon, [x, y, x + icon_size, y + icon_size]);
+            canvas.image(icon, [x, y, x + slot_dip, y + slot_dip]);
             if let Some((label, shadow)) = label {
                 let y = pad + icon_size + 14.;
                 let rect = label_rect(label, pad + size[0] * 0.5, y, dpi, true);
-                let clip = label_clip(size[0] - 6., pad + size[0] * 0.5, y, dpi, true);
+                let clip = label_clip(
+                    (size[0] - 6.).max(label.pixel_size()[0] as f32 / dpi),
+                    pad + size[0] * 0.5,
+                    y,
+                    dpi,
+                    true,
+                );
                 if let Some((p, shadow)) = shadow {
                     let spread = p as f32 / dpi;
                     canvas.clipped_image(
@@ -1901,9 +1977,271 @@ impl Canvas {
         image.refresh_tint();
         Some((pad, image))
     }
+    fn label_d2d_style(
+        font_size: f32,
+        dpi: f32,
+        trim_ellipsis: bool,
+    ) -> crate::d2d::TextStyle<'static> {
+        crate::d2d::TextStyle {
+            font_family: "Segoe UI Variable Text",
+            size: font_size * dpi,
+            weight: 700,
+            italic: false,
+            align: crate::d2d::TextAlign::Center,
+            valign: crate::d2d::ParagraphAlign::Center,
+            wrap: crate::d2d::WordWrap::NoWrap,
+            trim_ellipsis,
+        }
+    }
+    pub fn fit_label(text: &str, width: f32, height: f32, font_size: f32, dpi: f32) -> String {
+        if text.is_empty()
+            || !width.is_finite()
+            || width <= 0.
+            || !height.is_finite()
+            || height <= 0.
+            || !font_size.is_finite()
+            || font_size <= 0.
+            || !dpi.is_finite()
+            || dpi <= 0.
+        {
+            return text.to_owned();
+        }
+        let width_px = (width * dpi).round().max(1.);
+        let height_px = (height * dpi).round().max(1.);
+        let dw_style = Self::label_d2d_style(font_size, dpi, false);
+        if let Some(full_m) = crate::d2d::measure_text(text, &dw_style, 100_000.0, height_px) {
+            if full_m.width <= width_px {
+                return text.to_owned();
+            }
+            let mut ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            ends.push(text.len());
+            let mut lo = 1usize;
+            let mut hi = ends.len().saturating_sub(2);
+            let mut best = 0usize;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = format!("{}...", &text[..ends[mid]]);
+                if crate::d2d::measure_text(&candidate, &dw_style, 100_000.0, height_px)
+                    .is_some_and(|m| m.width <= width_px)
+                {
+                    best = mid;
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            return if best == 0 {
+                "...".to_owned()
+            } else {
+                format!("{}...", text[..ends[best]].trim_end())
+            };
+        }
+        let Some(scratch) = Image::from_rgba(1, 1, vec![0; 4]) else {
+            return text.to_owned();
+        };
+        unsafe {
+            let Some(canvas) = Self::on_image(&scratch, dpi) else {
+                return text.to_owned();
+            };
+            GdipSetTextRenderingHint(canvas.g, 3);
+            GdipSetPixelOffsetMode(canvas.g, 3);
+            let font = font_at(font_size * dpi, 700);
+            let mut format = null_mut();
+            GdipCreateStringFormat(0x1000, 0, &mut format);
+            if format.is_null() {
+                return text.to_owned();
+            }
+            GdipSetStringFormatAlign(format, 1);
+            GdipSetStringFormatLineAlign(format, 1);
+            GdipSetStringFormatTrimming(format, 3);
+            let layout = Rect {
+                x: 0.,
+                y: 0.,
+                w: width_px,
+                h: height_px,
+            };
+            let fits = |s: &str| -> bool {
+                let mut bounds = Rect {
+                    x: 0.,
+                    y: 0.,
+                    w: 0.,
+                    h: 0.,
+                };
+                let mut chars_fitted = 0i32;
+                let mut lines_filled = 0i32;
+                let wtext = wide(s);
+                let utf16_len = wtext.len() as i32 - 1;
+                let res = GdipMeasureString(
+                    canvas.g,
+                    wtext.as_ptr(),
+                    utf16_len,
+                    font,
+                    &layout,
+                    format,
+                    &mut bounds,
+                    &mut chars_fitted,
+                    &mut lines_filled,
+                );
+                res == 0
+                    && chars_fitted == utf16_len
+                    && lines_filled == 1
+                    && bounds.w <= width_px
+            };
+            let result = if fits(text) {
+                text.to_owned()
+            } else {
+                let mut ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+                ends.push(text.len());
+                let mut lo = 1usize;
+                let mut hi = ends.len().saturating_sub(2);
+                let mut best = 0usize;
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let candidate = format!("{}...", &text[..ends[mid]]);
+                    if fits(&candidate) {
+                        best = mid;
+                        lo = mid + 1;
+                    } else if mid == 0 {
+                        break;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if best == 0 {
+                    "...".to_owned()
+                } else {
+                    format!("{}...", text[..ends[best]].trim_end())
+                }
+            };
+            GdipDeleteStringFormat(format);
+            result
+        }
+    }
     pub fn label(text: &str, width: f32, height: f32, dpi: f32, color: u32) -> Option<Image> {
+        let fitted = Self::fit_label(text, width, height, 11., dpi);
+        Self::label_scaled_exact(&fitted, width, height, 11., dpi, color)
+    }
+    pub fn label_scaled(
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+    ) -> Option<Image> {
+        Self::label_scaled_with_trimming(text, width, height, font_size, dpi, color, 3, false)
+    }
+    pub fn label_scaled_exact(
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+    ) -> Option<Image> {
+        Self::label_scaled_with_trimming(text, width, height, font_size, dpi, color, 0, false)
+    }
+    pub fn label_scaled_supersampled(
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+        oversample: u32,
+    ) -> Option<Image> {
+        if oversample < 1
+            || !font_size.is_finite()
+            || font_size <= 0.
+            || !dpi.is_finite()
+            || dpi <= 0.
+        {
+            return None;
+        }
+        let base_w_px = (width * dpi).round().max(1.) as u32;
+        let base_h_px = (height * dpi).round().max(1.) as u32;
+        Self::render_label_bitmap(
+            text,
+            base_w_px,
+            base_h_px,
+            font_size,
+            dpi,
+            color,
+            0,
+            true,
+            oversample,
+        )
+    }
+    fn label_scaled_with_trimming(
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+        trimming: i32,
+        no_snap: bool,
+    ) -> Option<Image> {
+        if !font_size.is_finite() || font_size <= 0. || !dpi.is_finite() || dpi <= 0. {
+            return None;
+        }
         let width_px = (width * dpi).round().max(1.) as u32;
         let height_px = (height * dpi).round().max(1.) as u32;
+        Self::render_label_bitmap(
+            text, width_px, height_px, font_size, dpi, color, trimming, no_snap, 1,
+        )
+    }
+    fn render_label_bitmap(
+        text: &str,
+        base_w_px: u32,
+        base_h_px: u32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+        trimming: i32,
+        no_snap: bool,
+        oversample: u32,
+    ) -> Option<Image> {
+        let dw_scale = if oversample <= 1 { 2 } else { oversample };
+        let dw_w = base_w_px.saturating_mul(dw_scale);
+        let dw_h = base_h_px.saturating_mul(dw_scale);
+        if let Some(mut buf) =
+            unsafe { crate::compositor::Buffer::plain(dw_w as i32, dw_h as i32, 1.0) }
+        {
+            unsafe {
+                buf.pixels_mut().fill(0);
+            }
+            let style = Self::label_d2d_style(font_size, dpi, trimming != 0);
+            if unsafe {
+                crate::d2d::draw_text_dc_scaled(
+                    buf.dc,
+                    dw_w as i32,
+                    dw_h as i32,
+                    text,
+                    [0., 0., base_w_px as f32, base_h_px as f32],
+                    &style,
+                    color,
+                    255,
+                    dw_scale as f32,
+                    true,
+                )
+            } {
+                let bgra = unsafe { buf.snapshot() };
+                if let Some(image) = Image::from_bgra(dw_w, dw_h, bgra) {
+                    if oversample <= 1 {
+                        if let Some(downsampled) = image.downsample_2x() {
+                            return Some(downsampled);
+                        }
+                    } else {
+                        return Some(image);
+                    }
+                }
+            }
+        }
+        let width_px = base_w_px.saturating_mul(oversample.max(1));
+        let height_px = base_h_px.saturating_mul(oversample.max(1));
         let mut image = Image::from_rgba(
             width_px,
             height_px,
@@ -1911,18 +2249,17 @@ impl Canvas {
         )?;
         unsafe {
             let canvas = Self::on_image(&image, dpi)?;
-            // Grayscale grid-fitted glyphs at the final device resolution.
-            // Supersampling/downscaling and subsequent fractional placement
-            // both softened the thin Regular strokes.
-            GdipSetTextRenderingHint(canvas.g, 3);
+            GdipSetTextRenderingHint(canvas.g, if no_snap { 4 } else { 3 });
             GdipSetPixelOffsetMode(canvas.g, 3);
-            canvas.text(
+            canvas.text_weight_trimmed(
                 text,
                 [0., 0., width_px as f32 / dpi, height_px as f32 / dpi],
-                11.,
-                true,
+                font_size * oversample as f32,
+                700,
                 color,
                 1,
+                255,
+                trimming,
             );
         }
         image.refresh_tint();
@@ -3010,6 +3347,19 @@ impl Canvas {
         align: i32,
         opacity: u8,
     ) {
+        self.text_weight_trimmed(text, r, size, weight, color, align, opacity, 3);
+    }
+    fn text_weight_trimmed(
+        &self,
+        text: &str,
+        r: [f32; 4],
+        size: f32,
+        weight: u16,
+        color: u32,
+        align: i32,
+        opacity: u8,
+        trimming: i32,
+    ) {
         unsafe {
             GdipSetTextRenderingHint(
                 self.g,
@@ -3024,7 +3374,7 @@ impl Canvas {
             GdipCreateStringFormat(0x1000, 0, &mut format);
             GdipSetStringFormatAlign(format, align);
             GdipSetStringFormatLineAlign(format, 1);
-            GdipSetStringFormatTrimming(format, 3);
+            GdipSetStringFormatTrimming(format, trimming);
             let mut brush = null_mut();
             GdipCreateSolidFill(argb(color, opacity), &mut brush);
             let r = Rect {
@@ -3864,5 +4214,239 @@ mod tests {
             }
         }
         clear_caches();
+    }
+
+    #[test]
+    fn label_scaled_renders_crisp_strokes_at_hovered_sizes() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+        let width = 84.0f32;
+        let height = 20.0f32;
+        let text = "Calculator";
+
+        let sharpness_metrics = |pixels: &[u8], w: usize, h: usize| -> (u8, f64) {
+            let lum = |x: usize, y: usize| -> f64 { pixels[(y * w + x) * 4 + 2] as f64 };
+            let mut peak = 0u8;
+            let mut grad_energy = 0.0f64;
+            let mut ink_energy = 0.0f64;
+            for y in 0..h {
+                for x in 0..w {
+                    let v = pixels[(y * w + x) * 4 + 2];
+                    peak = peak.max(v);
+                    ink_energy += v as f64;
+                    if x + 1 < w {
+                        let dx = lum(x + 1, y) - lum(x, y);
+                        grad_energy += dx * dx;
+                    }
+                    if y + 1 < h {
+                        let dy = lum(x, y + 1) - lum(x, y);
+                        grad_energy += dy * dy;
+                    }
+                }
+            }
+            (peak, grad_energy / ink_energy.max(1.0))
+        };
+
+        for dpi in [1.0f32, 1.25, 1.75, 2.0] {
+            let legacy = Canvas::label(text, width, height, dpi, 0xffffff).unwrap();
+            let delegated =
+                Canvas::label_scaled(text, width, height, 11.0, dpi, 0xffffff).unwrap();
+            assert_eq!(legacy.pixel_size(), delegated.pixel_size());
+            assert_eq!(legacy._pixels, delegated._pixels);
+
+            for scale in [1.0f32, 1.028, 1.055] {
+                let img =
+                    Canvas::label_scaled(text, width, height, 11.0 * scale, dpi, 0xffffff).unwrap();
+                assert_eq!(
+                    img.pixel_size(),
+                    [(width * dpi).round() as u32, (height * dpi).round() as u32]
+                );
+                let px = img._pixels.as_ref().unwrap();
+                assert!(
+                    px.chunks_exact(4)
+                        .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]),
+                    "premultiplied alpha invariant violated at dpi={dpi}, scale={scale}"
+                );
+                let max_alpha = px.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+                assert!(
+                    max_alpha >= 235,
+                    "peak alpha too low ({max_alpha}) at dpi={dpi}, scale={scale}"
+                );
+                assert!(
+                    px.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255),
+                    "expected smooth grayscale AA pixels at dpi={dpi}, scale={scale}"
+                );
+            }
+
+            let hovered_scale = 1.055f32;
+            let hovered_w = (width * hovered_scale * 64.0).round() / 64.0;
+            let hovered_h = (height * hovered_scale * 64.0).round() / 64.0;
+            let hovered = Canvas::label_scaled(
+                text,
+                hovered_w,
+                hovered_h,
+                11.0 * hovered_scale,
+                dpi,
+                0xffffff,
+            )
+            .unwrap();
+
+            let buf_w_dip = 120.0f32;
+            let buf_h_dip = 36.0f32;
+            let buf_w = (buf_w_dip * dpi).round() as usize;
+            let buf_h = (buf_h_dip * dpi).round() as usize;
+            let mut hovered_buf =
+                unsafe { crate::compositor::Buffer::plain(buf_w as i32, buf_h as i32, dpi) }
+                    .unwrap();
+            let mut upscaled_buf =
+                unsafe { crate::compositor::Buffer::plain(buf_w as i32, buf_h as i32, dpi) }
+                    .unwrap();
+
+            unsafe {
+                PatBlt(hovered_buf.dc, 0, 0, buf_w as i32, buf_h as i32, BLACKNESS);
+                PatBlt(upscaled_buf.dc, 0, 0, buf_w as i32, buf_h as i32, BLACKNESS);
+                let center_x = buf_w_dip * 0.5;
+                let center_y = buf_h_dip * 0.5;
+                {
+                    let batch = Batch::new(hovered_buf.dc, dpi);
+                    let lw = hovered.pixel_size()[0] as f32 / dpi;
+                    let lh = hovered.pixel_size()[1] as f32 / dpi;
+                    let lx = (center_x * dpi - hovered.pixel_size()[0] as f32 * 0.5).round() / dpi;
+                    let ly = (center_y * dpi - hovered.pixel_size()[1] as f32 * 0.5).round() / dpi;
+                    assert!(batch.blit(&hovered, [lx, ly, lx + lw, ly + lh], true));
+                }
+                {
+                    let batch = Batch::new(upscaled_buf.dc, dpi);
+                    let rw = legacy.pixel_size()[0] as f32 / dpi;
+                    let rh = legacy.pixel_size()[1] as f32 / dpi;
+                    let rx = center_x - rw * 0.5;
+                    let ry = center_y - rh * 0.5;
+                    assert!(batch.blit_scaled(
+                        &legacy,
+                        [rx, ry, rx + rw, ry + rh],
+                        [center_x, center_y],
+                        hovered_scale
+                    ));
+                }
+            }
+            let (hov_peak, hov_sharp) =
+                sharpness_metrics(unsafe { &hovered_buf.snapshot() }, buf_w, buf_h);
+            let (up_peak, up_sharp) =
+                sharpness_metrics(unsafe { &upscaled_buf.snapshot() }, buf_w, buf_h);
+            assert!(
+                hov_peak >= up_peak && hov_sharp > up_sharp,
+                "expected native label_scaled to exceed 1x bilinear upscale at dpi={dpi}: \
+                 hovered=({hov_peak}, {hov_sharp:.2}) vs upscaled=({up_peak}, {up_sharp:.2})"
+            );
+            let _ = (&mut hovered_buf, &mut upscaled_buf);
+        }
+    }
+
+    #[test]
+    fn tile_snaps_icon_to_pixel_grid_at_odd_cell_widths() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+        let icon_size = 48.0f32;
+
+        // Verify Image::resized identity fast-path and size=0 guard.
+        assert!(Image::from_rgba(16, 16, vec![255; 16 * 16 * 4])
+            .unwrap()
+            .resized(0)
+            .is_none());
+        let src_identity = Image::from_rgba(
+            48,
+            48,
+            (0..48 * 48)
+                .flat_map(|i| [(i % 255) as u8, 120, 200, 255])
+                .collect(),
+        )
+        .unwrap();
+        let fast_copy = src_identity.resized(48).unwrap();
+        assert_eq!(fast_copy.pixel_size(), [48, 48]);
+        assert_eq!(fast_copy._pixels, src_identity._pixels);
+
+        for dpi in [1.0f32, 1.75] {
+            let slot_px = (icon_size * dpi).round() as u32;
+            let mut stripe_rgba = Vec::with_capacity((slot_px * slot_px * 4) as usize);
+            for y in 0..slot_px {
+                for x in 0..slot_px {
+                    let v = if x % 2 == 0 { 240u8 } else { 24u8 };
+                    let g = if y % 2 == 0 { v } else { 255 - v + 24 };
+                    stripe_rgba.extend_from_slice(&[v, g, 180, 255]);
+                }
+            }
+            let rest_icon = Image::from_rgba(slot_px, slot_px, stripe_rgba).unwrap();
+            let rest_src = rest_icon._pixels.as_ref().unwrap();
+
+            for cell in [[97.0f32, 90.0], [96.0, 90.0]] {
+                let (pad, tile) =
+                    Canvas::tile(&rest_icon, None, None, cell, icon_size, dpi).unwrap();
+                let tile_w = tile.pixel_size()[0];
+                let tile_px = tile._pixels.as_ref().unwrap();
+                let expected_x_px =
+                    ((pad + cell[0] * 0.5) * dpi - slot_px as f32 * 0.5).round() as u32;
+                let expected_y_px = ((pad + 8.0) * dpi).round() as u32;
+                for y in 0..slot_px {
+                    for x in 0..slot_px {
+                        let dst_i = ((expected_y_px + y) * tile_w + expected_x_px + x) as usize * 4;
+                        let src_i = (y * slot_px + x) as usize * 4;
+                        assert_eq!(
+                            &tile_px[dst_i..dst_i + 4],
+                            &rest_src[src_i..src_i + 4],
+                            "pixel mismatch (bilinear blur) at dpi={dpi}, cell={cell:?}, ({x},{y})"
+                        );
+                    }
+                }
+
+                // 1.12x icon + shadow + label stays inside the 48 DIP slot without colliding with label.
+                let side_112 = (icon_size * dpi * 1.12).ceil() as u32;
+                let icon_112 =
+                    Image::from_rgba(side_112, side_112, vec![255; (side_112 * side_112 * 4) as usize])
+                        .unwrap();
+                let (shadow_pad, shadow) = icon_112.icon_shadow().unwrap();
+                let (pad_ns, tile_no_shadow) =
+                    Canvas::tile(&icon_112, None, None, cell, icon_size, dpi).unwrap();
+                let nw = tile_no_shadow.pixel_size()[0];
+                let nh = tile_no_shadow.pixel_size()[1];
+                let npx = tile_no_shadow._pixels.as_ref().unwrap();
+                let ns_y_px = ((pad_ns + 8.0) * dpi).round() as u32;
+                let label_y_px = ((pad_ns + icon_size + 14.0) * dpi).round() as u32;
+                for y in 0..nh {
+                    for x in 0..nw {
+                        let a = npx[(y * nw + x) as usize * 4 + 3];
+                        if y >= ns_y_px + slot_px {
+                            assert_eq!(
+                                a, 0,
+                                "1.12x icon spilled below 48 DIP slot at dpi={dpi}, cell={cell:?}, y={y} (label_y={label_y_px})"
+                            );
+                        }
+                    }
+                }
+                let lbl = Canvas::label("Settings", cell[0] - 6.0, 20.0, dpi, 0xffffff).unwrap();
+                let (_, tile_full) = Canvas::tile(
+                    &icon_112,
+                    Some((shadow_pad, &shadow)),
+                    Some((&lbl, None)),
+                    cell,
+                    icon_size,
+                    dpi,
+                )
+                .unwrap();
+                let fw = tile_full.pixel_size()[0];
+                let fh = tile_full.pixel_size()[1];
+                let fpx = tile_full._pixels.as_ref().unwrap();
+                for y in 0..fh {
+                    for x in 0..fw {
+                        if x == 0 || y == 0 || x + 1 == fw || y + 1 == fh {
+                            assert_eq!(
+                                fpx[(y * fw + x) as usize * 4 + 3],
+                                0,
+                                "tile outer edge clipped shadow at dpi={dpi}, cell={cell:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

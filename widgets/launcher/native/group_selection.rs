@@ -164,6 +164,7 @@ impl App {
             return;
         };
         if commit && self.dock.group_selection(&state.checked) {
+            self.dock.apply_sort();
             self.save();
         }
         self.query = state.query;

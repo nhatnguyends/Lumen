@@ -1,9 +1,8 @@
-Lumen 0.1.18 adds Pop-Out floating mode for YouTube Music and Sticky Notes, fixes Start Menu browser launches for YouTube Music, and improves multi-monitor layout persistence:
+Lumen 0.1.19 polishes App Dock hover zoom rendering for crisp, jitter-free 120Hz animation with zero horizontal shift, adds persistent App Dock sorting, and refines compact header spacing:
 
-- **YouTube Music Floating (Pop-Out) Mode & Per-Monitor Isolation**: Added a header Pop-Out button and **Layout → Floating mode** toggle to float YouTube Music always-on-top while keeping its exact theme and layout in-place and detaching cleanly from Fusion mode. Pop-out state is isolated and persisted per monitor so duplicated Music widgets only float on the monitor where clicked.
-- **Reliable YouTube Music Launch from Start Menu**: Sanitized the child browser environment block (`CREATE_UNICODE_ENVIRONMENT` + `env_remove("__COMPAT_LAYER")`) to strip Windows compatibility shim variables such as `__COMPAT_LAYER=DetectorsAppHealth`, fixing immediate Edge startup exits when Lumen is launched from Start Menu shortcuts, and added exit-code logging on browser startup failures.
-- **Sticky Notes Floating Pop-Out Windows**: Added always-on-top pop-out windows for individual Sticky Notes with atomic 120Hz shadow dragging (`WindowShadow::move_with_owner`), smooth unified scrolling, clipboard image paste support, and live two-way sync.
-- **Multi-Monitor Layout Persistence & Liquid Glass Blur Polish**: Saved monitor-relative primary and duplicate widget layouts across display origin shifts, reconnects, and DPI changes, refined display ID matching, and softened Liquid Glass rim chromatic dispersion at higher blur settings.
+- **Crisp, Anti-Aliased App Dock Hover Zoom**: High-resolution Lanczos3 icon sprites and 2x supersampled grayscale DirectWrite label sprites (`1x` optical size + `D2D1Matrix3x2F::scale(2.0, 2.0)` downsampled 2x) with area-weighted smooth scaling (`Target::draw_area` / `Batch::blit_scaled_smooth`), eliminating blurriness, aliasing, and ClearType shimmer during 120Hz hover animations.
+- **Zero Horizontal Shift & Stable Truncated Labels**: Matched hovered icon/label pixel parity (`same_parity_px`) and anchored hover scaling to the resting pixel-snapped center (`anchor_cx`), preventing 1-pixel horizontal drift across DPIs and columns, while locking resting ellipsis truncation (`Canvas::fit_label`) so long app names do not expand or jitter on hover.
+- **App Dock Sorting & Compact Header Spacing**: Added persistent App Dock sorting options (`Manual`, `Name`, `Date modified`, `Type`, `Size` with `Ascending` / `Descending` order) in App Dock Settings, applied automatically after edits/grouping, and refined compact App Dock toolbar and grid top spacing.
 
 Optional Python entry points remain available:
 
@@ -15,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.1.18-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.1.19-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

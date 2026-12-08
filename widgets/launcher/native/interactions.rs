@@ -278,6 +278,10 @@ impl App {
                 .commit_drag(&drag.preview, &drag.id, target.as_deref())
             {
                 self.save();
+                if !self.settings.hwnd.is_null() {
+                    self.settings.content_cache = None;
+                    InvalidateRect(self.settings.hwnd, null(), 0);
+                }
                 let (visible, grid_layout) = self.cached_visible_and_layout(hwnd);
                 let columns = self.columns(hwnd);
                 let cell = (self.dimensions(hwnd).0 - 26) / columns as i32;
@@ -382,6 +386,113 @@ impl App {
             InvalidateRect(hwnd, null(), 0);
         }
     }
+    const HOVER_STEADY_SCALE: f32 = 1.055;
+    const PRESS_STEADY_SCALE: f32 = 0.97;
+
+    pub(super) fn same_parity_px(base_px: u32, ideal_px: f32) -> u32 {
+        let base = base_px.max(1) as i32;
+        let delta = ((ideal_px - base as f32) * 0.5).round() as i32 * 2;
+        (base + delta).max(1) as u32
+    }
+
+    fn zoomed_eff_scale(icon_size: i32, dpi: f32, scale: f32) -> f32 {
+        let rest_px = (icon_size as f32 * dpi).round().max(1.) as u32;
+        let base = rest_px as f32;
+        let steady_hover_px =
+            Self::same_parity_px(rest_px, icon_size as f32 * Self::HOVER_STEADY_SCALE * dpi) as f32;
+        let steady_press_px =
+            Self::same_parity_px(rest_px, icon_size as f32 * Self::PRESS_STEADY_SCALE * dpi) as f32;
+        let settled_hover_scale = steady_hover_px / base;
+        let settled_press_scale = steady_press_px / base;
+        if scale >= 1.0 {
+            1.0 + (scale - 1.0) / (Self::HOVER_STEADY_SCALE - 1.0) * (settled_hover_scale - 1.0)
+        } else {
+            1.0 - (1.0 - scale) / (1.0 - Self::PRESS_STEADY_SCALE) * (1.0 - settled_press_scale)
+        }
+    }
+    fn ensure_zoomed_icon(&mut self, id: &str, target_px: u32) -> bool {
+        let Some(Icon::Image(source)) = self.icons.get(id) else {
+            return false;
+        };
+        let source_id = source.identity();
+        self.zoom_cache_seq = self.zoom_cache_seq.wrapping_add(1);
+        let seq = self.zoom_cache_seq;
+        let key = (id.to_owned(), target_px);
+        if let Some((old_id, last_seq, _)) = self.zoomed_icons.get_mut(&key) {
+            if *old_id == source_id {
+                *last_seq = seq;
+                return true;
+            }
+        }
+        if let Some(image) = source.resized(target_px) {
+            self.profile_counts[1] += 1;
+            self.zoomed_icons.insert(key, (source_id, seq, image));
+            return true;
+        }
+        false
+    }
+    fn ensure_zoomed_label(
+        &mut self,
+        id: &str,
+        name: &str,
+        cell_w: f32,
+        scale: f32,
+        dpi: f32,
+        text_color: u32,
+        text_has_shadow: bool,
+    ) -> i32 {
+        let font_size = 11.0 * scale;
+        let font_size_q = (font_size * 32.).round() as i32;
+        let rest_px = (self.dock.icon_size as f32 * dpi).round().max(1.) as u32;
+        let rest_lw_px = Self::same_parity_px(rest_px, (cell_w - 6.).max(1.) * dpi);
+        let rest_label_w = rest_lw_px as f32 / dpi;
+        let ideal_lw_px = (((cell_w - 6.).max(1.) * scale + 6.0).min(cell_w * scale)).max(1.0) * dpi;
+        let zoomed_lw_px =
+            Self::same_parity_px(rest_px, ideal_lw_px).max(if scale >= 1.0 { rest_lw_px } else { 1 });
+        let label_w = zoomed_lw_px as f32 / dpi;
+        let label_h = (20.0 * scale * 64.).round() / 64.;
+        let width_q = rest_lw_px as i32;
+        let dpi_bits = dpi.to_bits();
+        let wanted = ZoomedLabelKey {
+            name: name.to_owned(),
+            width_q,
+            font_size_q,
+            dpi_bits,
+            text_color,
+            has_shadow: text_has_shadow,
+        };
+        self.zoom_cache_seq = self.zoom_cache_seq.wrapping_add(1);
+        let seq = self.zoom_cache_seq;
+        let cache_key = (id.to_owned(), font_size_q);
+        if let Some((old_key, last_seq, _, _, _)) = self.zoomed_labels.get_mut(&cache_key) {
+            if *old_key == wanted {
+                *last_seq = seq;
+                return font_size_q;
+            }
+        }
+        self.profile_counts[2] += 1;
+        let fitted = Canvas::fit_label(name, rest_label_w, 20.0, 11.0, dpi);
+        let hi_res = Canvas::label_scaled_supersampled(
+            &fitted, label_w, label_h, font_size, dpi, text_color, 2,
+        );
+        if let Some(image) = hi_res
+            .as_ref()
+            .and_then(render::Image::downsample_2x)
+            .or_else(|| {
+                Canvas::label_scaled_exact(&fitted, label_w, label_h, font_size, dpi, text_color)
+            })
+        {
+            let shadow = if text_has_shadow {
+                let pad = (2. * scale * dpi).ceil() as u32;
+                image.shadow(dpi * scale * 0.65, 80, pad).map(|s| (pad, s))
+            } else {
+                None
+            };
+            self.zoomed_labels
+                .insert(cache_key, (wanted, seq, image, hi_res, shadow));
+        }
+        font_size_q
+    }
     pub(super) unsafe fn paint_item(
         &mut self,
         dc: HDC,
@@ -410,53 +521,55 @@ impl App {
         let icon_size = self.dock.icon_size;
         let resizing_drag = self.resize_drag.is_some();
         let scrolling = self.scroll.moving(self.paint_time);
-        let item = &self.dock.items[item_idx];
-        if let Some(Icon::Image(source)) = self.icons.get(&item.id) {
-            let px = (icon_size as f32 * dpi * 1.12).ceil() as u32;
-            let key = (source.identity(), px);
+        let item_id = self.dock.items[item_idx].id.clone();
+        let item_name = self.dock.items[item_idx].name.clone();
+        let rest_px = (icon_size as f32 * dpi).round().max(1.) as u32;
+        if let Some(Icon::Image(source)) = self.icons.get(&item_id) {
+            let key = (source.identity(), rest_px);
             if self
                 .scaled_icons
-                .get(&item.id)
+                .get(&item_id)
                 .is_none_or(|(old, _)| *old != key)
             {
-                if let Some(image) = source.resized(px) {
+                if let Some(image) = source.resized(rest_px) {
                     self.profile_counts[1] += 1;
                     if let Some((pad, shadow)) = image.icon_shadow() {
-                        self.icon_shadows.insert(item.id.clone(), (pad, shadow));
+                        self.icon_shadows.insert(item_id.clone(), (pad, shadow));
                     }
-                    self.scaled_icons.insert(item.id.clone(), (key, image));
+                    self.scaled_icons.insert(item_id.clone(), (key, image));
                 }
             }
         }
         let x_moving = self
             .motion
             .nodes
-            .get(&item.id)
+            .get(&item_id)
             .is_some_and(|node| node.x.moving(self.paint_time));
         let translating = scrolling
             || x_moving
             || self
                 .motion
                 .nodes
-                .get(&item.id)
+                .get(&item_id)
                 .is_some_and(|node| node.y.moving(self.paint_time));
         let text_has_shadow = crate::contrast::luminance(p.text) > 0.5;
         if !text_has_shadow {
-            self.label_shadows.remove(&item.id);
+            self.label_shadows.remove(&item_id);
         }
         let mut deferred_label = false;
         if labels_visible {
-            let width = ((r[2] - r[0] - 6.) * 64.).round() / 64.;
-            let width_q = ((r[2] - r[0] - 6.) * 64.).round() as i32;
+            let rest_lw_px = Self::same_parity_px(rest_px, (r[2] - r[0] - 6.).max(1.) * dpi);
+            let width = rest_lw_px as f32 / dpi;
+            let width_q = rest_lw_px as i32;
             let dpi_bits = dpi.to_bits();
-            let same_style = self.labels.get(&item.id).is_some_and(|(old, _)| {
-                old.name == item.name && old.dpi_bits == dpi_bits && old.text_color == p.text
+            let same_style = self.labels.get(&item_id).is_some_and(|(old, _)| {
+                old.name == item_name && old.dpi_bits == dpi_bits && old.text_color == p.text
             });
             let live_reuse = resizing_drag && same_style;
             let exact_label = same_style
                 && self
                     .labels
-                    .get(&item.id)
+                    .get(&item_id)
                     .is_some_and(|(old, _)| old.width_q == width_q);
             let needs_label = !live_reuse && !exact_label;
             deferred_label = needs_label && self.label_budget == 0 && same_style;
@@ -464,31 +577,405 @@ impl App {
             if needs_label && !deferred_label {
                 self.label_budget = self.label_budget.saturating_sub(1);
                 self.profile_counts[2] += 1;
-                if let Some(image) = Canvas::label(&item.name, width, 20., dpi, p.text) {
+                if let Some(image) = Canvas::label(&item_name, width, 20., dpi, p.text) {
                     let pad = (2. * dpi).ceil() as u32;
                     if text_has_shadow {
                         if let Some(shadow) = image.shadow(dpi * 0.65, 80, pad) {
-                            self.label_shadows.insert(item.id.clone(), (pad, shadow));
+                            self.label_shadows.insert(item_id.clone(), (pad, shadow));
                         }
                     }
                     let key = LabelKey {
-                        name: item.name.clone(),
+                        name: item_name.clone(),
                         width_q,
                         dpi_bits,
                         text_color: p.text,
                     };
-                    self.labels.insert(item.id.clone(), (key, image));
+                    self.labels.insert(item_id.clone(), (key, image));
                 }
             }
         }
         let resizing = resizing_drag || deferred_label;
-        let scaled_or_lifted = (scale - 1.).abs() >= 0.0001 || lift.abs() >= 0.0001;
-        if !ghost && (resizing || tilt.abs() < 0.001) {
-            if let Some((_, icon)) = self.scaled_icons.get(&item.id) {
+        let zoomed = (scale - 1.).abs() >= 0.0001;
+        let lifted = lift.abs() >= 0.0001;
+        let scaled_or_lifted = zoomed || lifted;
+        let center = (r[0] + r[2]) * 0.5;
+        let rest_icon_left_px = (center * dpi - rest_px as f32 * 0.5).round();
+        let anchor_cx = if !x_moving {
+            (rest_icon_left_px + rest_px as f32 * 0.5) / dpi
+        } else {
+            center
+        };
+        if !ghost && !resizing_drag && tilt.abs() < 0.001 && zoomed {
+            let eff_scale = Self::zoomed_eff_scale(icon_size, dpi, scale);
+            let scale_moving = self
+                .motion
+                .nodes
+                .get(&item_id)
+                .is_some_and(|n| n.scale.moving(self.paint_time) || n.lift.moving(self.paint_time))
+                || ((scale - Self::HOVER_STEADY_SCALE).abs() >= 0.001
+                    && (scale - Self::PRESS_STEADY_SCALE).abs() >= 0.001);
+            let center_y = r[1] + lift + 8. + icon_size as f32 * 0.5;
+            let draw_icon_shadow = |this: &Self, b: &render::Batch| {
+                if let Some((pad, shadow)) = this.icon_shadows.get(&item_id) {
+                    let rest_icon_px = this.scaled_icons.get(&item_id).map_or(
+                        (icon_size as f32 * dpi).round().max(1.),
+                        |(_, img)| img.pixel_size()[0].max(1) as f32,
+                    );
+                    let slot_dip = (icon_size as f32 * dpi).round().max(1.) / dpi;
+                    let spread = *pad as f32 / rest_icon_px * slot_dip;
+                    let bx = anchor_cx - slot_dip * 0.5;
+                    let by = center_y - slot_dip * 0.5;
+                    b.blit_scaled(
+                        shadow,
+                        [
+                            bx - spread + 0.65,
+                            by - spread + 1.2,
+                            bx + slot_dip + spread + 0.65,
+                            by + slot_dip + spread + 1.2,
+                        ],
+                        [anchor_cx, center_y],
+                        eff_scale,
+                    );
+                }
+            };
+            if scale >= 1.0 {
+                let sprite_scale = if scale > Self::HOVER_STEADY_SCALE + 0.001 {
+                    scale
+                } else {
+                    Self::HOVER_STEADY_SCALE
+                };
+                let sprite_eff_scale = Self::zoomed_eff_scale(icon_size, dpi, sprite_scale);
+                let target_px = (icon_size as f32 * sprite_eff_scale * dpi).round().max(1.) as u32;
+                if self.ensure_zoomed_icon(&item_id, target_px) {
+                    let font_size_q = if labels_visible {
+                        Some(self.ensure_zoomed_label(
+                            &item_id,
+                            &item_name,
+                            r[2] - r[0],
+                            sprite_scale,
+                            dpi,
+                            p.text,
+                            text_has_shadow,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let (Some(b), Some((_, _, zoomed_icon))) =
+                        (batch, self.zoomed_icons.get(&(item_id.clone(), target_px)))
+                    {
+                        draw_icon_shadow(self, b);
+                        let icon_ok = if !scale_moving {
+                            let side_dip = target_px as f32 / dpi;
+                            let ix = if !x_moving {
+                                (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                            } else {
+                                anchor_cx - side_dip * 0.5
+                            };
+                            let iy = if !translating {
+                                (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                            } else {
+                                center_y - side_dip * 0.5
+                            };
+                            b.blit(
+                                zoomed_icon,
+                                [ix, iy, ix + side_dip, iy + side_dip],
+                                !translating,
+                            )
+                        } else {
+                            let p = ((scale - 1.0) / (sprite_scale - 1.0).max(1e-4)).clamp(0.0, 1.0);
+                            let dy0 = if !translating {
+                                let rest_cy = r[1] + 8. + icon_size as f32 * 0.5;
+                                let rest_snapped_cy = ((r[1] * dpi).round()
+                                    + (8.0 * dpi).round()
+                                    + rest_px as f32 * 0.5)
+                                    / dpi;
+                                rest_snapped_cy - rest_cy
+                            } else {
+                                0.0
+                            };
+                            let dy1 = if !translating {
+                                let settled_cy = r[1] - 1.5 + 8. + icon_size as f32 * 0.5;
+                                let settled_snapped_cy = ((settled_cy * dpi
+                                    - target_px as f32 * 0.5)
+                                    .round()
+                                    + target_px as f32 * 0.5)
+                                    / dpi;
+                                settled_snapped_cy - settled_cy
+                            } else {
+                                0.0
+                            };
+                            let icon_cx = anchor_cx;
+                            let icon_cy = center_y + dy0 + (dy1 - dy0) * p;
+                            let size_dip = icon_size as f32 * eff_scale;
+                            let icon_rect = [
+                                icon_cx - size_dip * 0.5,
+                                icon_cy - size_dip * 0.5,
+                                icon_cx + size_dip * 0.5,
+                                icon_cy + size_dip * 0.5,
+                            ];
+                            b.blit_scaled(zoomed_icon, icon_rect, [icon_cx, icon_cy], 1.0)
+                        };
+                        if icon_ok {
+                            if let Some(fs_q) = font_size_q {
+                                if let Some((_, _, zoomed_label, zoomed_label_2x, zoomed_shadow)) =
+                                    self.zoomed_labels.get(&(item_id.clone(), fs_q))
+                                {
+                                    let unscaled_y = r[1] + lift + icon_size as f32 + 14.0;
+                                    let lw_px = zoomed_label.pixel_size()[0] as f32;
+                                    let lh_px = zoomed_label.pixel_size()[1] as f32;
+                                    if !scale_moving {
+                                        let label_top =
+                                            center_y + (unscaled_y - center_y) * sprite_scale;
+                                        let mut rect = render::label_rect(
+                                            zoomed_label,
+                                            anchor_cx,
+                                            label_top,
+                                            dpi,
+                                            false,
+                                        );
+                                        if !x_moving {
+                                            let lx = (anchor_cx * dpi - lw_px * 0.5).round() / dpi;
+                                            rect[0] = lx;
+                                            rect[2] = lx + lw_px / dpi;
+                                        }
+                                        if !translating {
+                                            let ly = (label_top * dpi).round() / dpi;
+                                            rect[1] = ly;
+                                            rect[3] = ly + lh_px / dpi;
+                                        }
+                                        if text_has_shadow {
+                                            if let Some((pad, shadow)) = zoomed_shadow {
+                                                let spread = *pad as f32 / dpi;
+                                                let mut shadow_rect = [
+                                                    rect[0] - spread + 0.2 * sprite_scale,
+                                                    rect[1] - spread + 0.65 * sprite_scale,
+                                                    rect[2] + spread + 0.2 * sprite_scale,
+                                                    rect[3] + spread + 0.65 * sprite_scale,
+                                                ];
+                                                if !x_moving {
+                                                    let sx = (shadow_rect[0] * dpi).round() / dpi;
+                                                    shadow_rect[2] = sx
+                                                        + shadow.pixel_size()[0] as f32 / dpi;
+                                                    shadow_rect[0] = sx;
+                                                }
+                                                b.blit(shadow, shadow_rect, !translating);
+                                            }
+                                        }
+                                        b.blit(zoomed_label, rect, !translating);
+                                    } else {
+                                        let p = ((scale - 1.0) / (sprite_scale - 1.0).max(1e-4))
+                                            .clamp(0.0, 1.0);
+                                        let rel = scale / sprite_scale;
+                                        let label_top_steady =
+                                            center_y + (unscaled_y - center_y) * sprite_scale;
+                                        let settled_cy = r[1] - 1.5 + 8. + icon_size as f32 * 0.5;
+                                        let settled_unscaled_y =
+                                            r[1] - 1.5 + icon_size as f32 + 14.0;
+                                        let settled_top = settled_cy
+                                            + (settled_unscaled_y - settled_cy) * sprite_scale;
+                                        let ldy1 = if !translating {
+                                            (settled_top * dpi).round() / dpi - settled_top
+                                        } else {
+                                            0.0
+                                        };
+                                        let lx = anchor_cx - (lw_px / dpi) * 0.5;
+                                        let ly = label_top_steady + ldy1 * p;
+                                        let r_steady = [lx, ly, lx + lw_px / dpi, ly + lh_px / dpi];
+                                        if text_has_shadow {
+                                            if let Some((pad, shadow)) = zoomed_shadow {
+                                                let spread = *pad as f32 / dpi;
+                                                let s_settled_x0 =
+                                                    lx - spread + 0.2 * sprite_scale;
+                                                let s_settled_y0 = (settled_top + ldy1)
+                                                    - spread
+                                                    + 0.65 * sprite_scale;
+                                                let sdx1 = if !x_moving {
+                                                    (s_settled_x0 * dpi).round() / dpi
+                                                        - s_settled_x0
+                                                } else {
+                                                    0.0
+                                                };
+                                                let sdy1 = if !translating {
+                                                    (s_settled_y0 * dpi).round() / dpi
+                                                        - s_settled_y0
+                                                } else {
+                                                    0.0
+                                                };
+                                                let sw = shadow.pixel_size()[0] as f32 / dpi;
+                                                let sh = shadow.pixel_size()[1] as f32 / dpi;
+                                                let sx = r_steady[0] - spread
+                                                    + 0.2 * sprite_scale
+                                                    + sdx1 * p;
+                                                let sy = r_steady[1] - spread
+                                                    + 0.65 * sprite_scale
+                                                    + sdy1 * p;
+                                                b.blit_scaled(
+                                                    shadow,
+                                                    [sx, sy, sx + sw, sy + sh],
+                                                    [anchor_cx, center_y],
+                                                    rel,
+                                                );
+                                            }
+                                        }
+                                        if let Some(hi_res) = zoomed_label_2x {
+                                            b.blit_scaled_smooth(
+                                                hi_res,
+                                                r_steady,
+                                                [anchor_cx, center_y],
+                                                rel,
+                                            );
+                                        } else {
+                                            b.blit_scaled(
+                                                zoomed_label,
+                                                r_steady,
+                                                [anchor_cx, center_y],
+                                                rel,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            } else if !scale_moving {
+                let target_px = (icon_size as f32 * eff_scale * dpi).round().max(1.) as u32;
+                if self.ensure_zoomed_icon(&item_id, target_px) {
+                    let font_size_q = if labels_visible {
+                        Some(self.ensure_zoomed_label(
+                            &item_id,
+                            &item_name,
+                            r[2] - r[0],
+                            scale,
+                            dpi,
+                            p.text,
+                            text_has_shadow,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let (Some(b), Some((_, _, zoomed_icon))) =
+                        (batch, self.zoomed_icons.get(&(item_id.clone(), target_px)))
+                    {
+                        draw_icon_shadow(self, b);
+                        let side_dip = target_px as f32 / dpi;
+                        let ix = if !x_moving {
+                            (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                        } else {
+                            anchor_cx - side_dip * 0.5
+                        };
+                        let iy = if !translating {
+                            (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                        } else {
+                            center_y - side_dip * 0.5
+                        };
+                        if b.blit(
+                            zoomed_icon,
+                            [ix, iy, ix + side_dip, iy + side_dip],
+                            !translating,
+                        ) {
+                            if let Some(fs_q) = font_size_q {
+                                if let Some((_, _, zoomed_label, _, zoomed_shadow)) =
+                                    self.zoomed_labels.get(&(item_id.clone(), fs_q))
+                                {
+                                    let unscaled_y = r[1] + lift + icon_size as f32 + 14.0;
+                                    let label_top = center_y + (unscaled_y - center_y) * scale;
+                                    let mut rect = render::label_rect(
+                                        zoomed_label,
+                                        anchor_cx,
+                                        label_top,
+                                        dpi,
+                                        false,
+                                    );
+                                    let lw_px = zoomed_label.pixel_size()[0] as f32;
+                                    let lh_px = zoomed_label.pixel_size()[1] as f32;
+                                    if !x_moving {
+                                        let lx = (anchor_cx * dpi - lw_px * 0.5).round() / dpi;
+                                        rect[0] = lx;
+                                        rect[2] = lx + lw_px / dpi;
+                                    }
+                                    if !translating {
+                                        let ly = (label_top * dpi).round() / dpi;
+                                        rect[1] = ly;
+                                        rect[3] = ly + lh_px / dpi;
+                                    }
+                                    if text_has_shadow {
+                                        if let Some((pad, shadow)) = zoomed_shadow {
+                                            let spread = *pad as f32 / dpi;
+                                            let mut shadow_rect = [
+                                                rect[0] - spread + 0.2 * scale,
+                                                rect[1] - spread + 0.65 * scale,
+                                                rect[2] + spread + 0.2 * scale,
+                                                rect[3] + spread + 0.65 * scale,
+                                            ];
+                                            if !x_moving {
+                                                let sx = (shadow_rect[0] * dpi).round() / dpi;
+                                                shadow_rect[2] =
+                                                    sx + shadow.pixel_size()[0] as f32 / dpi;
+                                                shadow_rect[0] = sx;
+                                            }
+                                            b.blit(shadow, shadow_rect, !translating);
+                                        }
+                                    }
+                                    b.blit(zoomed_label, rect, !translating);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            } else if let (Some(b), Some((_, rest_icon))) =
+                (batch, self.scaled_icons.get(&item_id))
+            {
+                draw_icon_shadow(self, b);
+                let size_dip = icon_size as f32 * eff_scale;
+                let icon_rect = [
+                    anchor_cx - size_dip * 0.5,
+                    center_y - size_dip * 0.5,
+                    anchor_cx + size_dip * 0.5,
+                    center_y + size_dip * 0.5,
+                ];
+                if b.blit_scaled(rest_icon, icon_rect, [anchor_cx, center_y], 1.0) {
+                    if labels_visible {
+                        if let Some((_, rest_label)) = self.labels.get(&item_id) {
+                            let y = r[1] + lift + icon_size as f32 + 14.0;
+                            let rect = render::label_rect(
+                                rest_label,
+                                anchor_cx,
+                                y,
+                                dpi,
+                                !translating && !x_moving,
+                            );
+                            if text_has_shadow {
+                                if let Some((pad, shadow)) = self.label_shadows.get(&item_id) {
+                                    let spread = *pad as f32 / dpi;
+                                    b.blit_scaled(
+                                        shadow,
+                                        [
+                                            rect[0] - spread + 0.2,
+                                            rect[1] - spread + 0.65,
+                                            rect[2] + spread + 0.2,
+                                            rect[3] + spread + 0.65,
+                                        ],
+                                        [anchor_cx, center_y],
+                                        scale,
+                                    );
+                                }
+                            }
+                            b.blit_scaled(rest_label, rect, [anchor_cx, center_y], scale);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        if !ghost && (resizing_drag || (!zoomed && tilt.abs() < 0.001)) {
+            if let Some((_, icon)) = self.scaled_icons.get(&item_id) {
                 let icon_id = icon.identity();
                 let dpi_bits = dpi.to_bits();
                 let label_key = if labels_visible {
-                    self.labels.get(&item.id).map(|(k, _)| k)
+                    self.labels.get(&item_id).map(|(k, _)| k)
                 } else {
                     None
                 };
@@ -501,7 +988,7 @@ impl App {
                     (64. * (r[3] - r[1])).round() as i32,
                 ];
                 let same_style = |old: &TileKey| {
-                    old.name == item.name
+                    old.name == item_name
                         && old.icon_id == icon_id
                         && old.dpi_bits == dpi_bits
                         && old.text_color == p.text
@@ -512,23 +999,23 @@ impl App {
                 let live_reuse = resizing
                     && self
                         .tile_cache
-                        .get(&item.id)
+                        .get(&item_id)
                         .is_some_and(|(old, _, _)| same_style(old));
                 let exact_hit = self
                     .tile_cache
-                    .get(&item.id)
+                    .get(&item_id)
                     .is_some_and(|(old, _, _)| same_style(old) && old.size_q == size_q);
                 if !live_reuse && !exact_hit {
                     let icon_shadow = self
                         .icon_shadows
-                        .get(&item.id)
+                        .get(&item_id)
                         .map(|(p, image)| (*p, image));
                     let label = if labels_visible {
-                        self.labels.get(&item.id).map(|(_, image)| {
+                        self.labels.get(&item_id).map(|(_, image)| {
                             (
                                 image,
                                 self.label_shadows
-                                    .get(&item.id)
+                                    .get(&item_id)
                                     .map(|(p, image)| (*p, image)),
                             )
                         })
@@ -545,7 +1032,7 @@ impl App {
                         dpi,
                     ) {
                         let key = TileKey {
-                            name: item.name.clone(),
+                            name: item_name.clone(),
                             icon_id,
                             dpi_bits,
                             text_color: p.text,
@@ -554,37 +1041,42 @@ impl App {
                             label_key: label_key.cloned(),
                             size_q,
                         };
-                        self.tile_cache.insert(item.id.clone(), (key, pad, image));
+                        self.tile_cache.insert(item_id.clone(), (key, pad, image));
                     }
                 }
-                if let Some((cached_key, pad, image)) = self.tile_cache.get(&item.id) {
+                if let Some((cached_key, pad, image)) = self.tile_cache.get(&item_id) {
                     let size = image.pixel_size();
                     let width = size[0] as f32 / dpi;
                     let height = size[1] as f32 / dpi;
-                    let center = (r[0] + r[2]) * 0.5;
                     let left = if x_moving {
                         center - width * 0.5
                     } else {
-                        (((r[0] + r[2]) * dpi - size[0] as f32) * 0.5).round() / dpi
+                        let x_in_tile_px =
+                            ((pad + (r[2] - r[0]) * 0.5) * dpi - rest_px as f32 * 0.5).round();
+                        (rest_icon_left_px - x_in_tile_px) / dpi
                     };
                     let key_matches = same_style(cached_key) && cached_key.size_q == size_q;
-                    if !resizing && tilt.abs() < 0.001 && key_matches && scaled_or_lifted {
+                    if !resizing && tilt.abs() < 0.001 && key_matches && lifted {
+                        let rect = [
+                            left,
+                            r[1] + lift - pad,
+                            left + width,
+                            r[1] + lift - pad + height,
+                        ];
+                        let lift_snapped =
+                            !translating && (lift * dpi - (lift * dpi).round()).abs() < 0.01;
                         if let Some(b) = batch {
-                            let center_y = r[1] + lift + 8. + icon_size as f32 * 0.5;
-                            if b.blit_scaled(
-                                image,
-                                [
-                                    left,
-                                    r[1] + lift - pad,
-                                    left + width,
-                                    r[1] + lift - pad + height,
-                                ],
-                                [center, center_y],
-                                scale,
-                            ) {
+                            if b.blit(image, rect, lift_snapped) {
                                 return;
                             }
                         }
+                        let canvas = Canvas::new(dc, dpi);
+                        if lift_snapped {
+                            canvas.image_snapped(image, rect);
+                        } else {
+                            canvas.image(image, rect);
+                        }
+                        return;
                     } else if resizing || !scaled_or_lifted {
                         let rect = [
                             left,
@@ -616,6 +1108,48 @@ impl App {
                 }
             }
         }
+        let eff_scale = if zoomed && !ghost {
+            Self::zoomed_eff_scale(icon_size, dpi, scale)
+        } else {
+            scale
+        };
+        let sprite_scale = if zoomed && ghost && scale > 1.0 {
+            1.06f32.max(scale)
+        } else if zoomed && !ghost && scale >= 1.0 {
+            if scale > Self::HOVER_STEADY_SCALE + 0.001 {
+                scale
+            } else {
+                Self::HOVER_STEADY_SCALE
+            }
+        } else {
+            scale
+        };
+        let sprite_eff_scale = if zoomed && !ghost {
+            Self::zoomed_eff_scale(icon_size, dpi, sprite_scale)
+        } else {
+            sprite_scale
+        };
+        let icon_target_px = if zoomed {
+            (icon_size as f32 * sprite_eff_scale * dpi).round().max(1.) as u32
+        } else {
+            rest_px
+        };
+        if zoomed {
+            self.ensure_zoomed_icon(&item_id, icon_target_px);
+        }
+        let zoomed_label_fs_q = if labels_visible && zoomed {
+            Some(self.ensure_zoomed_label(
+                &item_id,
+                &item_name,
+                r[2] - r[0],
+                sprite_scale,
+                dpi,
+                p.text,
+                text_has_shadow,
+            ))
+        } else {
+            None
+        };
         let canvas = Canvas::new(dc, dpi);
         if ghost {
             let cx = (r[0] + r[2]) / 2.;
@@ -639,14 +1173,19 @@ impl App {
             }
             canvas.glass_surface(r, 20., 48, self.dock.light);
         }
-        let size = icon_size as f32 * if ghost { 1. } else { scale };
+        let size = icon_size as f32 * if ghost { 1. } else { eff_scale };
         let center = (r[0] + r[2]) / 2.;
         let y = r[1] + 8. + lift + (icon_size as f32 - size) / 2.;
         let icon_rect = [center - size / 2., y, center + size / 2., y + size];
-        if let Some((pad, shadow)) = self.icon_shadows.get(&item.id) {
-            let px = (icon_size as f32 * dpi * 1.12).ceil();
+        if let Some((pad, shadow)) = self.icon_shadows.get(&item_id) {
+            let px = self
+                .scaled_icons
+                .get(&item_id)
+                .map_or((icon_size as f32 * dpi).round().max(1.), |(_, img)| {
+                    img.pixel_size()[0].max(1) as f32
+                });
             let spread = *pad as f32 / px * size;
-            let draw = if ghost || (scale - 1.).abs() > 0.0001 {
+            let draw = if ghost || zoomed {
                 Canvas::image_cpu
             } else {
                 Canvas::image
@@ -662,13 +1201,20 @@ impl App {
                 ],
             );
         }
-        match self.icons.get(&item.id) {
+        match self.icons.get(&item_id) {
             Some(Icon::Image(image)) => {
-                let image = self
-                    .scaled_icons
-                    .get(&item.id)
-                    .map_or(image, |(_, image)| image);
-                if ghost || (scale - 1.).abs() > 0.0001 {
+                let image = if zoomed {
+                    self.zoomed_icons
+                        .get(&(item_id.clone(), icon_target_px))
+                        .map(|(_, _, img)| img)
+                        .or_else(|| self.scaled_icons.get(&item_id).map(|(_, img)| img))
+                        .unwrap_or(image)
+                } else {
+                    self.scaled_icons
+                        .get(&item_id)
+                        .map_or(image, |(_, img)| img)
+                };
+                if ghost || zoomed {
                     canvas.image_cpu(image, icon_rect);
                 } else {
                     canvas.image(image, icon_rect);
@@ -690,13 +1236,82 @@ impl App {
             _ => {
                 canvas.round(icon_rect, 12., p.text, 25, false, false);
                 let mut buf = [0u8; 4];
-                let ch = item.name.chars().next().unwrap_or('·').encode_utf8(&mut buf);
+                let ch = item_name.chars().next().unwrap_or('·').encode_utf8(&mut buf);
                 canvas.text(ch, icon_rect, size * 0.5, true, p.text, 1);
             }
         }
         if labels_visible {
-            if let Some((_, image)) = self.labels.get(&item.id) {
-                let y = r[1] + icon_size as f32 + 14.;
+            if let Some(fs_q) = zoomed_label_fs_q {
+                if let Some((_, _, zoomed_label, _, zoomed_shadow)) =
+                    self.zoomed_labels.get(&(item_id.clone(), fs_q))
+                {
+                    if ghost {
+                        let y = r[1] + icon_size as f32 + 14.;
+                        let w = zoomed_label.pixel_size()[0] as f32 / (dpi * sprite_scale);
+                        let h = zoomed_label.pixel_size()[1] as f32 / (dpi * sprite_scale);
+                        let rect = [center - w * 0.5, y, center + w * 0.5, y + h];
+                        let clip = render::label_clip(r[2] - r[0] - 6., center, y, dpi, false);
+                        if let Some((pad, shadow)) = zoomed_shadow {
+                            let spread = *pad as f32 / (dpi * sprite_scale);
+                            canvas.clipped_image(
+                                shadow,
+                                [
+                                    rect[0] - spread + 0.2,
+                                    y - spread + 0.65,
+                                    rect[2] + spread + 0.2,
+                                    rect[3] + spread + 0.65,
+                                ],
+                                [
+                                    clip[0] - spread,
+                                    y - spread,
+                                    clip[2] + spread,
+                                    clip[3] + spread + 1.,
+                                ],
+                            );
+                        }
+                        canvas.clipped_image(zoomed_label, rect, clip);
+                    } else {
+                        let rel = scale / sprite_scale;
+                        let center_y = r[1] + lift + 8. + icon_size as f32 * 0.5;
+                        let unscaled_y = r[1] + lift + icon_size as f32 + 14.;
+                        let label_top = center_y + (unscaled_y - center_y) * scale;
+                        let w = zoomed_label.pixel_size()[0] as f32 / dpi * rel;
+                        let h = zoomed_label.pixel_size()[1] as f32 / dpi * rel;
+                        let settled = (scale - sprite_scale).abs() < 0.001;
+                        let (lx, ly) = if !translating && settled {
+                            (
+                                (center * dpi - zoomed_label.pixel_size()[0] as f32 * 0.5).round()
+                                    / dpi,
+                                (label_top * dpi).round() / dpi,
+                            )
+                        } else {
+                            (center - w * 0.5, label_top)
+                        };
+                        let rect = [lx, ly, lx + w, ly + h];
+                        let clip = [rect[0], rect[1], rect[2], rect[3]];
+                        if let Some((pad, shadow)) = zoomed_shadow {
+                            let spread = *pad as f32 / dpi * rel;
+                            canvas.clipped_image(
+                                shadow,
+                                [
+                                    rect[0] - spread + 0.2 * scale,
+                                    rect[1] - spread + 0.65 * scale,
+                                    rect[2] + spread + 0.2 * scale,
+                                    rect[3] + spread + 0.65 * scale,
+                                ],
+                                [
+                                    clip[0] - spread,
+                                    rect[1] - spread,
+                                    clip[2] + spread,
+                                    clip[3] + spread + 1.,
+                                ],
+                            );
+                        }
+                        canvas.clipped_image(zoomed_label, rect, clip);
+                    }
+                }
+            } else if let Some((_, image)) = self.labels.get(&item_id) {
+                let y = r[1] + if ghost { 0. } else { lift } + icon_size as f32 + 14.;
                 let rect = render::label_rect(
                     image,
                     (r[0] + r[2]) * 0.5,
@@ -711,7 +1326,7 @@ impl App {
                     dpi,
                     !translating && !ghost,
                 );
-                if let Some((pad, shadow)) = self.label_shadows.get(&item.id) {
+                if let Some((pad, shadow)) = self.label_shadows.get(&item_id) {
                     let spread = *pad as f32 / dpi;
                     canvas.clipped_image(
                         shadow,
@@ -753,7 +1368,10 @@ impl App {
         let row = self.row_height();
         let top = self.grid_top();
         let (visible, grid_layout) = self.cached_visible_and_layout(hwnd);
-        if self.tile_cache.len() > 128 {
+        if self.tile_cache.len() > 128
+            || self.zoomed_icons.len() > 64
+            || self.zoomed_labels.len() > 64
+        {
             let keep: std::collections::HashSet<&str> = self
                 .dock
                 .items
@@ -762,11 +1380,73 @@ impl App {
                 .map(|i| i.id.as_str())
                 .chain(visible.iter().map(|i| self.dock.items[*i].id.as_str()))
                 .collect();
-            self.tile_cache.retain(|id, _| keep.contains(id.as_str()));
-            self.labels.retain(|id, _| keep.contains(id.as_str()));
-            self.label_shadows.retain(|id, _| keep.contains(id.as_str()));
-            self.scaled_icons.retain(|id, _| keep.contains(id.as_str()));
-            self.icon_shadows.retain(|id, _| keep.contains(id.as_str()));
+            if self.tile_cache.len() > 128 {
+                self.tile_cache.retain(|id, _| keep.contains(id.as_str()));
+                self.labels.retain(|id, _| keep.contains(id.as_str()));
+                self.label_shadows.retain(|id, _| keep.contains(id.as_str()));
+                self.scaled_icons.retain(|id, _| keep.contains(id.as_str()));
+                self.icon_shadows.retain(|id, _| keep.contains(id.as_str()));
+            }
+            if self.zoomed_icons.len() > 64 || self.zoomed_labels.len() > 64 {
+                self.zoomed_icons.retain(|(id, _), _| keep.contains(id.as_str()));
+                self.zoomed_labels.retain(|(id, _), _| keep.contains(id.as_str()));
+                if self.zoomed_icons.len() > 64 || self.zoomed_labels.len() > 64 {
+                    let mut active: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    if let Some(id) = self.motion.hovered.as_deref() {
+                        active.insert(id);
+                    }
+                    if let Some(id) = self.motion.pressed.as_deref() {
+                        active.insert(id);
+                    }
+                    if let Some(pos) = self.hover {
+                        if let Some(&idx) = visible.get(pos) {
+                            active.insert(self.dock.items[idx].id.as_str());
+                        }
+                    }
+                    if let Some(d) = self.tile_drag.as_ref().filter(|d| d.active) {
+                        active.insert(d.id.as_str());
+                    }
+                    if let Some(l) = self.motion.landing.as_ref() {
+                        active.insert(l.id.as_str());
+                    }
+                    for (id, node) in &self.motion.nodes {
+                        if node.scale.moving(now)
+                            || node.lift.moving(now)
+                            || (node.scale.sample(now) - 1.0).abs() >= 0.0001
+                            || node.lift.sample(now).abs() >= 0.0001
+                        {
+                            active.insert(id.as_str());
+                        }
+                    }
+                    if self.zoomed_icons.len() > 64 {
+                        let mut victims: Vec<((String, u32), u64)> = self
+                            .zoomed_icons
+                            .iter()
+                            .filter(|((id, _), _)| !active.contains(id.as_str()))
+                            .map(|(k, (_, seq, _))| (k.clone(), *seq))
+                            .collect();
+                        victims.sort_by_key(|(_, seq)| *seq);
+                        let excess = self.zoomed_icons.len() - 64;
+                        for (k, _) in victims.into_iter().take(excess) {
+                            self.zoomed_icons.remove(&k);
+                        }
+                    }
+                    if self.zoomed_labels.len() > 64 {
+                        let mut victims: Vec<((String, i32), u64)> = self
+                            .zoomed_labels
+                            .iter()
+                            .filter(|((id, _), _)| !active.contains(id.as_str()))
+                            .map(|(k, (_, seq, _, _, _))| (k.clone(), *seq))
+                            .collect();
+                        victims.sort_by_key(|(_, seq)| *seq);
+                        let excess = self.zoomed_labels.len() - 64;
+                        for (k, _) in victims.into_iter().take(excess) {
+                            self.zoomed_labels.remove(&k);
+                        }
+                    }
+                }
+            }
         }
         let has_add = self.query.trim().is_empty() && self.group_selection.is_none();
         let total = visible.len() + usize::from(has_add);

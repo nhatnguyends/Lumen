@@ -376,6 +376,170 @@ impl Target {
             }
         }
     }
+    pub unsafe fn draw_area(
+        self,
+        source: &[u8],
+        size: [usize; 2],
+        r: [f32; 4],
+        transform: [f32; 4],
+        opacity: f32,
+        tint: Option<[f32; 3]>,
+    ) {
+        if transform[3].abs() >= 0.00001
+            || transform[2] <= 0.00001
+            || size[0] == 0
+            || size[1] == 0
+            || (r[2] - r[0]) <= 0.0
+            || (r[3] - r[1]) <= 0.0
+        {
+            self.draw(source, size, r, transform, opacity, tint);
+            return;
+        }
+        let [cx, cy, scale, _] = transform;
+        let dst = if (scale - 1.).abs() < 0.00001 {
+            r
+        } else {
+            [
+                cx + (r[0] - cx) * scale,
+                cy + (r[1] - cy) * scale,
+                cx + (r[2] - cx) * scale,
+                cy + (r[3] - cy) * scale,
+            ]
+        };
+        let dst_w = dst[2] - dst[0];
+        let dst_h = dst[3] - dst[1];
+        if dst_w <= 0.0 || dst_h <= 0.0 {
+            return;
+        }
+        let span_x = size[0] as f32 / dst_w;
+        let span_y = size[1] as f32 / dst_h;
+        if span_x <= 1.05 || span_y <= 1.05 || span_x > 3.5 || span_y > 3.5 {
+            self.draw(source, size, r, transform, opacity, tint);
+            return;
+        }
+        let left = (dst[0].floor() as i32).max(self.clip[0]).max(0);
+        let top = (dst[1].floor() as i32).max(self.clip[1]).max(0);
+        let right = (dst[2].ceil() as i32)
+            .min(self.clip[2])
+            .min(self.width as i32);
+        let bottom = (dst[3].ceil() as i32)
+            .min(self.clip[3])
+            .min(self.height as i32);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let opacity_i = (opacity.clamp(0., 1.) * 256.).round() as u32;
+        if opacity_i == 0 {
+            return;
+        }
+        #[derive(Clone, Copy)]
+        struct TapList {
+            len: usize,
+            taps: [(usize, u32); 5],
+        }
+        let build_taps = |a: i32, b: i32, start: f32, span: f32, src_len: usize| -> Vec<TapList> {
+            (a..b)
+                .map(|p| {
+                    let s0 = ((p as f32 - start) * span).max(0.0);
+                    let s1 = ((p as f32 + 1.0 - start) * span).min(src_len as f32);
+                    let mut list = TapList {
+                        len: 0,
+                        taps: [(0, 0); 5],
+                    };
+                    if s1 <= s0 {
+                        return list;
+                    }
+                    let i0 = (s0.floor() as usize).min(src_len - 1);
+                    let i1 = (s1.ceil() as usize).saturating_sub(1).min(src_len - 1);
+                    let mut sum = 0u32;
+                    let mut max_idx = 0usize;
+                    let mut max_w = 0u32;
+                    for i in i0..=i1 {
+                        if list.len >= 5 {
+                            break;
+                        }
+                        let overlap = (((i + 1) as f32).min(s1) - (i as f32).max(s0)).max(0.0);
+                        let w = ((overlap / span) * 1024.0).round() as u32;
+                        if w > 0 {
+                            if w > max_w {
+                                max_w = w;
+                                max_idx = list.len;
+                            }
+                            list.taps[list.len] = (i, w);
+                            list.len += 1;
+                            sum += w;
+                        }
+                    }
+                    if sum > 1024 && list.len > 0 {
+                        list.taps[max_idx].1 = list.taps[max_idx].1.saturating_sub(sum - 1024);
+                    }
+                    list
+                })
+                .collect()
+        };
+        let xs = build_taps(left, right, dst[0], span_x, size[0]);
+        let ys = build_taps(top, bottom, dst[1], span_y, size[1]);
+        let tint_i = tint.map(|t| t.map(|c| (c.clamp(0., 1.) * 256.).round() as u32));
+        let channels = if self.opaque { 3 } else { 4 };
+        let dest = std::slice::from_raw_parts_mut(self.bits, self.width * self.height * 4);
+        for (yy, y_list) in ys.iter().enumerate() {
+            if y_list.len == 0 {
+                continue;
+            }
+            let dst_row = (top as usize + yy) * self.width * 4;
+            for (xx, x_list) in xs.iter().enumerate() {
+                if x_list.len == 0 {
+                    continue;
+                }
+                let mut acc = [0u32; 4];
+                for &(sy, wy) in &y_list.taps[..y_list.len] {
+                    let row = &source[sy * size[0] * 4..(sy + 1) * size[0] * 4];
+                    for &(sx, wx) in &x_list.taps[..x_list.len] {
+                        let s = sx * 4;
+                        let a = row[s + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        let w = wx * wy;
+                        acc[3] += a * w;
+                        if tint_i.is_none() {
+                            acc[0] += row[s] as u32 * w;
+                            acc[1] += row[s + 1] as u32 * w;
+                            acc[2] += row[s + 2] as u32 * w;
+                        }
+                    }
+                }
+                if acc[3] == 0 {
+                    continue;
+                }
+                let a_255 = (acc[3] + (1 << 19)) >> 20;
+                let alpha = ((a_255 * opacity_i + 128) >> 8).min(255);
+                if alpha == 0 {
+                    continue;
+                }
+                let inv = 255 - alpha;
+                let offset = dst_row + (left as usize + xx) * 4;
+                if let Some(t) = tint_i {
+                    for c in 0..3 {
+                        let value = (t[c] * alpha + 128) >> 8;
+                        dest[offset + c] =
+                            (value + (dest[offset + c] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                } else {
+                    for c in 0..3 {
+                        let c_255 = (acc[c] + (1 << 19)) >> 20;
+                        let value = ((c_255 * opacity_i + 128) >> 8).min(alpha);
+                        dest[offset + c] =
+                            (value + (dest[offset + c] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+                if channels == 4 {
+                    dest[offset + 3] =
+                        (alpha + (dest[offset + 3] as u32 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
     // The UI thread owns this DIB; callers flush GDI/GDI+ before accessing it.
     pub unsafe fn draw(
         self,
@@ -830,6 +994,52 @@ mod tests {
                     "opaque={opaque} opacity={opacity} max_diff={max_diff}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn draw_area_conserves_alpha_energy_across_subpixel_shifts() {
+        // 2x supersampled thin 2px vertical bar centered in a 24x24 buffer.
+        let sw = 24usize;
+        let sh = 24usize;
+        let mut src = vec![0u8; sw * sh * 4];
+        for y in 4..20 {
+            for x in 11..13 {
+                let i = (y * sw + x) * 4;
+                src[i] = 255;
+                src[i + 1] = 255;
+                src[i + 2] = 255;
+                src[i + 3] = 255;
+            }
+        }
+
+        let mut energies = Vec::new();
+        for shift in [0.0f32, 0.25, 0.5, 0.75] {
+            let mut dst = vec![0u8; 24 * 24 * 4];
+            unsafe {
+                let target = Target {
+                    bits: dst.as_mut_ptr(),
+                    width: 24,
+                    height: 24,
+                    clip: [0, 0, 24, 24],
+                    opaque: false,
+                };
+                let r = [4.0 + shift, 4.0, 16.0 + shift, 16.0];
+                let cx = 10.0 + shift;
+                let cy = 10.0;
+                target.draw_area(&src, [sw, sh], r, [cx, cy, 0.96, 0.], 1.0, None);
+            }
+            let sum_a: u64 = dst.chunks_exact(4).map(|p| p[3] as u64).sum();
+            energies.push(sum_a as f64);
+        }
+        let mean = energies.iter().sum::<f64>() / energies.len() as f64;
+        assert!(mean > 1000.0);
+        for (idx, e) in energies.iter().enumerate() {
+            let rel = (e - mean).abs() / mean;
+            assert!(
+                rel < 0.01,
+                "shift idx {idx}: area downsampler energy {e:.1} drifted >1% from mean {mean:.1} (rel={rel:.4})"
+            );
         }
     }
 }

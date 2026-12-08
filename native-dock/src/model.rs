@@ -36,6 +36,25 @@ fn app_kind() -> String {
     "app".into()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortBy {
+    #[default]
+    Manual,
+    Name,
+    DateModified,
+    Type,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SortOrder {
+    #[default]
+    Ascending,
+    Descending,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Dock {
@@ -57,6 +76,8 @@ pub struct Dock {
     pub show_search: bool,
     pub sync_desktop: bool,
     pub theme: String,
+    pub sort_by: SortBy,
+    pub sort_order: SortOrder,
     #[serde(default = "default_pinned_widgets")]
     pub pinned_widgets: Vec<String>,
 }
@@ -83,6 +104,8 @@ impl Default for Dock {
             show_search: true,
             sync_desktop: true,
             theme: "custom:#3A4C76".into(),
+            sort_by: SortBy::Manual,
+            sort_order: SortOrder::Ascending,
             pinned_widgets: default_pinned_widgets(),
         }
     }
@@ -268,6 +291,9 @@ impl Dock {
             size[1] = size[1].clamp(crate::geometry::DOCK_MIN[1], 1000);
         }
         dock.items.retain(|i| !i.target.trim().is_empty());
+        if dock.sort_by != SortBy::Manual {
+            dock.apply_sort();
+        }
         Ok(dock)
     }
     pub fn add(&mut self, target: &str) -> bool {
@@ -406,6 +432,163 @@ impl Dock {
         }
         Ok(())
     }
+    pub fn apply_sort(&mut self) -> bool {
+        if self.sort_by == SortBy::Manual {
+            return false;
+        }
+        let (pinned, catalog): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|i| !i.catalog);
+        let before_ids: Vec<String> = pinned.iter().map(|i| i.id.clone()).collect();
+
+        struct SortMeta {
+            folded_name: String,
+            lower_name: String,
+            modified: Option<std::time::SystemTime>,
+            size: Option<u64>,
+            type_key: String,
+        }
+
+        let need_modified = self.sort_by == SortBy::DateModified;
+        let need_size = self.sort_by == SortBy::Size;
+        let need_type = self.sort_by == SortBy::Type;
+
+        let meta: Vec<SortMeta> = pinned
+            .iter()
+            .map(|item| {
+                let fs_meta = if need_modified || need_size {
+                    fs::metadata(&item.target).ok()
+                } else {
+                    None
+                };
+                SortMeta {
+                    folded_name: crate::catalog::fold(&item.name),
+                    lower_name: item.name.to_lowercase(),
+                    modified: if need_modified {
+                        fs_meta.as_ref().and_then(|m| m.modified().ok())
+                    } else {
+                        None
+                    },
+                    size: if need_size {
+                        fs_meta.as_ref().filter(|m| m.is_file()).map(|m| m.len())
+                    } else {
+                        None
+                    },
+                    type_key: if need_type {
+                        item_type_key(item)
+                    } else {
+                        String::new()
+                    },
+                }
+            })
+            .collect();
+
+        let sort_by = self.sort_by;
+        let sort_order = self.sort_order;
+        let apply_dir = |ord: std::cmp::Ordering| {
+            if sort_order == SortOrder::Descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        };
+        let name_tie = |a: usize, b: usize| {
+            compare_natural(&meta[a].folded_name, &meta[b].folded_name)
+                .then_with(|| meta[a].lower_name.cmp(&meta[b].lower_name))
+                .then_with(|| pinned[a].name.cmp(&pinned[b].name))
+                .then_with(|| pinned[a].id.cmp(&pinned[b].id))
+        };
+        let cmp_indices = |a: &usize, b: &usize| -> std::cmp::Ordering {
+            let (a, b) = (*a, *b);
+            match sort_by {
+                SortBy::Name => apply_dir(
+                    compare_natural(&meta[a].folded_name, &meta[b].folded_name)
+                        .then_with(|| meta[a].lower_name.cmp(&meta[b].lower_name))
+                        .then_with(|| pinned[a].name.cmp(&pinned[b].name)),
+                )
+                .then_with(|| pinned[a].id.cmp(&pinned[b].id)),
+                SortBy::DateModified => {
+                    use std::cmp::Ordering::*;
+                    let ord = match (meta[a].modified, meta[b].modified) {
+                        (Some(x), Some(y)) => apply_dir(x.cmp(&y)),
+                        (Some(_), None) => Less,
+                        (None, Some(_)) => Greater,
+                        (None, None) => Equal,
+                    };
+                    ord.then_with(|| name_tie(a, b))
+                }
+                SortBy::Size => {
+                    use std::cmp::Ordering::*;
+                    let ord = match (meta[a].size, meta[b].size) {
+                        (Some(x), Some(y)) => apply_dir(x.cmp(&y)),
+                        (Some(_), None) => Less,
+                        (None, Some(_)) => Greater,
+                        (None, None) => Equal,
+                    };
+                    ord.then_with(|| name_tie(a, b))
+                }
+                SortBy::Type => {
+                    apply_dir(compare_natural(&meta[a].type_key, &meta[b].type_key))
+                        .then_with(|| name_tie(a, b))
+                }
+                SortBy::Manual => std::cmp::Ordering::Equal,
+            }
+        };
+
+        let mut counts = std::collections::HashMap::new();
+        for item in &pinned {
+            if let Some(group) = item.group.as_deref().filter(|s| !s.is_empty()) {
+                *counts.entry(group).or_insert(0usize) += 1;
+            }
+        }
+
+        let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+        let mut singles: Vec<usize> = Vec::new();
+        for (i, item) in pinned.iter().enumerate() {
+            if let Some(group) = item
+                .group
+                .as_deref()
+                .filter(|s| !s.is_empty() && counts.get(*s).copied().unwrap_or(0) >= 2)
+            {
+                if let Some((_, members)) = groups.iter_mut().find(|(g, _)| *g == group) {
+                    members.push(i);
+                } else {
+                    groups.push((group, vec![i]));
+                }
+            } else {
+                singles.push(i);
+            }
+        }
+
+        for (_, members) in &mut groups {
+            members.sort_by(cmp_indices);
+        }
+        singles.sort_by(cmp_indices);
+        let group_lists: Vec<Vec<usize>> = groups.into_iter().map(|(_, members)| members).collect();
+
+        let mut slots: Vec<Option<Item>> = pinned.into_iter().map(Some).collect();
+        let mut rebuilt = Vec::with_capacity(slots.len());
+        for members in group_lists {
+            for idx in members {
+                if let Some(item) = slots[idx].take() {
+                    rebuilt.push(item);
+                }
+            }
+        }
+        for idx in singles {
+            if let Some(item) = slots[idx].take() {
+                rebuilt.push(item);
+            }
+        }
+
+        let changed = rebuilt
+            .iter()
+            .map(|i| i.id.as_str())
+            .ne(before_ids.iter().map(String::as_str));
+        self.items = rebuilt;
+        self.items.extend(catalog);
+        changed
+    }
     pub fn commit_drag(&mut self, order: &[String], moved: &str, group: Option<&str>) -> bool {
         let (pinned, catalog): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
             .into_iter()
@@ -413,6 +596,9 @@ impl Dock {
         self.items = pinned;
         let success = self.commit_pinned_drag(order, moved, group);
         self.items.extend(catalog);
+        if success {
+            self.sort_by = SortBy::Manual;
+        }
         success
     }
     fn commit_pinned_drag(&mut self, order: &[String], moved: &str, group: Option<&str>) -> bool {
@@ -458,6 +644,81 @@ impl Dock {
         true
     }
 }
+fn compare_natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ia = a.char_indices().peekable();
+    let mut ib = b.char_indices().peekable();
+    while let (Some(&(pa, ca)), Some(&(pb, cb))) = (ia.peek(), ib.peek()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let mut end_a = pa;
+            while let Some(&(idx, ch)) = ia.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                end_a = idx + ch.len_utf8();
+                ia.next();
+            }
+            let mut end_b = pb;
+            while let Some(&(idx, ch)) = ib.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                end_b = idx + ch.len_utf8();
+                ib.next();
+            }
+            let run_a = &a[pa..end_a];
+            let run_b = &b[pb..end_b];
+            let trim_a = run_a.trim_start_matches('0');
+            let trim_b = run_b.trim_start_matches('0');
+            let ord = trim_a
+                .len()
+                .cmp(&trim_b.len())
+                .then_with(|| trim_a.cmp(trim_b))
+                .then_with(|| run_a.len().cmp(&run_b.len()));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            ia.next();
+            ib.next();
+            let ord = ca.cmp(&cb);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+    }
+    ia.peek().is_some().cmp(&ib.peek().is_some())
+}
+
+fn item_type_key(item: &Item) -> String {
+    if item.kind == "folder" || Path::new(&item.target).is_dir() {
+        return "file folder".into();
+    }
+    match item.kind.as_str() {
+        "shell" => return "system".into(),
+        "aumid" => return "application".into(),
+        "url" => return "internet shortcut".into(),
+        _ => {}
+    }
+    match Path::new(&item.target)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        Some(ext) if matches!(ext.as_str(), "exe" | "com" | "msi" | "appref-ms") => {
+            "application".into()
+        }
+        Some(ext) if ext == "lnk" => "shortcut".into(),
+        Some(ext) if ext == "url" => "internet shortcut".into(),
+        Some(ext) => format!("{ext} file"),
+        None => if item.kind == "app" {
+            "application"
+        } else {
+            "file"
+        }
+        .into(),
+    }
+}
+
 pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     text.as_ref().encode_wide().chain(Some(0)).collect()
@@ -686,5 +947,164 @@ mod tests {
         assert_eq!(d.items[2].group.as_deref(), Some("h"));
         let duplicate = vec![ids[0].clone(); 4];
         assert!(!d.commit_drag(&duplicate, &ids[0], None));
+    }
+    #[test]
+    fn sort_keeps_groups_at_top_and_sorts_inside_groups_by_name() {
+        let mut dock = Dock::default();
+        for name in ["Single B", "App 10", "App 2", "Đèn", "Single A", "An", "CatalogOnly"] {
+            dock.add(&format!("C:\\Apps\\{name}.exe"));
+        }
+        dock.items[1].group = Some("grp".into());
+        dock.items[2].group = Some("grp".into());
+        dock.items[3].group = Some("grp".into());
+        dock.items[5].group = Some("grp".into());
+        dock.items[6].catalog = true;
+
+        dock.sort_by = SortBy::Name;
+        dock.sort_order = SortOrder::Ascending;
+        assert!(dock.apply_sort());
+
+        let pinned_names: Vec<&str> = dock
+            .items
+            .iter()
+            .filter(|i| !i.catalog)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(
+            pinned_names,
+            vec!["An", "App 2", "App 10", "Đèn", "Single A", "Single B"]
+        );
+        assert!(dock.items.last().unwrap().catalog);
+        assert_eq!(dock.items.last().unwrap().name, "CatalogOnly");
+
+        dock.sort_order = SortOrder::Descending;
+        assert!(dock.apply_sort());
+        let pinned_desc: Vec<&str> = dock
+            .items
+            .iter()
+            .filter(|i| !i.catalog)
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(
+            pinned_desc,
+            vec!["Đèn", "App 10", "App 2", "An", "Single B", "Single A"]
+        );
+    }
+    #[test]
+    fn sort_by_type_date_modified_and_size_match_explorer_semantics() {
+        let root = temp();
+        let alpha_txt = root.join("alpha.txt");
+        let beta_png = root.join("beta.png");
+        let gamma_exe = root.join("gamma.exe");
+        fs::write(&alpha_txt, vec![b'a'; 300]).unwrap();
+        fs::write(&beta_png, vec![b'b'; 100]).unwrap();
+        fs::write(&gamma_exe, vec![b'c'; 200]).unwrap();
+
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&alpha_txt)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(300))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&beta_png)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(100))
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&gamma_exe)
+            .unwrap()
+            .set_modified(base + std::time::Duration::from_secs(200))
+            .unwrap();
+
+        let mut dock = Dock::default();
+        dock.add(&alpha_txt.to_string_lossy());
+        dock.add(&beta_png.to_string_lossy());
+        dock.add(&gamma_exe.to_string_lossy());
+        dock.add("shell:RecycleBinFolder");
+        if let Some(shell) = dock.items.last_mut() {
+            shell.name = "Recycle Bin".into();
+            shell.kind = "shell".into();
+        }
+
+        // Type: application < png file < system < txt file
+        dock.sort_by = SortBy::Type;
+        dock.sort_order = SortOrder::Ascending;
+        dock.apply_sort();
+        let by_type: Vec<&str> = dock.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(by_type, vec!["gamma", "beta", "Recycle Bin", "alpha"]);
+
+        // Size ascending: beta (100) < gamma (200) < alpha (300), missing metadata stays last
+        dock.sort_by = SortBy::Size;
+        dock.sort_order = SortOrder::Ascending;
+        dock.apply_sort();
+        let by_size_asc: Vec<&str> = dock.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(by_size_asc, vec!["beta", "gamma", "alpha", "Recycle Bin"]);
+
+        // Size descending: alpha (300) > gamma (200) > beta (100), missing metadata stays last
+        dock.sort_order = SortOrder::Descending;
+        dock.apply_sort();
+        let by_size_desc: Vec<&str> = dock.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(by_size_desc, vec!["alpha", "gamma", "beta", "Recycle Bin"]);
+
+        // Date modified descending: alpha (300s) > gamma (200s) > beta (100s), None stays last
+        dock.sort_by = SortBy::DateModified;
+        dock.sort_order = SortOrder::Descending;
+        dock.apply_sort();
+        let by_date_desc: Vec<&str> = dock.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(by_date_desc, vec!["alpha", "gamma", "beta", "Recycle Bin"]);
+
+        // Date modified ascending: beta (100s) < gamma (200s) < alpha (300s), None stays last
+        dock.sort_order = SortOrder::Ascending;
+        dock.apply_sort();
+        let by_date_asc: Vec<&str> = dock.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(by_date_asc, vec!["beta", "gamma", "alpha", "Recycle Bin"]);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn sort_settings_roundtrip_and_drag_switches_to_manual() {
+        let root = temp();
+        let mut legacy = Dock::default();
+        legacy.add("C:\\Apps\\Zeta.exe");
+        legacy.add("C:\\Apps\\Alpha.exe");
+        let mut json: serde_json::Value = serde_json::to_value(&legacy).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        obj.remove("sortBy");
+        obj.remove("sortOrder");
+        fs::write(
+            root.join("config/native-dock.json"),
+            serde_json::to_vec_pretty(&json).unwrap(),
+        )
+        .unwrap();
+        let restored_legacy = Dock::load(&root).unwrap();
+        assert_eq!(restored_legacy.sort_by, SortBy::Manual);
+        assert_eq!(restored_legacy.sort_order, SortOrder::Ascending);
+        assert_eq!(restored_legacy.items[0].name, "Zeta");
+
+        let mut dock = Dock::default();
+        dock.add("C:\\Apps\\Zeta.exe");
+        dock.add("C:\\Apps\\Alpha.exe");
+        dock.sort_by = SortBy::Name;
+        dock.sort_order = SortOrder::Descending;
+        dock.save(&root).unwrap();
+
+        let loaded = Dock::load(&root).unwrap();
+        assert_eq!(loaded.sort_by, SortBy::Name);
+        assert_eq!(loaded.sort_order, SortOrder::Descending);
+        assert_eq!(loaded.items[0].name, "Zeta");
+        assert_eq!(loaded.items[1].name, "Alpha");
+
+        let mut drag_dock = loaded;
+        let ids: Vec<String> = drag_dock.items.iter().map(|i| i.id.clone()).collect();
+        let swapped = vec![ids[1].clone(), ids[0].clone()];
+        assert!(drag_dock.commit_drag(&swapped, &ids[1], None));
+        assert_eq!(drag_dock.sort_by, SortBy::Manual);
+        assert_eq!(drag_dock.items[0].name, "Alpha");
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

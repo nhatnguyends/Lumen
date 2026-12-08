@@ -45,6 +45,7 @@ const D2D1_DEVICE_CONTEXT_OPTIONS_NONE: u32 = 0;
 
 const D2D1_ANTIALIAS_MODE_PER_PRIMITIVE: u32 = 0;
 const D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE: u32 = 2;
+const D2D1_DRAW_TEXT_OPTIONS_NO_SNAP: u32 = 1;
 const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 2;
 
 const D2D1_BITMAP_OPTIONS_TARGET: u32 = 0x1;
@@ -191,6 +192,17 @@ impl D2D1Matrix3x2F {
             m12: 0.0,
             m21: 0.0,
             m22: 1.0,
+            dx: 0.0,
+            dy: 0.0,
+        }
+    }
+    #[inline]
+    pub const fn scale(sx: f32, sy: f32) -> Self {
+        Self {
+            m11: sx,
+            m12: 0.0,
+            m21: 0.0,
+            m22: sy,
             dx: 0.0,
             dy: 0.0,
         }
@@ -905,23 +917,67 @@ pub unsafe fn draw_text_dc(
     color: u32,
     alpha: u8,
 ) -> bool {
+    draw_text_dc_options(dc, dc_width, dc_height, text, rect, style, color, alpha, false)
+}
+
+/// Draws DirectWrite text onto a premultiplied BGRA32 memory `HDC` using grayscale AA,
+/// optionally disabling baseline snapping (`D2D1_DRAW_TEXT_OPTIONS_NO_SNAP`).
+///
+/// # Safety
+/// `dc` must be a valid `HDC` backed by a surface of at least `dc_width` x `dc_height` pixels.
+pub unsafe fn draw_text_dc_options(
+    dc: HDC,
+    dc_width: i32,
+    dc_height: i32,
+    text: &str,
+    rect: [f32; 4],
+    style: &TextStyle<'_>,
+    color: u32,
+    alpha: u8,
+    no_snap: bool,
+) -> bool {
+    draw_text_dc_scaled(
+        dc, dc_width, dc_height, text, rect, style, color, alpha, 1.0, no_snap,
+    )
+}
+
+/// Draws DirectWrite text onto a premultiplied BGRA32 memory `HDC` using grayscale AA
+/// with an optional uniform Direct2D scale transform (`scale`) so variable fonts keep
+/// their 1x optical size (`opsz`) when rasterized at supersampled resolutions.
+///
+/// # Safety
+/// `dc` must be a valid `HDC` backed by a surface of at least `dc_width` x `dc_height` pixels.
+pub unsafe fn draw_text_dc_scaled(
+    dc: HDC,
+    dc_width: i32,
+    dc_height: i32,
+    text: &str,
+    rect: [f32; 4],
+    style: &TextStyle<'_>,
+    color: u32,
+    alpha: u8,
+    scale: f32,
+    no_snap: bool,
+) -> bool {
     let w = (rect[2] - rect[0]).max(0.0);
     let h = (rect[3] - rect[1]).max(0.0);
-    if w <= 0.0 || h <= 0.0 {
+    if w <= 0.0 || h <= 0.0 || !scale.is_finite() || scale <= 0.0 {
         return false;
     }
     let d2d_color = D2D1ColorF::from_colorref(color, alpha);
+    let options = D2D1_DRAW_TEXT_OPTIONS_CLIP
+        | if no_snap {
+            D2D1_DRAW_TEXT_OPTIONS_NO_SNAP
+        } else {
+            0
+        };
     with_dc_target(dc, dc_width, dc_height, |state, rt, brush| {
         if let Some(layout) = state.create_text_layout(text, style, w, h) {
+            if (scale - 1.0).abs() > 1e-4 {
+                rt_set_transform(rt, &D2D1Matrix3x2F::scale(scale, scale));
+            }
             brush_set_color(brush, d2d_color);
-            rt_draw_text_layout(
-                rt,
-                rect[0],
-                rect[1],
-                &layout,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
+            rt_draw_text_layout(rt, rect[0], rect[1], &layout, brush, options);
         }
     })
 }

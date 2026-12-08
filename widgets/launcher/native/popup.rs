@@ -136,6 +136,7 @@ impl App {
             count != self.dock.items.len()
         };
         if changed {
+            self.dock.apply_sort();
             self.search_cache.get_mut().take();
             let ids: std::collections::HashSet<_> = self.dock.items.iter().map(|i| i.id.clone()).collect();
             self.icons.retain(|id, _| ids.contains(id));
@@ -144,6 +145,8 @@ impl App {
             self.icon_shadows.retain(|id, _| ids.contains(id));
             self.labels.retain(|id, _| ids.contains(id));
             self.label_shadows.retain(|id, _| ids.contains(id));
+            self.zoomed_icons.retain(|(id, _), _| ids.contains(id));
+            self.zoomed_labels.retain(|(id, _), _| ids.contains(id));
             self.hover = None;
             self.popup = None;
             self.save();
@@ -450,6 +453,7 @@ impl App {
                 if let Some(item) = self.dock.items.iter_mut().find(|i| i.id == id) {
                     item.catalog = false;
                 }
+                self.dock.apply_sort();
                 self.save();
             }
             Action::Files => self.add_files(hwnd),
@@ -478,6 +482,8 @@ impl App {
                     self.scaled_icons.remove(&id);
                     self.tile_cache.remove(&id);
                     self.icon_shadows.remove(&id);
+                    self.zoomed_icons.retain(|(item_id, _), _| item_id != &id);
+                    self.zoomed_labels.retain(|(item_id, _), _| item_id != &id);
                     self.status = "Emptied Recycle Bin".into();
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -493,6 +499,8 @@ impl App {
                 self.scaled_icons.remove(&id);
                 self.tile_cache.remove(&id);
                 self.icon_shadows.remove(&id);
+                self.zoomed_icons.retain(|(item_id, _), _| item_id != &id);
+                self.zoomed_labels.retain(|(item_id, _), _| item_id != &id);
                 self.save();
             }
             Action::Remove(id) => {
@@ -502,12 +510,14 @@ impl App {
             }
             Action::Ungroup(id) => {
                 self.dock.ungroup(&id);
+                self.dock.apply_sort();
                 self.save();
             }
             Action::Save(id) => {
                 if let Some(name) = rename.filter(|s| !s.is_empty()) {
                     if let Some(item) = self.dock.items.iter_mut().find(|i| i.id == id) {
                         item.name = name;
+                        self.dock.apply_sort();
                         self.save();
                     }
                 }
@@ -563,6 +573,8 @@ impl App {
                 self.scaled_icons.remove(id);
                 self.tile_cache.remove(id);
                 self.icon_shadows.remove(id);
+                self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
+                self.zoomed_labels.retain(|(item_id, _), _| item_id != id);
                 self.save();
             }
             Err(error) => self.status = error,

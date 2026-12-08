@@ -176,7 +176,7 @@ pub fn dock_header_with_toolbar(width: i32, has_query: bool, toolbar_count: usiz
         compact,
         toolbar_step: step,
         toolbar_x,
-        toolbar_y: if compact { 77. } else { 37. },
+        toolbar_y: if compact { 86. } else { 37. },
         clear_x: if compact {
             (width - 38) as f32
         } else {
@@ -193,7 +193,7 @@ pub fn dock_header_with_toolbar(width: i32, has_query: bool, toolbar_count: usiz
         } else {
             toolbar_x - 36.
         },
-        grid_top: if compact { 110 } else { 80 },
+        grid_top: if compact { 116 } else { 80 },
     }
 }
 pub fn scrollbar(w: i32, h: i32, top: i32, max: f32, offset: f32) -> Option<[f32; 4]> {
@@ -536,7 +536,8 @@ mod tests {
             assert!(h.toolbar_x + h.toolbar_step * 4. + 17. <= width as f32 - 16.);
             assert!(58. + h.edit_width as f32 <= h.clear_x - 10.);
             if h.compact {
-                assert!(h.toolbar_y - 17. >= 60.);
+                assert!(h.toolbar_y - 17. >= 68.);
+                assert!(h.grid_top as f32 >= h.toolbar_y + 28.);
             }
         }
     }

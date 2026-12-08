@@ -15,6 +15,8 @@ pub(super) enum Action {
     Labels,
     Search,
     Desktop,
+    SortBy(crate::model::SortBy),
+    SortOrder(crate::model::SortOrder),
     Quit,
     Close,
 }
@@ -188,7 +190,7 @@ impl App {
     }
     fn settings_content_height(&self) -> i32 {
         let extra = if self.settings.expanded { 162 } else { 0 };
-        400 + extra + 236 + 40
+        400 + extra + 252 + 202 + 34
     }
     pub(super) unsafe fn settings_changed(&mut self, layout: bool, blur: bool) {
         if blur {
@@ -319,8 +321,14 @@ impl App {
         let content_h = self.settings_content_height();
         let content_h_px = ((content_h - 58).max(1) as f32 * scale).ceil() as i32;
         let content_key = format!(
-            "{}:{}:{}:{}:{}",
-            rect.right, scale, self.settings.expanded, self.accent_color, content_h_px
+            "{}:{}:{}:{}:{}:{:?}:{:?}",
+            rect.right,
+            scale,
+            self.settings.expanded,
+            self.accent_color,
+            content_h_px,
+            self.dock.sort_by,
+            self.dock.sort_order
         );
         if self.settings.content_cache.is_none() || self.settings.content_key != content_key {
             if let Some(cache_buf) =
@@ -597,8 +605,8 @@ impl App {
             dim,
             0,
         );
-        round([16, start, w - 16, start + 260], 16., 10, false);
-        round([16, start, w - 16, start + 260], 16., 35, true);
+        round([16, start, w - 16, start + 220], 16., 10, false);
+        round([16, start, w - 16, start + 220], 16., 35, true);
         tx(
             "Columns",
             [28, start + 3, w - 140, start + 26],
@@ -728,9 +736,137 @@ impl App {
             tx(label, [28, y, w - 80, y + 40], 11.5, false, white, 0);
             toggle(y, on);
             hit([w - 76, y, w - 20, y + 40], action);
-            line(y + 40);
+            if y < start + 180 {
+                line(y + 40);
+            }
         }
-        let footer_y = start + 236;
+        let sort_start = start + 252;
+        tx(
+            "S O R T",
+            [25, sort_start - 20, w - 25, sort_start - 4],
+            9.,
+            true,
+            dim,
+            0,
+        );
+        round([16, sort_start, w - 16, sort_start + 186], 16., 10, false);
+        round([16, sort_start, w - 16, sort_start + 186], 16., 35, true);
+        tx(
+            "Sort by",
+            [28, sort_start + 6, w - 180, sort_start + 28],
+            11.5,
+            false,
+            white,
+            0,
+        );
+        tx(
+            if self.dock.sort_by == crate::model::SortBy::Manual {
+                "Manual order"
+            } else {
+                "Groups stay on top"
+            },
+            [w - 220, sort_start + 6, w - 28, sort_start + 28],
+            9.5,
+            false,
+            dim,
+            2,
+        );
+        let col_gap = 8;
+        let col_w = (w - 56 - col_gap) / 2;
+        for (i, (label, mode)) in [
+            ("Name", crate::model::SortBy::Name),
+            ("Date modified", crate::model::SortBy::DateModified),
+            ("Type", crate::model::SortBy::Type),
+            ("Size", crate::model::SortBy::Size),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 28 + (i % 2) as i32 * (col_w + col_gap);
+            let y = sort_start + 34 + (i / 2) as i32 * 36;
+            let active = self.dock.sort_by == mode;
+            round([x, y, x + col_w, y + 30], 9., if active { 28 } else { 12 }, false);
+            round([x, y, x + col_w, y + 30], 9., if active { 165 } else { 26 }, true);
+            if active {
+                c.round(
+                    [
+                        x as f32 + 12.,
+                        (y - scroll) as f32 + 12.5,
+                        x as f32 + 17.,
+                        (y - scroll) as f32 + 17.5,
+                    ],
+                    2.5,
+                    white,
+                    240,
+                    false,
+                    false,
+                );
+            }
+            tx(
+                label,
+                [x + 26, y, x + col_w - 10, y + 30],
+                10.5,
+                active,
+                if active { white } else { dim },
+                0,
+            );
+            hit([x, y, x + col_w, y + 30], Action::SortBy(mode));
+        }
+        line(sort_start + 112);
+        tx(
+            "Order",
+            [28, sort_start + 118, w - 180, sort_start + 140],
+            11.5,
+            false,
+            white,
+            0,
+        );
+        tx(
+            "Groups sorted inside",
+            [w - 220, sort_start + 118, w - 28, sort_start + 140],
+            9.5,
+            false,
+            dim,
+            2,
+        );
+        for (i, (label, order)) in [
+            ("Ascending", crate::model::SortOrder::Ascending),
+            ("Descending", crate::model::SortOrder::Descending),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 28 + i as i32 * (col_w + col_gap);
+            let y = sort_start + 146;
+            let active = self.dock.sort_order == order;
+            round([x, y, x + col_w, y + 30], 9., if active { 28 } else { 12 }, false);
+            round([x, y, x + col_w, y + 30], 9., if active { 165 } else { 26 }, true);
+            if active {
+                c.round(
+                    [
+                        x as f32 + 12.,
+                        (y - scroll) as f32 + 12.5,
+                        x as f32 + 17.,
+                        (y - scroll) as f32 + 17.5,
+                    ],
+                    2.5,
+                    white,
+                    240,
+                    false,
+                    false,
+                );
+            }
+            tx(
+                label,
+                [x + 26, y, x + col_w - 10, y + 30],
+                10.5,
+                active,
+                if active { white } else { dim },
+                0,
+            );
+            hit([x, y, x + col_w, y + 30], Action::SortOrder(order));
+        }
+        let footer_y = sort_start + 202;
         tx(
             "Lumen · Native dock",
             [27, footer_y, w - 110, footer_y + 27],
@@ -868,6 +1004,23 @@ impl App {
             Action::Desktop => {
                 self.dock.sync_desktop = !self.dock.sync_desktop;
                 self.sync_desktop_items(self.hwnd);
+            }
+            Action::SortBy(by) => {
+                self.dock.sort_by = by;
+                self.dock.apply_sort();
+                self.bump_dock_revision();
+                self.arm_motion(self.hwnd);
+                layout = true;
+            }
+            Action::SortOrder(order) => {
+                self.dock.sort_order = order;
+                if self.dock.sort_by == crate::model::SortBy::Manual {
+                    self.dock.sort_by = crate::model::SortBy::Name;
+                }
+                self.dock.apply_sort();
+                self.bump_dock_revision();
+                self.arm_motion(self.hwnd);
+                layout = true;
             }
             Action::Quit => {
                 PostMessageW(self.hwnd, WM_CLOSE, 0, 0);

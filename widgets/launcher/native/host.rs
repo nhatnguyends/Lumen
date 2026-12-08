@@ -142,6 +142,15 @@ pub(super) struct LabelKey {
     pub text_color: u32,
 }
 #[derive(Clone, PartialEq, Eq)]
+pub(super) struct ZoomedLabelKey {
+    pub name: String,
+    pub width_q: i32,
+    pub font_size_q: i32,
+    pub dpi_bits: u32,
+    pub text_color: u32,
+    pub has_shadow: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct TileKey {
     pub name: String,
     pub icon_id: usize,
@@ -228,6 +237,18 @@ struct App {
     label_shadows: HashMap<String, (u32, render::Image)>,
     labels: HashMap<String, (LabelKey, render::Image)>,
     tile_cache: HashMap<String, (TileKey, f32, render::Image)>,
+    zoomed_icons: HashMap<(String, u32), (usize, u64, render::Image)>,
+    zoomed_labels: HashMap<
+        (String, i32),
+        (
+            ZoomedLabelKey,
+            u64,
+            render::Image,
+            Option<render::Image>,
+            Option<(u32, render::Image)>,
+        ),
+    >,
+    zoom_cache_seq: u64,
     pub(super) add_tile: Option<((i32, i32, i32, u32, u32, u32, bool), render::Image)>,
     profile_counts: [u32; 4],
     label_budget: u8,
@@ -1062,6 +1083,8 @@ impl App {
                 d.dock.show_labels = dock.show_labels;
                 d.dock.columns = dock.columns;
                 d.dock.icon_size = dock.icon_size;
+                d.dock.sort_by = dock.sort_by;
+                d.dock.sort_order = dock.sort_order;
                 d.dock.floating = floating;
                 d.accent_color = self.glass.borrow().wallpaper_accent_for(d_hwnd);
                 if d.dock.theme == crate::accent::THEME {
@@ -1079,6 +1102,8 @@ impl App {
                 d.search_text = None;
                 d.add_tile = None;
                 d.tile_cache.clear();
+                d.zoomed_icons.clear();
+                d.zoomed_labels.clear();
                 d.bump_dock_revision();
                 d.layout_edit(d_hwnd);
                 d.rebuild_style(d_hwnd);
@@ -1127,6 +1152,8 @@ impl App {
                 self.icon_shadows.remove(id);
                 self.labels.remove(id);
                 self.label_shadows.remove(id);
+                self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
+                self.zoomed_labels.retain(|(item_id, _), _| item_id != id);
             }
         }
         let catalog: Vec<Item> = self
@@ -1355,6 +1382,9 @@ impl App {
             label_shadows: HashMap::new(),
             labels: HashMap::new(),
             tile_cache: HashMap::new(),
+            zoomed_icons: HashMap::new(),
+            zoomed_labels: HashMap::new(),
+            zoom_cache_seq: 0,
             add_tile: None,
             profile_counts: [0; 4],
             label_budget: 2,
@@ -1477,6 +1507,7 @@ impl App {
         for path in paths {
             count += usize::from(self.dock.add(&path));
         }
+        self.dock.apply_sort();
         self.status = format!("Added {count} item(s)");
         self.save();
         InvalidateRect(hwnd, null(), 0);
@@ -1507,6 +1538,7 @@ impl App {
             if SHGetPathFromIDListW(selected, path.as_mut_ptr()) != 0 {
                 let len = path.iter().position(|c| *c == 0).unwrap_or(path.len());
                 if self.dock.add(&String::from_utf16_lossy(&path[..len])) {
+                    self.dock.apply_sort();
                     self.save();
                     self.status = "Added folder".into();
                 }
@@ -1574,6 +1606,7 @@ impl App {
                     let i = self.dock.items.last_mut().unwrap();
                     i.name = name.into();
                     i.kind = "shell".into();
+                    self.dock.apply_sort();
                 }
                 self.save();
             }
@@ -1601,6 +1634,7 @@ impl App {
                 if let Some(index) = item {
                     if index > 0 {
                         self.dock.items.swap(index, index - 1);
+                        self.dock.sort_by = crate::model::SortBy::Manual;
                         self.save();
                     }
                 }
@@ -1609,6 +1643,7 @@ impl App {
                 if let Some(index) = item {
                     if index + 1 < self.dock.items.len() {
                         self.dock.items.swap(index, index + 1);
+                        self.dock.sort_by = crate::model::SortBy::Manual;
                         self.save();
                     }
                 }
@@ -2126,25 +2161,6 @@ impl App {
                 .draw_rotated_alpha(dc, self.dpi, 0, 32., 28., 16., p.muted, 0., 0.62);
             let header = self.header_layout(w);
             let toolbar_dy = header.toolbar_y - 37.;
-            if !header.compact {
-                let divider = (header.toolbar_x - 24.).round() as i32;
-                let (divider_ink, _) = self.adaptive_ink(
-                    dc,
-                    [
-                        divider as f32 - 8.,
-                        22. + toolbar_dy,
-                        divider as f32 + 8.,
-                        50. + toolbar_dy,
-                    ],
-                    "divider",
-                );
-                Canvas::new(dc, self.dpi).line(
-                    &[(divider as f32, 28.), (divider as f32, 46.)],
-                    divider_ink,
-                    217,
-                    1.,
-                );
-            }
             let toolbar_items = self.toolbar_items();
             for (i, item) in toolbar_items.iter().enumerate() {
                 let amount = self
@@ -2928,6 +2944,8 @@ unsafe fn sync_display_change(hwnd: HWND, pointer: *const RefCell<App>) {
             app.label_shadows.clear();
             app.scaled_icons.clear();
             app.icon_shadows.clear();
+            app.zoomed_icons.clear();
+            app.zoomed_labels.clear();
             app.background_key.clear();
             app.bump_dock_revision();
             app.layout_edit(hwnd);
@@ -3773,6 +3791,9 @@ unsafe extern "system" fn wndproc(
                 );
             }
             DragFinish(drop);
+            if added > 0 {
+                app.dock.apply_sort();
+            }
             app.status = format!("Added {added} item(s)");
             app.status_ticks = 0;
             app.save();
@@ -4356,6 +4377,9 @@ pub fn run() -> Result<(), String> {
             label_shadows: HashMap::new(),
             labels: HashMap::new(),
             tile_cache: HashMap::new(),
+            zoomed_icons: HashMap::new(),
+            zoomed_labels: HashMap::new(),
+            zoom_cache_seq: 0,
             add_tile: None,
             profile_counts: [0; 4],
             label_budget: 2,
@@ -4654,6 +4678,9 @@ unsafe fn report_metrics(seconds: f64, cpu_start: u64) {
 }
 
 #[cfg(test)]
+#[path = "hover_zoom_tests.rs"]
+mod hover_zoom_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -4737,7 +4764,7 @@ mod tests {
         assert_eq!(launch_target(&item), "https://example.org/a");
     }
     #[test]
-    fn search_divider_and_shortcuts_share_adaptive_ink_color() {
+    fn toolbar_shortcuts_render_with_adaptive_ink_color() {
         let _ui = crate::native_ui_test_lock();
         unsafe {
             let _graphics = crate::render::Runtime::start().unwrap();
@@ -4756,7 +4783,6 @@ mod tests {
             glass.refresh();
             let search_accent = glass.raw_wallpaper_accent();
             let toolbar_ink = rgb(248, 250, 253);
-            let divider_ink = toolbar_ink;
             crate::widget_interaction::draw_search_glass(
                 buf.dc,
                 1.,
@@ -4769,22 +4795,11 @@ mod tests {
                 false,
                 true,
             );
-            Canvas::new(buf.dc, 1.).line(&[(40., 22.), (40., 38.)], divider_ink, 217, 1.);
             let symbols = crate::symbols::Symbols::default();
             symbols.draw_rotated_alpha(buf.dc, 1., 1, 56., 22., 16., toolbar_ink, 0., 0.85);
             render::flush(buf.dc);
 
             let px = buf.snapshot();
-            // Compare the synced divider against a gray p.line stroke and the shortcut icon:
-            // synced divider must match the bright white-ink shortcut icon, not dark gray.
-            let mut max_divider_luma = 0u32;
-            let mut max_divider_red = 0u8;
-            for x in 39..=41 {
-                let i = (30 * 120 + x) * 4;
-                let luma = px[i] as u32 + px[i + 1] as u32 + px[i + 2] as u32;
-                max_divider_luma = max_divider_luma.max(luma);
-                max_divider_red = max_divider_red.max(px[i + 2]);
-            }
             let mut max_icon_luma = 0u32;
             for x in 56..72 {
                 for y in 22..38 {
@@ -4793,10 +4808,6 @@ mod tests {
                     max_icon_luma = max_icon_luma.max(luma);
                 }
             }
-            assert!(
-                max_divider_luma > 420 && max_divider_red > 95,
-                "Synced divider must render bright white-tinted ink matching toolbar icons (luma={max_divider_luma}, red={max_divider_red})"
-            );
             assert!(
                 max_icon_luma > 420,
                 "Shortcut icon sanity check (luma={max_icon_luma})"
