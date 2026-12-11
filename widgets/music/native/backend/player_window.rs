@@ -5,6 +5,7 @@ use std::{
     mem::{size_of, zeroed},
     ptr::null_mut,
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{BOOL, HWND, LPARAM, RECT},
@@ -12,12 +13,12 @@ use windows_sys::Win32::{
         GetMonitorInfoW, MONITORINFO, MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST,
     },
     UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, HICON, HWND_TOP, ICON_BIG, ICON_SMALL, SMTO_ABORTIFHUNG,
-        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SystemParametersInfoW,
-        WINDOWPLACEMENT, WM_GETICON, WM_SETICON,
+        CreateIconFromResourceEx, EnumWindows, GetForegroundWindow, GetWindowPlacement,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON, HWND_TOP, ICON_BIG,
+        ICON_SMALL, SMTO_ABORTIFHUNG, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_SHOWNORMAL,
+        SendMessageTimeoutW, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, WINDOWPLACEMENT, WM_GETICON, WM_SETICON,
     },
 };
 
@@ -134,6 +135,34 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+pub fn youtube_music_no_close_prompt_script() -> &'static str {
+    r###"(() => {
+  if (window.__lumenNoBeforeUnload) return;
+  window.__lumenNoBeforeUnload = true;
+  const wrap = proto => {
+    if (!proto || !proto.addEventListener || proto.addEventListener.__lumenWrapped) return;
+    const orig = proto.addEventListener;
+    function wrapped(type, listener, options) {
+      if (type === 'beforeunload') return;
+      return orig.call(this, type, listener, options);
+    }
+    wrapped.__lumenWrapped = true;
+    proto.addEventListener = wrapped;
+  };
+  wrap(window);
+  wrap(typeof Window !== 'undefined' ? Window.prototype : null);
+  wrap(typeof EventTarget !== 'undefined' ? EventTarget.prototype : null);
+  try {
+    Object.defineProperty(window, 'onbeforeunload', {
+      configurable: false,
+      enumerable: true,
+      get() { return null; },
+      set() {}
+    });
+  } catch (_) {}
+})()"###
+}
+
 pub fn youtube_music_favicon_script() -> Option<String> {
     FAVICON_SCRIPT
         .get_or_init(|| {
@@ -180,13 +209,29 @@ pub fn youtube_music_favicon_script() -> Option<String> {
       applying = false;
     }}
   }};
+  let headObserver = null;
+  const watchHead = head => {{
+    if (!head || headObserver) return;
+    headObserver = new MutationObserver(enforce);
+    headObserver.observe(head, {{
+      childList: true,
+      attributes: true,
+      attributeFilter: ['href', 'rel'],
+    }});
+  }};
   enforce();
-  new MutationObserver(enforce).observe(document, {{
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['href', 'rel'],
-  }});
+  if (document.head) {{
+    watchHead(document.head);
+  }} else if (document.documentElement) {{
+    const rootObserver = new MutationObserver(() => {{
+      if (document.head) {{
+        rootObserver.disconnect();
+        enforce();
+        watchHead(document.head);
+      }}
+    }});
+    rootObserver.observe(document.documentElement, {{ childList: true }});
+  }}
 }})()"###
             ))
         })
@@ -309,10 +354,12 @@ struct SearchState<'a> {
 
 unsafe extern "system" fn enum_hide_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = &mut *(lparam as *mut SearchState<'_>);
-    let mut owner = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut owner);
-    if owner != state.pid {
-        return 1;
+    if state.pid != 0 {
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut owner);
+        if owner != state.pid {
+            return 1;
+        }
     }
     let mut buf = [0u16; 1024];
     let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
@@ -333,14 +380,21 @@ pub fn hide_music_background_window(pid: u32, title: &str) -> Option<isize> {
     if pid == 0 || !is_valid_bootstrap_title(title) {
         return None;
     }
+    let prefix = format!("{title} - ");
     let mut state = SearchState {
         pid,
         title,
-        prefix: format!("{title} - "),
+        prefix,
         hwnd: 0,
     };
     unsafe {
         EnumWindows(Some(enum_hide_proc), &mut state as *mut SearchState<'_> as LPARAM);
+        if state.hwnd == 0 {
+            // Fallback for launcher stubs (e.g., Opera) where a child process owns the HWND;
+            // safe because `title` carries 64 bits of random hex entropy.
+            state.pid = 0;
+            EnumWindows(Some(enum_hide_proc), &mut state as *mut SearchState<'_> as LPARAM);
+        }
     }
     if state.hwnd != 0 {
         Some(state.hwnd)
@@ -430,6 +484,8 @@ fn ensure_reachable(hwnd: HWND) -> Result<(), String> {
 pub struct MusicWindowHost {
     hwnd: isize,
     disposed: bool,
+    background_hidden: bool,
+    hidden_since: Option<Instant>,
 }
 
 impl MusicWindowHost {
@@ -440,33 +496,76 @@ impl MusicWindowHost {
         let raw = hwnd as HWND;
         apply_window_icon(raw);
         let centered = centered_rect_in_work(primary_work_area());
+        let background_hidden = !start_visible;
+        let hidden_since = if background_hidden {
+            Some(Instant::now())
+        } else {
+            None
+        };
         unsafe {
-            let mut wp: WINDOWPLACEMENT = zeroed();
-            wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-            let _ = GetWindowPlacement(raw, &mut wp);
-            wp.length = size_of::<WINDOWPLACEMENT>() as u32;
-            wp.flags = 0;
-            wp.rcNormalPosition = centered;
-            wp.showCmd = if start_visible {
-                SW_SHOWNORMAL as u32
+            if start_visible {
+                let mut wp: WINDOWPLACEMENT = zeroed();
+                wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+                let _ = GetWindowPlacement(raw, &mut wp);
+                wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+                wp.flags = 0;
+                wp.rcNormalPosition = centered;
+                wp.showCmd = SW_SHOWNORMAL as u32;
+                SetWindowPlacement(raw, &wp);
+                let _ = ensure_reachable(raw);
             } else {
-                SW_SHOWMINNOACTIVE as u32
-            };
-            SetWindowPlacement(raw, &wp);
+                // Keep the window non-minimized off-screen (away from Windows' -32000 sentinel)
+                // without WS_EX_TOOLWINDOW so its Taskbar icon stays available and Chromium keeps
+                // Visibility::VISIBLE without deferring media loading.
+                SetWindowPos(
+                    raw,
+                    null_mut(),
+                    24000,
+                    24000,
+                    centered.right - centered.left,
+                    centered.bottom - centered.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+                );
+            }
         }
         apply_window_icon(raw);
         Ok(Self {
             hwnd,
             disposed: false,
+            background_hidden,
+            hidden_since,
         })
     }
 
-    pub fn show(&self) {
+    pub fn is_background_hidden(&self) -> bool {
+        !self.disposed && self.background_hidden
+    }
+
+    pub fn bring_onscreen_if_activated(&mut self) -> bool {
+        if self.disposed || !self.background_hidden {
+            return false;
+        }
+        if self
+            .hidden_since
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+        {
+            return false;
+        }
+        if unsafe { GetForegroundWindow() == self.hwnd as HWND } {
+            self.show();
+            return true;
+        }
+        false
+    }
+
+    pub fn show(&mut self) {
         if self.disposed {
             return;
         }
         let raw = self.hwnd as HWND;
         let centered = centered_rect_in_work(primary_work_area());
+        self.background_hidden = false;
+        self.hidden_since = None;
         unsafe {
             let mut wp: WINDOWPLACEMENT = zeroed();
             wp.length = size_of::<WINDOWPLACEMENT>() as u32;
@@ -484,7 +583,7 @@ impl MusicWindowHost {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
             );
             SetForegroundWindow(raw);
         }
@@ -589,5 +688,10 @@ mod tests {
         let script = youtube_music_favicon_script().expect("favicon script should build");
         assert!(script.contains("data:image/png;base64,"));
         assert!(script.contains("data-lumen-icon"));
+        assert!(!script.contains("subtree: true"));
+
+        let no_prompt = youtube_music_no_close_prompt_script();
+        assert!(no_prompt.contains("beforeunload"));
+        assert!(no_prompt.contains("onbeforeunload"));
     }
 }

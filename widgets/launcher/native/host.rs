@@ -4008,6 +4008,33 @@ unsafe extern "system" fn wndproc(
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             0
         }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if wparam != 0 && !app.is_duplicate {
+                app.tile_drag = None;
+                if let Some(host) = &mut app.general {
+                    host.hide();
+                }
+                if !app.settings.hwnd.is_null() {
+                    let settings_hwnd = app.settings.hwnd;
+                    app.settings.hwnd = null_mut();
+                    DestroyWindow(settings_hwnd);
+                }
+                if !app.smoke && !crate::multi_monitor::is_primary_displaced("launcher") {
+                    let mut rect: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut rect);
+                    app.dock.position = Some([rect.left, rect.top]);
+                    app.dock.size = Some([
+                        ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
+                        ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
+                    ]);
+                    app.save_bounds();
+                }
+                drop(app);
+                DestroyWindow(hwnd);
+            }
+            0
+        }
         WM_CLOSE => {
             if app.is_duplicate {
                 ShowWindow(hwnd, SW_HIDE);

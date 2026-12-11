@@ -67,7 +67,7 @@ impl State {
             );
         }
         c.text(
-            &self.playback.artist,
+            self.subtitle_text(),
             [36., y, w - 36., y + 26.],
             17.,
             false,
@@ -137,7 +137,7 @@ impl State {
             0,
         );
         c.text(
-            &self.playback.artist,
+            self.subtitle_text(),
             [left, card[1] + 47., right - 40., card[1] + 67.],
             13.,
             false,

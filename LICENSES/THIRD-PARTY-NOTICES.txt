@@ -171,6 +171,12 @@ https://github.com/image-rs/image
 rust/image-0.25.10/LICENSE-APACHE
 rust/image-0.25.10/LICENSE-MIT
 
+image-webp 0.2.5
+License: MIT OR Apache-2.0
+https://github.com/image-rs/image-webp
+rust/image-webp-0.2.5/LICENSE-APACHE
+rust/image-webp-0.2.5/LICENSE-MIT
+
 imagesize 0.13.0
 License: MIT
 https://github.com/Roughsketch/imagesize
@@ -269,6 +275,12 @@ License: BSD-3-Clause OR Apache-2.0
 https://github.com/awxkee/pxfm
 rust/pxfm-0.1.30/LICENSE-APACHE.md
 rust/pxfm-0.1.30/LICENSE.md
+
+quick-error 2.0.1
+License: MIT/Apache-2.0
+http://github.com/tailhook/quick-error
+rust/quick-error-2.0.1/LICENSE-APACHE
+rust/quick-error-2.0.1/LICENSE-MIT
 
 quote 1.0.47
 License: MIT OR Apache-2.0

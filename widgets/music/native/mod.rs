@@ -164,14 +164,24 @@ impl State {
     fn accept_smtc(&mut self, smtc: &smtc::SmtcState) {
         if let (Some(url), Some(file)) = (&smtc.art_url, &smtc.art_file) {
             if session::valid_file(file) {
-                if self.art_files.len() > 64 {
-                    self.art_files.retain(|u, _| {
-                        self.last_cover.as_ref() == Some(u)
-                            || self.playback.art.as_ref() == Some(u)
-                            || self.playback.queue.iter().any(|t| t.thumb == *u)
-                    });
+                let art_path = self
+                    .root
+                    .join("config")
+                    .join("native-music-player")
+                    .join("art")
+                    .join(file);
+                if art_path.is_file() {
+                    if self.art_files.len() > 64 {
+                        self.art_files.retain(|u, _| {
+                            self.last_cover.as_ref() == Some(u)
+                                || self.playback.art.as_ref() == Some(u)
+                                || self.playback.queue.iter().any(|t| t.thumb == *u)
+                        });
+                    }
+                    self.art_files.insert(url.clone(), file.clone());
+                } else {
+                    self.art_files.remove(url);
                 }
-                self.art_files.insert(url.clone(), file.clone());
             }
         }
         let synthetic_id = if !smtc.title.is_empty() || !smtc.artist.is_empty() {
@@ -784,6 +794,10 @@ impl State {
                     .join("native-music-player")
                     .join("art")
                     .join(file);
+                if !path.is_file() {
+                    stale_urls.push(url);
+                    continue;
+                }
                 if let Some(image) = load_art(&path) {
                     self.images.insert(url, image);
                     self.card_cache.clear();
@@ -1464,6 +1478,7 @@ fn load_art(path: &Path) -> Option<Image> {
                 "music",
                 format!("artwork format probe failed ({}): {err}", path.display()),
             );
+            let _ = std::fs::remove_file(path);
             return None;
         }
     };
@@ -1477,6 +1492,7 @@ fn load_art(path: &Path) -> Option<Image> {
                 "music",
                 format!("artwork decode failed ({}): {err}", path.display()),
             );
+            let _ = std::fs::remove_file(path);
             return None;
         }
     };

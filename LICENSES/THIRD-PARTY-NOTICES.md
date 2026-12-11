@@ -38,6 +38,7 @@ it does not assert that every listed package is part of the running app.
 | [generic-array](https://github.com/fizyk20/generic-array) | 0.14.7 | MIT | [LICENSE](rust/generic-array-0.14.7/LICENSE) |
 | [hashbrown](https://github.com/rust-lang/hashbrown) | 0.17.1 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/hashbrown-0.17.1/LICENSE-APACHE), [LICENSE-MIT](rust/hashbrown-0.17.1/LICENSE-MIT) |
 | [image](https://github.com/image-rs/image) | 0.25.10 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/image-0.25.10/LICENSE-APACHE), [LICENSE-MIT](rust/image-0.25.10/LICENSE-MIT) |
+| [image-webp](https://github.com/image-rs/image-webp) | 0.2.5 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/image-webp-0.2.5/LICENSE-APACHE), [LICENSE-MIT](rust/image-webp-0.2.5/LICENSE-MIT) |
 | [imagesize](https://github.com/Roughsketch/imagesize) | 0.13.0 | MIT | [LICENSE](rust/imagesize-0.13.0/LICENSE) |
 | [indexmap](https://github.com/indexmap-rs/indexmap) | 2.14.2 | Apache-2.0 OR MIT | [LICENSE-APACHE](rust/indexmap-2.14.2/LICENSE-APACHE), [LICENSE-MIT](rust/indexmap-2.14.2/LICENSE-MIT) |
 | [itoa](https://github.com/dtolnay/itoa) | 1.0.19 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/itoa-1.0.19/LICENSE-APACHE), [LICENSE-MIT](rust/itoa-1.0.19/LICENSE-MIT) |
@@ -54,6 +55,7 @@ it does not assert that every listed package is part of the running app.
 | [png](https://github.com/image-rs/image-png) | 0.18.1 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/png-0.18.1/LICENSE-APACHE), [LICENSE-MIT](rust/png-0.18.1/LICENSE-MIT) |
 | [proc-macro2](https://github.com/dtolnay/proc-macro2) | 1.0.107 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/proc-macro2-1.0.107/LICENSE-APACHE), [LICENSE-MIT](rust/proc-macro2-1.0.107/LICENSE-MIT) |
 | [pxfm](https://github.com/awxkee/pxfm) | 0.1.30 | BSD-3-Clause OR Apache-2.0 | [LICENSE-APACHE.md](rust/pxfm-0.1.30/LICENSE-APACHE.md), [LICENSE.md](rust/pxfm-0.1.30/LICENSE.md) |
+| quick-error | 2.0.1 | MIT/Apache-2.0 | [LICENSE-APACHE](rust/quick-error-2.0.1/LICENSE-APACHE), [LICENSE-MIT](rust/quick-error-2.0.1/LICENSE-MIT) |
 | [quote](https://github.com/dtolnay/quote) | 1.0.47 | MIT OR Apache-2.0 | [LICENSE-APACHE](rust/quote-1.0.47/LICENSE-APACHE), [LICENSE-MIT](rust/quote-1.0.47/LICENSE-MIT) |
 | [resvg](https://github.com/linebender/resvg) | 0.45.1 | Apache-2.0 OR MIT | [LICENSE-APACHE](rust/resvg-0.45.1/LICENSE-APACHE), [LICENSE-MIT](rust/resvg-0.45.1/LICENSE-MIT) |
 | [rgb](https://github.com/kornelski/rust-rgb) | 0.8.53 | MIT | [LICENSE](rust/rgb-0.8.53/LICENSE) |

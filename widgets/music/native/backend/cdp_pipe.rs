@@ -127,12 +127,69 @@ pub fn player_browser_candidates() -> Vec<BrowserCandidate> {
     player_browser_candidates_from_roots(&roots)
 }
 
+fn parse_version_dir_name(name: &str) -> Option<Vec<u32>> {
+    if name.is_empty() || name.starts_with('.') || name.ends_with('.') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in name.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+pub(crate) fn resolve_direct_browser_exe(browser: &str, executable: PathBuf) -> PathBuf {
+    if !matches!(browser, "opera" | "opera_gx") {
+        return executable;
+    }
+    let Some(parent) = executable.parent() else {
+        return executable;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return executable;
+    };
+    let mut best: Option<(Vec<u32>, PathBuf)> = None;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(ver) = entry
+            .file_name()
+            .to_str()
+            .and_then(parse_version_dir_name)
+        else {
+            continue;
+        };
+        let candidate = path.join("opera.exe");
+        if candidate.is_file() {
+            let replace = match &best {
+                None => true,
+                Some((best_ver, _)) => ver > *best_ver,
+            };
+            if replace {
+                best = Some((ver, candidate));
+            }
+        }
+    }
+    best.map(|(_, path)| path).unwrap_or(executable)
+}
+
 pub fn find_browser(preferred: Option<&str>) -> Option<BrowserCandidate> {
     let mut candidates = player_browser_candidates();
     if let Some(pref) = preferred {
         candidates.sort_by_key(|c| u8::from(c.browser != pref));
     }
-    candidates.into_iter().find(|c| c.executable.is_file())
+    candidates
+        .into_iter()
+        .find(|c| c.executable.is_file())
+        .map(|mut c| {
+            c.executable = resolve_direct_browser_exe(c.browser, c.executable);
+            c
+        })
 }
 
 pub fn installed_browsers() -> Vec<&'static str> {
@@ -407,6 +464,7 @@ impl Drop for BootstrapServer {
 }
 
 fn handle_bootstrap_conn(mut stream: TcpStream, expected_path: &str, title: &str) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut req = [0u8; 4096];
@@ -435,11 +493,17 @@ fn handle_bootstrap_conn(mut stream: TcpStream, expected_path: &str, title: &str
             body
         );
         let _ = stream.write_all(response.as_bytes());
+    } else if method == "GET" && path == "/favicon.ico" {
+        let _ = stream.write_all(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
     } else {
         let _ = stream.write_all(
             b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
     }
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 struct OwnedHandle(HANDLE);
@@ -871,5 +935,41 @@ mod tests {
 
         let empty = build_sanitized_env_block(std::iter::empty::<(&str, &str)>());
         assert_eq!(empty, vec![0, 0]);
+    }
+
+    #[test]
+    fn bootstrap_server_returns_200_for_bootstrap_204_for_favicon_and_404_elsewhere() {
+        let server = BootstrapServer::start().unwrap();
+        let rest = server.url.strip_prefix("http://").unwrap();
+        let (addr, path) = rest.split_once('/').unwrap();
+        let send_req = |req_path: &str| -> String {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET {req_path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+        assert!(send_req(&format!("/{path}")).starts_with("HTTP/1.1 200 OK"));
+        assert!(send_req("/favicon.ico").starts_with("HTTP/1.1 204 No Content"));
+        assert!(send_req("/other").starts_with("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn resolve_direct_browser_exe_picks_highest_versioned_opera_binary() {
+        let root = std::env::temp_dir().join(format!("lumen-opera-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let stub = root.join("opera.exe");
+        let v1 = root.join("113.0.5200.1");
+        let v2 = root.join("114.0.5282.185");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(&stub, b"").unwrap();
+        std::fs::write(v1.join("opera.exe"), b"").unwrap();
+        let newest = v2.join("opera.exe");
+        std::fs::write(&newest, b"").unwrap();
+
+        assert_eq!(resolve_direct_browser_exe("opera", stub.clone()), newest);
+        assert_eq!(resolve_direct_browser_exe("chrome", stub.clone()), stub);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

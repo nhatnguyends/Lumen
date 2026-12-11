@@ -381,6 +381,9 @@ unsafe fn read_thumbnail_bytes(thumb_ref: &ComPtr) -> Option<Vec<u8>> {
 }
 
 fn cache_thumbnail(art_dir: &Path, bytes: &[u8]) -> Option<(String, String)> {
+    if image::guess_format(bytes).is_err() {
+        return None;
+    }
     let hex = format!("{:x}", Sha256::digest(bytes));
     if hex.len() != 64 {
         return None;
@@ -509,7 +512,10 @@ unsafe fn poll_session(
     };
 
     let key = format!("{title}\0{artist}\0{album}");
-    if key != *cached_key {
+    let cache_file_exists = cached_art
+        .as_ref()
+        .is_some_and(|(_, file)| art_dir.join(file).is_file());
+    if key != *cached_key || (cached_art.is_some() && !cache_file_exists) {
         *cached_key = key;
         *cached_art = None;
         type GetThumbFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
@@ -669,5 +675,37 @@ fn worker_loop(
             let _ = S_OK;
             RoUninitialize();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+    use std::io::Cursor;
+
+    #[test]
+    fn cache_thumbnail_rejects_corrupt_bytes_and_accepts_png_and_webp() {
+        let dir = std::env::temp_dir().join(format!("lumen-smtc-art-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(cache_thumbnail(&dir, b"not an image at all").is_none());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let img = DynamicImage::ImageRgba8(RgbaImage::new(2, 2));
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let (_, png_file) = cache_thumbnail(&dir, &png).expect("valid PNG must cache");
+        assert!(dir.join(png_file).is_file());
+
+        let mut webp = Vec::new();
+        img.write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+            .unwrap();
+        let (_, webp_file) = cache_thumbnail(&dir, &webp).expect("valid WebP must cache");
+        assert!(dir.join(webp_file).is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

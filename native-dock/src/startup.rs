@@ -127,6 +127,26 @@ pub fn dispatch() -> bool {
     false
 }
 
+pub fn has_fast_startup_task() -> bool {
+    Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn has_elevated_legacy_task() -> bool {
+    let Ok(out) = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("<RunLevel>HighestAvailable</RunLevel>")
+}
+
 fn apply_task_scheduler(root: &Path, enabled: bool) -> Result<(), String> {
     if enabled {
         let tr = format!("\"{}\"", exe_path(root).display());
@@ -159,7 +179,7 @@ fn apply_task_scheduler(root: &Path, enabled: bool) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            if !stderr.to_lowercase().contains("cannot find") {
+            if has_fast_startup_task() {
                 return Err(stderr.trim().to_string());
             }
         }
@@ -270,6 +290,18 @@ pub fn de_elevate_if_needed() -> bool {
     unsafe {
         if !is_elevated() {
             return false;
+        }
+        if has_elevated_legacy_task() {
+            match apply_task_scheduler(&crate::model::root(), true) {
+                Ok(()) => crate::logger::info(
+                    "app",
+                    "migrated legacy elevated Lumen startup task to LIMITED run level",
+                ),
+                Err(err) => crate::logger::warn(
+                    "app",
+                    format!("failed to migrate legacy elevated startup task: {err}"),
+                ),
+            }
         }
         let mut shell_hwnd = GetShellWindow();
         for _ in 0..19 {

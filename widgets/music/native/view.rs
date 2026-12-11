@@ -253,7 +253,7 @@ impl State {
                 0,
             );
             c.text(
-                &self.playback.artist,
+                self.subtitle_text(),
                 [x, y + 60., w - 88., y + 82.],
                 12.,
                 false,
@@ -279,7 +279,7 @@ impl State {
                 0,
             );
             c.text(
-                &self.playback.artist,
+                self.subtitle_text(),
                 [32., y + 29., w - 88., y + 51.],
                 13.,
                 false,
@@ -427,6 +427,13 @@ impl State {
             &self.playback.title
         }
     }
+    pub(super) fn subtitle_text(&self) -> &str {
+        if self.error.is_empty() {
+            &self.playback.artist
+        } else {
+            &self.error
+        }
+    }
     unsafe fn tiny_content(&mut self, c: &Canvas, dc: HDC, w: f32, h: f32) {
         let mut l = tiny_layout(w, h);
         if !self.playback.signed_in && w < 220. && h < 220. {
@@ -436,7 +443,7 @@ impl State {
         }
         self.rounded_cover(c, self.playback.art.as_deref().unwrap_or(""), l.art, 9.);
         c.text_medium(self.track_title(), l.title, 13., self.ink, 0);
-        c.text(&self.playback.artist, l.artist, 11., false, self.muted, 0);
+        c.text(self.subtitle_text(), l.artist, 11., false, self.muted, 0);
         if let Some(bg) = &self.background {
             bg.restore_glass_card(dc, l.play, 18.);
         }
@@ -485,11 +492,7 @@ impl State {
                 0,
             );
             c.text(
-                if self.error.is_empty() {
-                    &self.playback.artist
-                } else {
-                    &self.error
-                },
+                self.subtitle_text(),
                 [x, top + 29., right, top + 47.],
                 11.,
                 false,

@@ -338,7 +338,7 @@ impl State {
             0,
         );
         c.text(
-            &self.playback.artist,
+            self.subtitle_text(),
             [r[0], r[1] + 30., r[2], r[3]],
             12.,
             false,

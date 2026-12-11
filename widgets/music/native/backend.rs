@@ -15,6 +15,7 @@ use player_page::{
 };
 use player_window::{
     MusicWindowHost, hide_music_background_window, youtube_music_favicon_script,
+    youtube_music_no_close_prompt_script,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -213,9 +214,12 @@ impl ArtCache {
         if url.is_empty() || self.stop.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(map) = self.map.lock() {
-            if map.contains_key(url) {
-                return;
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(file) = map.get(url) {
+                if self.dir.join(file).is_file() {
+                    return;
+                }
+                map.remove(url);
             }
         }
         {
@@ -292,6 +296,16 @@ struct MusicPlayer {
     current: Option<PlayerPageState>,
     null_state_polls: u8,
     transition_hold_polls: u8,
+    empty_title_polls: u8,
+    last_off_origin_url: String,
+    last_reported_error: Option<String>,
+}
+
+enum ProbeOutcome {
+    Ready,
+    Playing,
+    Preempted,
+    Failed(String),
 }
 
 pub(crate) fn is_target_or_session_error(err: &str) -> bool {
@@ -354,6 +368,9 @@ impl MusicPlayer {
             current: None,
             null_state_polls: 0,
             transition_hold_polls: 0,
+            empty_title_polls: 0,
+            last_off_origin_url: String::new(),
+            last_reported_error: None,
         };
         player.load();
         player
@@ -437,11 +454,19 @@ impl MusicPlayer {
         self.preferred_browser = next;
         let resolved = self.resolve_browser();
         let resolved_name = resolved.as_ref().map(|c| c.browser);
-        if (self.ready() || self.child.is_some()) && resolved_name != self.browser_name.as_deref() {
-            self.stop();
-            self.shutdown_child(1200);
+        if resolved_name != self.browser_name.as_deref()
+            && (self.ready() || self.child.is_some() || self.browser_name.is_some())
+        {
+            if self.ready() || self.child.is_some() {
+                self.stop();
+                self.shutdown_child(1200);
+            }
             self.browser_name = None;
             self.app_id.clear();
+            self.resume_video_id.clear();
+            self.resume_playlist_id.clear();
+            self.resume_position = 0.0;
+            self.current = None;
             self.save();
         }
     }
@@ -654,8 +679,26 @@ impl MusicPlayer {
         }
     }
 
+    fn host_is_background_hidden(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(MusicWindowHost::is_background_hidden)
+    }
+
+    fn sync_host_activation(&mut self) {
+        if let Some(host) = &mut self.host {
+            host.bring_onscreen_if_activated();
+        }
+    }
+
     fn check_browser_alive(&mut self) {
         if self.playback_session.is_empty() {
+            if self.child.as_ref().is_some_and(|c| c.is_exited()) {
+                self.child = None;
+                if let Some(pipe) = self.pipe.take() {
+                    pipe.close();
+                }
+            }
             return;
         }
         let pipe_dead = self.pipe.as_ref().map_or(true, |p| p.is_closed());
@@ -668,6 +711,12 @@ impl MusicPlayer {
             self.playback_session.clear();
             self.playback_id.clear();
             self.sessions.clear();
+            self.current = None;
+            self.null_state_polls = 0;
+            self.transition_hold_polls = 0;
+            self.empty_title_polls = 0;
+            self.last_off_origin_url.clear();
+            self.last_reported_error = None;
             if let Some(mut host) = self.host.take() {
                 host.destroy();
             }
@@ -703,6 +752,9 @@ impl MusicPlayer {
         self.current = None;
         self.null_state_polls = 0;
         self.transition_hold_polls = 0;
+        self.empty_title_polls = 0;
+        self.last_off_origin_url.clear();
+        self.last_reported_error = None;
         self.playback_session.clear();
         self.playback_id.clear();
         self.sessions.clear();
@@ -740,11 +792,15 @@ impl MusicPlayer {
         args.extend([
             "--remote-debugging-pipe".into(),
             format!("--app={bootstrap_url}"),
-            "--window-position=-32000,-32000".into(),
+            "--window-position=24000,24000".into(),
+            "--autoplay-policy=no-user-gesture-required".into(),
+            "--disable-features=CalculateNativeWinOcclusion".into(),
             "--disable-background-mode".into(),
             "--disable-background-timer-throttling".into(),
             "--disable-renderer-backgrounding".into(),
             "--disable-backgrounding-occluded-windows".into(),
+            "--disable-session-crashed-bubble".into(),
+            "--hide-crash-restore-bubble".into(),
         ]);
 
         fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
@@ -757,6 +813,9 @@ impl MusicPlayer {
 
         if self.browser_name.as_deref() != Some(found.browser) {
             self.app_id.clear();
+            if self.browser_name.is_some() {
+                self.resume_playlist_id.clear();
+            }
         }
         self.browser_name = Some(found.browser.to_owned());
         self.pending_sign_in_reconnect = 0;
@@ -768,7 +827,7 @@ impl MusicPlayer {
 
         let startup_result = (|| -> Result<(), String> {
             let mut target_id = String::new();
-            for _ in 0..80 {
+            for _ in 0..200 {
                 if self.stop_flag.load(Ordering::Acquire) {
                     return Err("Music widget closed.".into());
                 }
@@ -794,7 +853,7 @@ impl MusicPlayer {
                     target_id = found_id;
                     break;
                 }
-                if !self.sleep_check(Duration::from_millis(100)) {
+                if !self.sleep_check(Duration::from_millis(40)) {
                     return Err("Music widget closed.".into());
                 }
             }
@@ -813,7 +872,7 @@ impl MusicPlayer {
             let _ = self.evaluate(&session_id, &title_js, false)?;
 
             let mut found_hwnd = None;
-            for _ in 0..80 {
+            for _ in 0..200 {
                 if self.stop_flag.load(Ordering::Acquire) {
                     return Err("Music widget closed.".into());
                 }
@@ -821,7 +880,7 @@ impl MusicPlayer {
                     found_hwnd = Some(hwnd);
                     break;
                 }
-                if !self.sleep_check(Duration::from_millis(100)) {
+                if !self.sleep_check(Duration::from_millis(40)) {
                     return Err("Music widget closed.".into());
                 }
             }
@@ -834,11 +893,21 @@ impl MusicPlayer {
             self.host = Some(host);
             drop(bootstrap);
 
-            if let Some(favicon_js) = youtube_music_favicon_script() {
-                if let Some(pipe) = &self.pipe {
-                    if let Err(err) = pipe.send("Page.enable", json!({}), Some(&session_id)) {
-                        crate::logger::warn("music", format!("Page.enable failed: {err}"));
-                    }
+            if let Some(pipe) = &self.pipe {
+                if let Err(err) = pipe.send("Page.enable", json!({}), Some(&session_id)) {
+                    crate::logger::warn("music", format!("Page.enable failed: {err}"));
+                }
+                if let Err(err) = pipe.send(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"source": youtube_music_no_close_prompt_script()}),
+                    Some(&session_id),
+                ) {
+                    crate::logger::warn(
+                        "music",
+                        format!("failed to install no-close-prompt script: {err}"),
+                    );
+                }
+                if let Some(favicon_js) = youtube_music_favicon_script() {
                     if let Err(err) = pipe.send(
                         "Page.addScriptToEvaluateOnNewDocument",
                         json!({"source": favicon_js}),
@@ -852,10 +921,23 @@ impl MusicPlayer {
                 }
             }
 
-            self.pipe
-                .as_ref()
-                .ok_or("Music browser disconnected")?
-                .send("Page.navigate", json!({"url": nav_url}), Some(&session_id))?;
+            let replace_ok = serde_json::to_string(nav_url)
+                .ok()
+                .and_then(|u| {
+                    self.evaluate(
+                        &session_id,
+                        &format!("window.location.replace({u}); true"),
+                        false,
+                    )
+                    .ok()
+                })
+                .is_some();
+            if !replace_ok {
+                self.pipe
+                    .as_ref()
+                    .ok_or("Music browser disconnected")?
+                    .send("Page.navigate", json!({"url": nav_url}), Some(&session_id))?;
+            }
             if let Some(host) = &self.host {
                 host.refresh_icon();
             }
@@ -864,9 +946,14 @@ impl MusicPlayer {
 
         if let Err(err) = startup_result {
             let exit_code = self.child.as_ref().and_then(|c| c.exit_code());
+            let detail = if exit_code == Some(0) {
+                format!("{err} (Browser exited immediately with exit_code=0, likely because another instance is holding the Music profile)")
+            } else {
+                err
+            };
             crate::logger::warn(
                 "music",
-                format!("music browser pid={pid} startup failed (exit_code={exit_code:?}): {err}"),
+                format!("music browser pid={pid} startup failed (exit_code={exit_code:?}): {detail}"),
             );
             if let Some(pipe) = self.pipe.take() {
                 pipe.close();
@@ -879,7 +966,7 @@ impl MusicPlayer {
             self.playback_id.clear();
             self.sessions.clear();
             return Err(format!(
-                "Could not start background music. Close the previous dedicated player window and try again. {err}"
+                "Could not start background music. Close the previous dedicated player window and try again. {detail}"
             ));
         }
 
@@ -951,11 +1038,52 @@ impl MusicPlayer {
             return Ok(false);
         };
         if target_id != self.playback_id || force {
-            self.sessions.remove(&self.playback_id);
-            self.sessions.remove(&target_id);
+            let old_playback_id = self.playback_id.clone();
+            let mut old_sessions = Vec::new();
+            if !self.playback_session.is_empty() {
+                old_sessions.push(self.playback_session.clone());
+            }
+            if let Some(sid) = self.sessions.remove(&self.playback_id) {
+                if !old_sessions.contains(&sid) {
+                    old_sessions.push(sid);
+                }
+            }
+            if let Some(sid) = self.sessions.remove(&target_id) {
+                if !old_sessions.contains(&sid) {
+                    old_sessions.push(sid);
+                }
+            }
+            if let Some(pipe) = &self.pipe {
+                for old_sid in old_sessions {
+                    let _ = pipe.send(
+                        "Target.detachFromTarget",
+                        json!({"sessionId": old_sid}),
+                        None,
+                    );
+                }
+            }
             let session_id = self.attach(&target_id)?;
             self.playback_id = target_id.clone();
             self.playback_session = session_id.clone();
+            if target_id != old_playback_id {
+                let no_prompt_js = youtube_music_no_close_prompt_script();
+                if let Some(pipe) = &self.pipe {
+                    let _ = pipe.send("Page.enable", json!({}), Some(&session_id));
+                    let _ = pipe.send(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({"source": no_prompt_js}),
+                        Some(&session_id),
+                    );
+                    if let Some(favicon_js) = youtube_music_favicon_script() {
+                        let _ = pipe.send(
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            json!({"source": favicon_js}),
+                            Some(&session_id),
+                        );
+                    }
+                }
+                let _ = self.evaluate(&session_id, no_prompt_js, false);
+            }
             crate::logger::info(
                 "music",
                 format!("reattached music CDP target={target_id} url={url}"),
@@ -1002,7 +1130,13 @@ impl MusicPlayer {
         cdp_pipe::validate_player_url(url)?;
         let was_ready = self.ready();
         self.ensure(Some(url), true)?;
-        if was_ready && url != "https://music.youtube.com/" {
+        let should_reload = url != "https://music.youtube.com/"
+            || self.null_state_polls > 0
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.error.is_some() || !c.available);
+        if was_ready && should_reload {
             let nav_res = self
                 .pipe
                 .as_ref()
@@ -1028,10 +1162,13 @@ impl MusicPlayer {
                     return Err(err);
                 }
             }
+            self.null_state_polls = 0;
+            self.empty_title_polls = 0;
+            self.last_off_origin_url.clear();
         }
         let host = self
             .host
-            .as_ref()
+            .as_mut()
             .ok_or("Music window host is unavailable")?;
         host.show();
         Ok(())
@@ -1140,6 +1277,98 @@ impl MusicPlayer {
         (self.playback_id.clone(), page_count)
     }
 
+    fn probe_until_ready(
+        &mut self,
+        session: &str,
+        cmd_rx: Option<&Receiver<Value>>,
+    ) -> ProbeOutcome {
+        // Poll up to ~6s for music.youtube.com controls (<video> or .play-pause-button).
+        // Trigger play once readyState >= 2, playerState is paused/cued (2/5), OR ~0.8s
+        // after controls appear so autoplay gating never deadlocks cold-start playback.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut controls_seen_at: Option<Instant> = None;
+        let mut last_off_origin: Option<(String, String)> = None;
+        while Instant::now() < deadline {
+            if self.stop_flag.load(Ordering::Acquire) {
+                return ProbeOutcome::Failed("Music widget closed.".into());
+            }
+            if let Some(rx) = cmd_rx {
+                while let Ok(next_cmd) = rx.try_recv() {
+                    let act = next_cmd["action"].as_str().unwrap_or("");
+                    if act == "quit" {
+                        self.stop_flag.store(true, Ordering::Release);
+                        return ProbeOutcome::Failed("Music widget closed.".into());
+                    }
+                    if matches!(act, "toggle" | "play") {
+                        continue;
+                    }
+                    if matches!(
+                        act,
+                        "pause"
+                            | "select"
+                            | "browse"
+                            | "library"
+                            | "signin"
+                            | "signout"
+                            | "next"
+                            | "previous"
+                    ) {
+                        self.pending_cmd = Some(next_cmd);
+                        return ProbeOutcome::Preempted;
+                    }
+                }
+            }
+            if let Ok(probe) = self.evaluate(session, MUSIC_PLAY_PROBE, false) {
+                let href = probe["href"].as_str().unwrap_or("").to_owned();
+                let err = probe["error"].as_str().unwrap_or("").trim();
+                if !err.is_empty() {
+                    crate::logger::warn("music", format!("play probe error (url={href}): {err}"));
+                    return ProbeOutcome::Failed(err.to_owned());
+                }
+                let on_origin = probe["onOrigin"].as_bool() == Some(true);
+                if !on_origin {
+                    let title = probe["title"].as_str().unwrap_or("").to_owned();
+                    last_off_origin = Some((href, title));
+                } else {
+                    last_off_origin = None;
+                    if probe["playing"].as_bool() == Some(true) {
+                        return ProbeOutcome::Playing;
+                    }
+                    let has_controls = probe["hasControls"].as_bool() == Some(true);
+                    let ready_state = probe["readyState"].as_i64().unwrap_or(0);
+                    let player_state = probe["playerState"].as_i64().unwrap_or(-1);
+                    if has_controls {
+                        let seen = *controls_seen_at.get_or_insert_with(Instant::now);
+                        if ready_state >= 2
+                            || player_state == 2
+                            || player_state == 5
+                            || seen.elapsed() >= Duration::from_millis(800)
+                        {
+                            return ProbeOutcome::Ready;
+                        }
+                    }
+                }
+            }
+            if !self.sleep_check(Duration::from_millis(100)) {
+                return ProbeOutcome::Failed("Music widget closed.".into());
+            }
+        }
+        if let Some((href, title)) = last_off_origin {
+            crate::logger::warn(
+                "music",
+                format!("play probe timed out off-origin: url={href} title={title}"),
+            );
+            return ProbeOutcome::Failed(
+                "YouTube Music navigated away before playback started. Open Browse to continue."
+                    .into(),
+            );
+        }
+        ProbeOutcome::Failed(
+            "This track did not load. Browse music to check sign-in or playback availability."
+                .into(),
+        )
+    }
+
     fn play(
         &mut self,
         video_id: &str,
@@ -1186,80 +1415,121 @@ impl MusicPlayer {
             }
         }
 
-        // Poll up to ~6s for music.youtube.com controls (<video> or .play-pause-button).
-        // Trigger play once readyState >= 2 OR ~1.5s after controls appear so autoplay
-        // gating on readyState < 2 never deadlocks cold-start playback.
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut controls_seen_at: Option<Instant> = None;
-        let mut ready_to_play = false;
-        while Instant::now() < deadline {
-            if self.stop_flag.load(Ordering::Acquire) {
-                return Err("Music widget closed.".into());
-            }
-            if let Some(rx) = cmd_rx {
-                if let Ok(next_cmd) = rx.try_recv() {
-                    let act = next_cmd["action"].as_str().unwrap_or("");
-                    if act == "quit" {
-                        self.stop_flag.store(true, Ordering::Release);
-                        return Err("Music widget closed.".into());
-                    }
-                    if matches!(
-                        act,
-                        "pause" | "toggle" | "select" | "browse" | "library" | "signin" | "signout" | "next" | "previous"
-                    ) {
-                        self.pending_cmd = Some(next_cmd);
-                        return Ok(());
-                    }
+        let mut outcome = self.probe_until_ready(&session, cmd_rx);
+        if let ProbeOutcome::Failed(ref reason) = outcome {
+            if nav_url.contains("&list=") && !self.stop_flag.load(Ordering::Acquire) {
+                crate::logger::warn(
+                    "music",
+                    format!("watch URL with playlist failed ({reason}); retrying track without playlist"),
+                );
+                self.resume_playlist_id.clear();
+                self.save();
+                let plain_url = format!("https://music.youtube.com/watch?v={video_id}");
+                if self
+                    .pipe
+                    .as_ref()
+                    .ok_or("Music browser disconnected")?
+                    .send("Page.navigate", json!({"url": plain_url}), Some(&session))
+                    .is_ok()
+                {
+                    outcome = self.probe_until_ready(&session, cmd_rx);
                 }
-            }
-            if let Ok(probe) = self.evaluate(&session, MUSIC_PLAY_PROBE, false) {
-                let err = probe["error"].as_str().unwrap_or("").trim();
-                if !err.is_empty() {
-                    return Err(err.to_owned());
-                }
-                let on_origin = probe["onOrigin"].as_bool() == Some(true);
-                let has_controls = probe["hasControls"].as_bool() == Some(true);
-                let ready_state = probe["readyState"].as_i64().unwrap_or(0);
-                if on_origin && has_controls {
-                    let seen = *controls_seen_at.get_or_insert_with(Instant::now);
-                    if ready_state >= 2 || seen.elapsed() >= Duration::from_millis(1500) {
-                        ready_to_play = true;
-                        break;
-                    }
-                }
-            }
-            if !self.sleep_check(Duration::from_millis(250)) {
-                return Err("Music widget closed.".into());
             }
         }
-        if !ready_to_play {
-            return Err(
-                "This track did not load. Browse music to check sign-in or playback availability."
-                    .into(),
-            );
-        }
+        let already_playing = match outcome {
+            ProbeOutcome::Ready => false,
+            ProbeOutcome::Playing => true,
+            ProbeOutcome::Preempted => return Ok(()),
+            ProbeOutcome::Failed(reason) => {
+                if !self.stop_flag.load(Ordering::Acquire) {
+                    let lower = reason.to_ascii_lowercase();
+                    if lower.contains("404")
+                        || lower.contains("not found")
+                        || lower.contains("unavailable")
+                        || lower.contains("navigated away")
+                    {
+                        self.resume_video_id.clear();
+                        self.resume_playlist_id.clear();
+                        self.resume_position = 0.0;
+                        self.save();
+                    }
+                }
+                return Err(reason);
+            }
+        };
+
+        // Publish early so metadata and album artwork begin fetching while playback starts.
+        let _ = self.publish();
 
         let play_js = music_page_command("play", None)?;
-        for attempt in 0..=4 {
-            match self.evaluate(&session, &play_js, true) {
-                Ok(_) => break,
-                Err(err) => {
-                    let lower = err.to_ascii_lowercase();
-                    let retryable = lower.contains("aborterror")
-                        || lower.contains("new load")
-                        || lower.contains("interrupted");
-                    if attempt >= 4 || !retryable {
-                        return Err(err);
-                    }
-                    if !self.sleep_check(Duration::from_millis(300)) {
-                        return Err("Music widget closed.".into());
+        if !already_playing {
+            for attempt in 0..=4 {
+                match self.evaluate(&session, &play_js, true) {
+                    Ok(_) => break,
+                    Err(err) => {
+                        let lower = err.to_ascii_lowercase();
+                        let retryable = lower.contains("aborterror")
+                            || lower.contains("new load")
+                            || lower.contains("interrupted");
+                        if attempt >= 4 || !retryable {
+                            return Err(err);
+                        }
+                        if !self.sleep_check(Duration::from_millis(250)) {
+                            return Err("Music widget closed.".into());
+                        }
                     }
                 }
+            }
+
+            let verify_started = Instant::now();
+            let mut retried_700 = false;
+            let mut retried_1600 = false;
+            let mut last_probe: Option<Value> = None;
+            while verify_started.elapsed() < Duration::from_millis(2500) {
+                if self.stop_flag.load(Ordering::Acquire) {
+                    return Err("Music widget closed.".into());
+                }
+                if let Ok(probe) = self.evaluate(&session, MUSIC_PLAY_PROBE, false) {
+                    let err = probe["error"].as_str().unwrap_or("").trim();
+                    if !err.is_empty() {
+                        return Err(err.to_owned());
+                    }
+                    let playing = probe["playing"].as_bool() == Some(true);
+                    let player_state = probe["playerState"].as_i64().unwrap_or(-1);
+                    last_probe = Some(probe);
+                    if playing || player_state == 3 {
+                        break;
+                    }
+                    let elapsed = verify_started.elapsed();
+                    if elapsed >= Duration::from_millis(700) && !retried_700 {
+                        retried_700 = true;
+                        let _ = self.evaluate(&session, &play_js, true);
+                    } else if elapsed >= Duration::from_millis(1600) && !retried_1600 {
+                        retried_1600 = true;
+                        let _ = self.evaluate(&session, &play_js, true);
+                    }
+                }
+                if !self.sleep_check(Duration::from_millis(200)) {
+                    return Err("Music widget closed.".into());
+                }
+            }
+            if let Some(probe) = last_probe {
+                crate::logger::info(
+                    "music",
+                    format!(
+                        "play trigger result: playing={} state={} readyState={} paused={} visibility={}",
+                        probe["playing"].as_bool().unwrap_or(false),
+                        probe["playerState"].as_i64().unwrap_or(-1),
+                        probe["readyState"].as_i64().unwrap_or(0),
+                        probe["paused"].as_bool().unwrap_or(true),
+                        probe["visibility"].as_str().unwrap_or(""),
+                    ),
+                );
             }
         }
 
         if pos > 0.0 {
-            let seek_deadline = Instant::now() + Duration::from_millis(1500);
+            let seek_deadline = Instant::now() + Duration::from_millis(1000);
             while Instant::now() < seek_deadline {
                 if self.stop_flag.load(Ordering::Acquire) {
                     return Err("Music widget closed.".into());
@@ -1269,12 +1539,19 @@ impl MusicPlayer {
                         break;
                     }
                 }
-                if !self.sleep_check(Duration::from_millis(150)) {
+                if !self.sleep_check(Duration::from_millis(120)) {
                     return Err("Music widget closed.".into());
                 }
             }
             let seek_js = music_page_command("seek", Some(pos))?;
             let _ = self.evaluate(&session, &seek_js, true);
+            if let Ok(probe) = self.evaluate(&session, MUSIC_PLAY_PROBE, false) {
+                let playing = probe["playing"].as_bool() == Some(true);
+                let player_state = probe["playerState"].as_i64().unwrap_or(-1);
+                if !playing && player_state != 3 {
+                    let _ = self.evaluate(&session, &play_js, true);
+                }
+            }
         }
 
         self.resume_video_id = video_id.to_owned();
@@ -1345,9 +1622,19 @@ impl MusicPlayer {
             Err(err) if is_target_or_session_error(&err) => {
                 crate::logger::warn("music", format!("reattaching after evaluate error: {err}"));
                 if !self.reattach_music_target(true)? {
+                    if let Some(pipe) = self.pipe.take() {
+                        pipe.close();
+                    }
+                    self.shutdown_child(500);
                     self.playback_session.clear();
                     self.playback_id.clear();
                     self.sessions.clear();
+                    self.current = None;
+                    self.null_state_polls = 0;
+                    self.transition_hold_polls = 0;
+                    self.empty_title_polls = 0;
+                    self.last_off_origin_url.clear();
+                    self.last_reported_error = None;
                     if let Some(mut host) = self.host.take() {
                         host.destroy();
                     }
@@ -1367,20 +1654,27 @@ impl MusicPlayer {
             Some(s) => s,
             None => {
                 self.null_state_polls = self.null_state_polls.saturating_add(1);
-                if self.null_state_polls >= 2 && self.reattach_music_target(true).unwrap_or(false) {
+                if self.null_state_polls < 2 {
+                    return Ok(());
+                }
+                if self.reattach_music_target(true).unwrap_or(false) {
                     self.null_state_polls = 0;
                     session = self.playback_session.clone();
                     raw = self.evaluate(&session, MUSIC_PAGE_STATE, false)?;
-                    match sanitize_page_state(&raw, prev_signed_in) {
-                        Some(s) => s,
-                        None => return Ok(()),
+                    if let Some(s) = sanitize_page_state(&raw, prev_signed_in) {
+                        s
+                    } else {
+                        self.report_off_origin_state(&raw);
+                        return Ok(());
                     }
                 } else {
+                    self.report_off_origin_state(&raw);
                     return Ok(());
                 }
             }
         };
         self.null_state_polls = 0;
+        self.last_off_origin_url.clear();
         if self.stop_flag.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -1398,25 +1692,49 @@ impl MusicPlayer {
                 }
             }
         }
-        if let Some(curr) = &mut self.current {
-            if !curr.title.is_empty() && state.title.is_empty() {
-                curr.signed_in = state.signed_in;
-                curr.auth_known = state.auth_known;
-                let snapshot = curr.clone();
-                self.emit_state(Some(&snapshot), None);
-                return Ok(());
-            } else if should_hold_transition(curr, &state, self.transition_hold_polls) {
-                self.transition_hold_polls += 1;
-                curr.signed_in = state.signed_in;
-                curr.auth_known = state.auth_known;
-                let snapshot = curr.clone();
-                self.emit_state(Some(&snapshot), None);
-                return Ok(());
-            } else {
-                self.transition_hold_polls = 0;
+        if state.error.is_some() {
+            self.empty_title_polls = 0;
+            self.transition_hold_polls = 0;
+            if self.last_reported_error != state.error {
+                crate::logger::warn(
+                    "music",
+                    format!(
+                        "player page error (url={}): {}",
+                        state.page_url,
+                        state.error.as_deref().unwrap_or("")
+                    ),
+                );
+                self.last_reported_error = state.error.clone();
             }
         } else {
-            self.transition_hold_polls = 0;
+            self.last_reported_error = None;
+            if let Some(curr) = &mut self.current {
+                if !curr.title.is_empty() && state.title.is_empty() {
+                    if self.empty_title_polls < 2 {
+                        self.empty_title_polls += 1;
+                        curr.signed_in = state.signed_in;
+                        curr.auth_known = state.auth_known;
+                        let snapshot = curr.clone();
+                        self.emit_state(Some(&snapshot), None);
+                        return Ok(());
+                    }
+                } else {
+                    self.empty_title_polls = 0;
+                }
+                if should_hold_transition(curr, &state, self.transition_hold_polls) {
+                    self.transition_hold_polls += 1;
+                    curr.signed_in = state.signed_in;
+                    curr.auth_known = state.auth_known;
+                    let snapshot = curr.clone();
+                    self.emit_state(Some(&snapshot), None);
+                    return Ok(());
+                } else {
+                    self.transition_hold_polls = 0;
+                }
+            } else {
+                self.empty_title_polls = 0;
+                self.transition_hold_polls = 0;
+            }
         }
         if validate_video_id(&state.video_id).is_ok() && (state.available || state.playing) {
             let mut changed = self.resume_video_id != state.video_id;
@@ -1469,6 +1787,46 @@ impl MusicPlayer {
         }
     }
 
+    fn report_off_origin_state(&mut self, raw: &Value) {
+        let href = raw["href"].as_str().unwrap_or("");
+        let title = raw["title"].as_str().unwrap_or("");
+        if href.starts_with("http://127.0.0.1") && self.null_state_polls < 6 {
+            return;
+        }
+        let msg = if href.contains("accounts.google.com")
+            || href.contains("consent.youtube.com")
+            || href.contains("consent.google.com")
+        {
+            "YouTube Music requires sign-in or consent. Open Browse to continue."
+        } else if href.starts_with("chrome-error://") {
+            "YouTube Music page failed to load. Press Play or Browse to retry."
+        } else if href.starts_with("http://127.0.0.1") {
+            "Music player failed to load YouTube Music. Press Play or Browse to retry."
+        } else {
+            "YouTube Music navigated away. Open Browse or press Play to return."
+        };
+        if self.last_off_origin_url != href {
+            crate::logger::warn(
+                "music",
+                format!("music page off-origin: url={href} title={title}"),
+            );
+            self.last_off_origin_url = href.to_owned();
+        }
+        let next = if let Some(curr) = &mut self.current {
+            curr.playing = false;
+            curr.available = false;
+            curr.error = Some(msg.to_owned());
+            curr.clone()
+        } else {
+            PlayerPageState {
+                error: Some(msg.to_owned()),
+                ..PlayerPageState::default()
+            }
+        };
+        self.current = Some(next.clone());
+        self.emit_state(Some(&next), None);
+    }
+
     fn stop(&mut self) {
         self.save();
         let pipe = self.pipe.take();
@@ -1478,6 +1836,9 @@ impl MusicPlayer {
         self.current = None;
         self.null_state_polls = 0;
         self.transition_hold_polls = 0;
+        self.empty_title_polls = 0;
+        self.last_off_origin_url.clear();
+        self.last_reported_error = None;
         if let Some(mut host) = self.host.take() {
             host.destroy();
         }
@@ -1552,6 +1913,7 @@ fn run_worker(
         }
         player.check_sign_in_exit();
         player.check_browser_alive();
+        player.sync_host_activation();
 
         let next_msg = if let Some(msg) = player.pending_cmd.take() {
             Ok(msg)
@@ -1559,7 +1921,12 @@ fn run_worker(
             let timeout = if player.sign_in_child.is_some() || player.pending_sign_in_reconnect > 0 {
                 Duration::from_millis(200)
             } else if player.ready() {
-                next_poll.saturating_duration_since(Instant::now())
+                let poll_wait = next_poll.saturating_duration_since(Instant::now());
+                if player.host_is_background_hidden() {
+                    poll_wait.min(Duration::from_millis(60))
+                } else {
+                    poll_wait
+                }
             } else {
                 Duration::from_millis(250)
             };
@@ -1830,5 +2197,33 @@ mod tests {
             .expect("should emit info event without error");
         assert_eq!(event["type"], "info");
         drop(backend);
+    }
+
+    #[test]
+    fn set_preferred_browser_clears_cross_profile_resume_state() {
+        let temp = TempDir::new();
+        let (events_tx, _events_rx) = mpsc::channel();
+        let mut player = MusicPlayer::new(
+            temp.0.clone(),
+            events_tx,
+            EventNotifier::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        player.browser_name = Some("chrome".into());
+        player.app_id = "LumenMusic".into();
+        player.resume_video_id = "dQw4w9WgXcQ".into();
+        player.resume_playlist_id = "PL12345".into();
+        player.resume_position = 61.0;
+
+        // Switching to a browser name not matching `chrome` clears stale resume state
+        // (unless chrome happens to be resolved first, so test with a non-matching preferred name).
+        player.set_preferred_browser("opera_gx");
+        if player.resolve_browser().map(|c| c.browser) != Some("chrome") {
+            assert_eq!(player.browser_name, None);
+            assert_eq!(player.app_id, "");
+            assert_eq!(player.resume_video_id, "");
+            assert_eq!(player.resume_playlist_id, "");
+            assert_eq!(player.resume_position, 0.0);
+        }
     }
 }

@@ -163,7 +163,7 @@ impl State {
             let (title, artist, art) = if slot == 0 {
                 (
                     self.playback.title.clone(),
-                    self.playback.artist.clone(),
+                    self.subtitle_text().to_owned(),
                     self.playback.art.clone().unwrap_or_default(),
                 )
             } else if let Some(track) = neighbor_index(selected, self.playback.queue.len(), slot)

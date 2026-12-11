@@ -1,8 +1,8 @@
-Lumen 0.1.19 polishes App Dock hover zoom rendering for crisp, jitter-free 120Hz animation with zero horizontal shift, adds persistent App Dock sorting, and refines compact header spacing:
+Lumen 0.2.0 hardens YouTube Music playback and 404/redirect recovery across all supported browsers, adds WebP artwork support and SMTC stability fixes, eliminates duplicate startup conflicts, and adds graceful Windows session shutdown:
 
-- **Crisp, Anti-Aliased App Dock Hover Zoom**: High-resolution Lanczos3 icon sprites and 2x supersampled grayscale DirectWrite label sprites (`1x` optical size + `D2D1Matrix3x2F::scale(2.0, 2.0)` downsampled 2x) with area-weighted smooth scaling (`Target::draw_area` / `Batch::blit_scaled_smooth`), eliminating blurriness, aliasing, and ClearType shimmer during 120Hz hover animations.
-- **Zero Horizontal Shift & Stable Truncated Labels**: Matched hovered icon/label pixel parity (`same_parity_px`) and anchored hover scaling to the resting pixel-snapped center (`anchor_cx`), preventing 1-pixel horizontal drift across DPIs and columns, while locking resting ellipsis truncation (`Canvas::fit_label`) so long app names do not expand or jitter on hover.
-- **App Dock Sorting & Compact Header Spacing**: Added persistent App Dock sorting options (`Manual`, `Name`, `Date modified`, `Type`, `Size` with `Ascending` / `Descending` order) in App Dock Settings, applied automatically after edits/grouping, and refined compact App Dock toolbar and grid top spacing.
+- **YouTube Music 404 / Redirect & Playback Recovery**: Instant background cold-start & track-skip playback (using `--autoplay-policy=no-user-gesture-required`, a non-minimized off-screen background host keeping the Taskbar icon clickable, and a bounded `video.play()` trigger), suppress YouTube Music's `beforeunload` close confirmation prompt, detect on-origin 404/unavailable pages and off-origin redirects (sign-in/consent/`chrome-error://`), stop freezing stale `playing` snapshots, display errors across all widget designs (`Cover Flow`, `Compact`, `Turntable`, `Orbit`, `Disc`), reload broken pages on Browse, clear stale cross-profile resume URLs when switching browsers, retry tracks without stale playlist IDs, prevent orphaned background browsers/CDP sessions, replace localhost bootstrap history entry 0, add crash-restore suppression flags, prefer versioned Opera binaries, and scope the favicon observer to `document.head`.
+- **Artwork WebP Support & SMTC Stability**: Enable native WebP decoding (`image` `webp` feature), validate artwork payloads before caching and auto-clean corrupt `.img` files, and stop 400ms SMTC missing-artwork retry storms after cache pruning.
+- **Startup Deduplication & Graceful Shutdown**: Prevent `HKCU\...\Run\Lumen` from recreating when Fast Startup / Task Scheduler is active, auto-migrate legacy `v0.1.8` elevated (`/RL HIGHEST`) scheduled tasks to `/RL LIMITED` without extra UAC prompts, and handle `WM_QUERYENDSESSION`/`WM_ENDSESSION` so Windows shutdown/restart saves state and closes the Music browser cleanly.
 
 Optional Python entry points remain available:
 
@@ -14,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.1.19-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.0-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

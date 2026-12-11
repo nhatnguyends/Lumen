@@ -118,7 +118,8 @@ pub fn load_preferences(root: &Path) -> Result<(), String> {
     crate::displays::configure(root);
     let config = Config::load(root)?;
     if crate::update::portable(root) && !std::env::args().any(|arg| arg == "--smoke-test") {
-        crate::startup::set_enabled(root, config.start_with_windows)?;
+        let use_task = config.fast_startup || crate::startup::has_fast_startup_task();
+        crate::startup::set_enabled(root, config.start_with_windows && !use_task)?;
     }
     Ok(())
 }
@@ -419,13 +420,37 @@ impl Host {
                 }
                 (6, Value::Bool(v)) => {
                     if crate::update::portable(&self.root) {
-                        match crate::startup::set_enabled(&self.root, v) {
-                            Ok(()) => {
-                                self.config.start_with_windows = v;
+                        if v {
+                            if self.config.fast_startup {
+                                self.config.start_with_windows = true;
                                 dirty = true;
                                 self.error.clear();
+                            } else {
+                                match crate::startup::set_enabled(&self.root, true) {
+                                    Ok(()) => {
+                                        self.config.start_with_windows = true;
+                                        dirty = true;
+                                        self.error.clear();
+                                    }
+                                    Err(error) => self.error = error,
+                                }
                             }
-                            Err(error) => self.error = error,
+                        } else {
+                            let task_res = if self.config.fast_startup {
+                                crate::startup::set_fast_startup_elevated(false)
+                            } else {
+                                Ok(())
+                            };
+                            match task_res.and_then(|()| crate::startup::set_enabled(&self.root, false))
+                            {
+                                Ok(()) => {
+                                    self.config.fast_startup = false;
+                                    self.config.start_with_windows = false;
+                                    dirty = true;
+                                    self.error.clear();
+                                }
+                                Err(error) => self.error = error,
+                            }
                         }
                         continue;
                     }
@@ -482,6 +507,14 @@ impl Host {
                     match crate::startup::set_fast_startup_elevated(v) {
                         Ok(()) => {
                             self.config.fast_startup = v;
+                            if v {
+                                self.config.start_with_windows = true;
+                            } else if crate::update::portable(&self.root) {
+                                let _ = crate::startup::set_enabled(
+                                    &self.root,
+                                    self.config.start_with_windows,
+                                );
+                            }
                             dirty = true;
                             self.error.clear();
                         }

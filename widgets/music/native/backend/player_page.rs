@@ -18,7 +18,9 @@ pub const MAX_ART_FILES: usize = 40;
 const ART_TIMEOUT_MS: i32 = 8000;
 
 pub const MUSIC_PLAY_PROBE: &str = r###"(() => {
-  if (location.origin !== 'https://music.youtube.com') return { onOrigin: false };
+  if (location.origin !== 'https://music.youtube.com') {
+    return { onOrigin: false, href: location.href || '', title: document.title || '' };
+  }
   const pickVideo = () => {
     const main = document.querySelector('#movie_player video.html5-main-video, ytmusic-player #movie_player video, ytmusic-player video.html5-main-video, ytmusic-player video');
     if (main && (main.currentSrc || main.readyState > 0 || !main.paused)) return main;
@@ -32,20 +34,46 @@ pub const MUSIC_PLAY_PROBE: &str = r###"(() => {
   const btn = document.querySelector('ytmusic-player-bar .play-pause-button');
   const api = document.getElementById?.('movie_player');
   const playerState = typeof api?.getPlayerState === 'function' ? api.getPlayerState() : -1;
+  const hasControls = !!(video || btn || (playerState >= 1 && playerState <= 5));
   const errNode = document.querySelector('yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason')
     || document.querySelector('ytmusic-player yt-player-error-message-renderer');
   const errText = errNode && errNode.getBoundingClientRect?.().height > 0 ? (errNode.textContent?.replace(/\s+/g, ' ').trim() || '') : '';
-  const err = errText || (video?.error ? `Media error ${video.error.code}` : '');
+  const detectPageError = () => {
+    if (errText) return errText;
+    if (video?.error) return `Media error ${video.error.code}`;
+    if (hasControls) return '';
+    const pageErrNode = document.querySelector('ytmusic-not-found-page-renderer, #error-page, ytmusic-message-renderer');
+    const pageErrText = pageErrNode && pageErrNode.getBoundingClientRect?.().height > 0
+      ? (pageErrNode.textContent?.replace(/\s+/g, ' ').trim() || '')
+      : '';
+    const sample = `${document.title || ''} ${pageErrText} ${(document.body?.innerText || '').slice(0, 400)}`;
+    if (/\b404\b|page not found/i.test(sample)) {
+      return 'YouTube Music returned 404 (page not found)';
+    }
+    if (pageErrText || /this page isn['’]t available|\bnot found\b|something went wrong|video unavailable/i.test(sample)) {
+      return 'YouTube Music page is unavailable';
+    }
+    return '';
+  };
+  const err = detectPageError();
+  const playing = (!!video && !video.paused && !video.ended && (video.readyState >= 1 || video.currentTime > 0)) || playerState === 1;
   return {
     onOrigin: true,
-    hasControls: !!(video || btn || (playerState >= 1 && playerState <= 5)),
+    href: location.href || '',
+    hasControls,
+    playing,
+    playerState,
+    paused: video ? !!video.paused : true,
+    visibility: document.visibilityState || '',
     readyState: video ? video.readyState : 0,
     error: err
   };
 })()"###;
 
 pub const MUSIC_PAGE_STATE: &str = r###"(() => {
-  if (location.origin !== 'https://music.youtube.com') return null;
+  if (location.origin !== 'https://music.youtube.com') {
+    return { offOrigin: true, href: location.href || '', title: document.title || '' };
+  }
   const text = n => n?.textContent?.trim() || '';
   const imgSrc = el => {
     const raw = el?.getAttribute?.('src')?.trim() || '';
@@ -114,8 +142,25 @@ pub const MUSIC_PAGE_STATE: &str = r###"(() => {
   const art = current?.thumb || imgSrc(bar?.querySelector('img')) || meta?.artwork?.at(-1)?.src || fallbackArt;
   const errNode = document.querySelector('yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason')
     || document.querySelector('ytmusic-player yt-player-error-message-renderer');
-  const errText = (errNode && errNode.getBoundingClientRect?.().height > 0 ? text(errNode).replace(/\s+/g, ' ').trim() : '')
+  const rawErrText = (errNode && errNode.getBoundingClientRect?.().height > 0 ? text(errNode).replace(/\s+/g, ' ').trim() : '')
     || (video?.error ? `Media error ${video.error.code}` : '');
+  const detectPageError = () => {
+    if (rawErrText) return rawErrText;
+    if (hasMedia || title) return '';
+    const pageErrNode = document.querySelector('ytmusic-not-found-page-renderer, #error-page, ytmusic-message-renderer');
+    const pageErrText = pageErrNode && pageErrNode.getBoundingClientRect?.().height > 0
+      ? text(pageErrNode).replace(/\s+/g, ' ').trim()
+      : '';
+    const sample = `${document.title || ''} ${pageErrText} ${(document.body?.innerText || '').slice(0, 400)}`;
+    if (/\b404\b|page not found/i.test(sample)) {
+      return 'YouTube Music returned 404 (page not found)';
+    }
+    if (pageErrText || /this page isn['’]t available|\bnot found\b|something went wrong|video unavailable/i.test(sample)) {
+      return 'YouTube Music page is unavailable';
+    }
+    return '';
+  };
+  const errText = detectPageError();
   return { available, playing,
     title, artist,
     album:meta?.album || '', art,
@@ -124,6 +169,7 @@ pub const MUSIC_PAGE_STATE: &str = r###"(() => {
     canPrevious:!ad && !!bar?.querySelector('.previous-button:not([disabled])'),
     videoId,
     playlistId:new URL(location.href).searchParams.get('list') || api?.getPlaylistId?.() || '',
+    pageUrl:location.href || '',
     signedIn,
     queue,error:errText || null};
 })()"###;
@@ -161,6 +207,8 @@ pub struct PlayerPageState {
     pub error: Option<String>,
     #[serde(skip_serializing)]
     pub playlist_id: String,
+    #[serde(skip_serializing)]
+    pub page_url: String,
 }
 
 pub fn validate_video_id(video_id: &str) -> Result<(), String> {
@@ -217,7 +265,10 @@ pub fn music_page_command(action: &str, value: Option<f64>) -> Result<String, St
     };
     Ok(format!(
         r###"(async () => {{
-    if (location.origin !== 'https://music.youtube.com') throw new Error('Music player is still loading');
+    if (location.origin !== 'https://music.youtube.com') {{
+      if (location.hostname === '127.0.0.1' || location.href === 'about:blank') throw new Error('Music player is still loading');
+      throw new Error('YouTube Music navigated away (' + (location.hostname || 'unknown') + '). Open Browse to continue.');
+    }}
     const action={action_json}, value={value_json};
     const pickVideo = () => {{
       const main = document.querySelector('#movie_player video.html5-main-video, ytmusic-player #movie_player video, ytmusic-player video.html5-main-video, ytmusic-player video');
@@ -234,18 +285,34 @@ pub fn music_page_command(action: &str, value: Option<f64>) -> Result<String, St
     if (!video && !api && !(btn && (action === 'play' || action === 'toggle'))) {{
       throw new Error('Choose a song first');
     }}
-    if (action === 'play' || (action === 'toggle' && (!video || video.paused) && api?.getPlayerState?.() !== 1)) {{
-      if (video) {{
-        let playErr = null;
-        try {{ await video.play(); }} catch (err) {{ playErr = err; }}
-        if (video.paused) {{
-          api?.playVideo?.();
-          if (video.paused && btn) btn.click();
-          else if (video.paused && playErr) throw playErr;
+    const isActuallyPlaying = () =>
+      (!!video && !video.paused && !video.ended && (video.readyState >= 1 || video.currentTime > 0))
+      || api?.getPlayerState?.() === 1;
+    if (action === 'play' || (action === 'toggle' && !isActuallyPlaying())) {{
+      let playErr = null;
+      const tryVideoPlay = async () => {{
+        if (!video) return;
+        try {{
+          await Promise.race([
+            video.play().catch(err => {{ playErr = err; }}),
+            new Promise(resolve => setTimeout(resolve, 600))
+          ]);
+        }} catch (err) {{
+          playErr = err;
         }}
-      }} else {{
-        api?.playVideo?.();
-        if (api?.getPlayerState?.() !== 1 && btn) btn.click();
+      }};
+      api?.playVideo?.();
+      if (!isActuallyPlaying() && video) {{
+        await tryVideoPlay();
+      }}
+      if (!isActuallyPlaying() && api?.getPlayerState?.() !== 3 && btn) {{
+        btn.click();
+        if (!isActuallyPlaying() && video) {{
+          await tryVideoPlay();
+        }}
+      }}
+      if (!isActuallyPlaying() && api?.getPlayerState?.() !== 3 && !btn && !api?.playVideo && playErr) {{
+        throw playErr;
       }}
     }}
     else if (action === 'pause' || action === 'toggle') {{
@@ -367,7 +434,7 @@ fn clean_artwork_url(v: &Value) -> Option<String> {
 }
 
 pub fn sanitize_page_state(raw: &Value, prev_signed_in: Option<bool>) -> Option<PlayerPageState> {
-    if raw.is_null() || !raw.is_object() {
+    if raw.is_null() || !raw.is_object() || raw["offOrigin"].as_bool() == Some(true) {
         return None;
     }
     let mut queue = Vec::new();
@@ -426,6 +493,7 @@ pub fn sanitize_page_state(raw: &Value, prev_signed_in: Option<bool>) -> Option<
             Some(err_str)
         },
         playlist_id: sanitize_playlist_id(raw["playlistId"].as_str().unwrap_or("")),
+        page_url: clean_text(&raw["pageUrl"]),
     })
 }
 
@@ -571,7 +639,7 @@ fn fetch_artwork_bytes(host: &str, path: &str) -> Result<Vec<u8>, String> {
         {
             return Err("Cannot enforce artwork redirect policy".into());
         }
-        let headers = crate::model::wide("Accept: image/jpeg,image/png\r\n");
+        let headers = crate::model::wide("Accept: image/jpeg,image/png,image/webp\r\n");
         if WinHttpSendRequest(request.0, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(request.0, null_mut()) == 0
         {
@@ -655,12 +723,22 @@ pub fn download_artwork(url: &str, cache_dir: &Path) -> Result<(String, Vec<Stri
     let name = art_filename(&normalized);
     let dest = cache_dir.join(&name);
     if dest.is_file() {
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
-            let _ = f.set_modified(SystemTime::now());
+        let valid_cached = image::ImageReader::open(&dest)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.format())
+            .is_some();
+        if valid_cached {
+            if let Ok(f) = fs::OpenOptions::new().write(true).open(&dest) {
+                let _ = f.set_modified(SystemTime::now());
+            }
+            return Ok((name, Vec::new()));
         }
-        return Ok((name, Vec::new()));
+        let _ = fs::remove_file(&dest);
     }
     let bytes = fetch_artwork_bytes(&host, &path)?;
+    image::guess_format(&bytes)
+        .map_err(|e| format!("Artwork payload is not a supported image: {e}"))?;
     fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
     let tmp = cache_dir.join(format!("{name}.tmp"));
     fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
@@ -842,7 +920,46 @@ mod tests {
         assert!(MUSIC_PAGE_STATE.contains("getPlayerState"));
         assert!(MUSIC_PAGE_STATE.contains("getVideoData"));
         let cmd = music_page_command("toggle", None).unwrap();
+        assert!(cmd.contains("if (location.origin !== 'https://music.youtube.com')"));
         assert!(cmd.contains("#movie_player video.html5-main-video"));
         assert!(cmd.contains("getPlayerState"));
+        assert!(MUSIC_PLAY_PROBE.contains("playing"));
+        assert!(MUSIC_PLAY_PROBE.contains("playerState"));
+        let play_cmd = music_page_command("play", None).unwrap();
+        assert!(play_cmd.contains("Promise.race"));
+        assert!(play_cmd.contains("api?.playVideo?.()"));
+        assert!(play_cmd.contains("isActuallyPlaying"));
+    }
+
+    #[test]
+    fn off_origin_and_on_origin_404_state_sanitization() {
+        let off = json!({
+            "offOrigin": true,
+            "href": "https://accounts.google.com/v3/signin",
+            "title": "Sign in"
+        });
+        assert!(sanitize_page_state(&off, Some(true)).is_none());
+
+        let err_state = json!({
+            "available": false,
+            "playing": false,
+            "title": "",
+            "artist": "",
+            "pageUrl": "https://music.youtube.com/watch?v=deadbeef123",
+            "error": "YouTube Music returned 404 (page not found)",
+            "signedIn": true
+        });
+        let parsed = sanitize_page_state(&err_state, Some(false)).unwrap();
+        assert_eq!(
+            parsed.page_url,
+            "https://music.youtube.com/watch?v=deadbeef123"
+        );
+        assert_eq!(
+            parsed.error.as_deref(),
+            Some("YouTube Music returned 404 (page not found)")
+        );
+        assert!(MUSIC_PAGE_STATE.contains("offOrigin"));
+        assert!(MUSIC_PAGE_STATE.contains("ytmusic-not-found-page-renderer"));
+        assert!(MUSIC_PLAY_PROBE.contains("ytmusic-not-found-page-renderer"));
     }
 }

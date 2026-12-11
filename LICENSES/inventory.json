@@ -340,6 +340,18 @@
     },
     {
       "ecosystem": "rust",
+      "name": "image-webp",
+      "version": "0.2.5",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/image-rs/image-webp",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/image-webp-0.2.5/LICENSE-APACHE",
+        "rust/image-webp-0.2.5/LICENSE-MIT"
+      ]
+    },
+    {
+      "ecosystem": "rust",
       "name": "imagesize",
       "version": "0.13.0",
       "license": "MIT",
@@ -531,6 +543,18 @@
       "notices": [
         "rust/pxfm-0.1.30/LICENSE-APACHE.md",
         "rust/pxfm-0.1.30/LICENSE.md"
+      ]
+    },
+    {
+      "ecosystem": "rust",
+      "name": "quick-error",
+      "version": "2.0.1",
+      "license": "MIT/Apache-2.0",
+      "repository": "http://github.com/tailhook/quick-error",
+      "scope": "Cargo resolved graph (runtime/build/target-specific)",
+      "notices": [
+        "rust/quick-error-2.0.1/LICENSE-APACHE",
+        "rust/quick-error-2.0.1/LICENSE-MIT"
       ]
     },
     {
