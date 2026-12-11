@@ -3183,7 +3183,11 @@ mod tests {
                 s.spin_angle = 27.5;
                 for design in ["orbit", "disc"] {
                     s.config.design = design.into();
-                    s.received = Instant::now();
+                    // Pin elapsed playback past the 2s interpolation cap so Frame 1, Frame 2,
+                    // and the reference render all observe the exact same progress bar position.
+                    s.received = Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(3))
+                        .unwrap_or_else(Instant::now);
                     s.background = None;
                     s.clear_spin_base();
                     s.rounded_art.borrow_mut().clear();
