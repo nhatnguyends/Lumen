@@ -68,14 +68,14 @@ impl Chrome {
         if self.tiny() {
             [self.w - 40., self.h - 36., self.w - 12., self.h - 8.]
         } else {
-            [self.w - 128., self.h - 46., self.w - 20., self.h - 14.]
+            [self.w - 52., self.h - 46., self.w - 20., self.h - 14.]
         }
     }
     pub fn undo(self) -> [f32; 4] {
         if self.tiny() {
             [self.w - 72., self.h - 36., self.w - 44., self.h - 8.]
         } else {
-            [self.w - 164., self.h - 46., self.w - 132., self.h - 14.]
+            [self.w - 88., self.h - 46., self.w - 56., self.h - 14.]
         }
     }
 }
@@ -138,6 +138,12 @@ mod tests {
                 }
                 let v = c.viewport();
                 assert!(v[0] <= v[1] && v[1] <= c.undo()[1]);
+                let expected_side = if c.tiny() { 28. } else { 32. };
+                for r in [c.folder(), c.undo()] {
+                    assert!((r[2] - r[0] - expected_side).abs() < 0.01);
+                    assert!((r[3] - r[1] - expected_side).abs() < 0.01);
+                }
+                assert!((c.folder()[0] - c.undo()[2] - 4.).abs() < 0.01);
                 if !search_open {
                     assert!(v[1] - c.content_top() >= 60.);
                 }

@@ -164,7 +164,7 @@ pub fn trash(c: &Canvas, x: f32, y: f32, ink: u32, hover: f32, hot: bool) {
     c.line(&[(x + 7., y + 6.5), (x + 7., y + 12.)], ink, alpha, 1.);
     c.line(&[(x + 9., y + 6.5), (x + 9., y + 12.)], ink, alpha, 1.);
 }
-pub fn folder(c: &Canvas, x: f32, y: f32, ink: u32) {
+pub fn folder_alpha(c: &Canvas, x: f32, y: f32, ink: u32, alpha: u8) {
     c.line(
         &[
             (x + 1., y + 13.),
@@ -176,8 +176,39 @@ pub fn folder(c: &Canvas, x: f32, y: f32, ink: u32) {
             (x + 1., y + 13.),
         ],
         ink,
-        180,
+        alpha,
         1.25,
+    );
+}
+pub fn folder(c: &Canvas, x: f32, y: f32, ink: u32) {
+    folder_alpha(c, x, y, ink, 180);
+}
+pub fn undo(c: &Canvas, x: f32, y: f32, ink: u32, alpha: u8) {
+    c.line(
+        &[
+            (x + 14.0, y + 13.0),
+            (x + 14.0, y + 7.5),
+            (x + 13.4, y + 5.25),
+            (x + 11.75, y + 3.6),
+            (x + 9.5, y + 3.0),
+            (x + 7.25, y + 3.6),
+            (x + 5.6, y + 5.25),
+            (x + 5.0, y + 7.5),
+            (x + 5.0, y + 12.0),
+        ],
+        ink,
+        alpha,
+        1.75,
+    );
+    c.line(
+        &[
+            (x + 2.1, y + 9.1),
+            (x + 5.0, y + 12.1),
+            (x + 7.9, y + 9.1),
+        ],
+        ink,
+        alpha,
+        1.75,
     );
 }
 pub fn search(c: &Canvas, dpi: f32, x: f32, y: f32, ink: u32, alpha: u8) {

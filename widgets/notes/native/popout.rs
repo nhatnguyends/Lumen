@@ -562,6 +562,42 @@ pub(super) unsafe fn close(id: &str) {
     }
 }
 
+pub(super) fn close_for_delete(board_hwnd: HWND, id: &str) -> Vec<String> {
+    let mut images = Vec::new();
+    let entry = MANAGER.with(|m| m.borrow_mut().windows.remove(id));
+    if let Some(w) = entry {
+        if let Ok(mut s) = w.state.try_borrow_mut() {
+            s.closing = true;
+            unsafe { s.flush_edit() };
+            for img in &s.note.images {
+                if !images.contains(img) {
+                    images.push(img.clone());
+                }
+            }
+            drop(s);
+        }
+        drop(w);
+    }
+    MANAGER.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some(queue) = m.queues.get_mut(&(board_hwnd as usize)) {
+            queue.retain(|cmd| match cmd {
+                Command::UpdateNote(n) if n.id == id => {
+                    for img in &n.images {
+                        if !images.contains(img) {
+                            images.push(img.clone());
+                        }
+                    }
+                    false
+                }
+                Command::UpdateBounds { id: bid, .. } if bid == id => false,
+                _ => true,
+            });
+        }
+    });
+    images
+}
+
 pub(super) unsafe fn handle_key(hwnd: HWND, vk: usize) {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopoutState>;
     if ptr.is_null() {
@@ -723,7 +759,7 @@ impl PopoutState {
         if let Some((w, h, _)) = self.image_cache.get(name) {
             return Some((*w, *h));
         }
-        let path = model::images_dir(&self.root).join(name);
+        let path = model::resolve_image_path(&self.root, name)?;
         let decoded = image::open(path).ok()?.into_rgba8();
         let (w, h) = decoded.dimensions();
         let mut pixels = decoded.into_raw();

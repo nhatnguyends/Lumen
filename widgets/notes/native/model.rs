@@ -2,8 +2,11 @@
 use crate::model::wide;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
+    ffi::OsStr,
     fs,
-    path::Path,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,8 +16,151 @@ pub const MIN_SIZE: i32 = 160;
 pub const POPOUT_MIN_W: i32 = 220;
 pub const POPOUT_MIN_H: i32 = 160;
 pub const DESIGNS: [&str; 4] = ["lumen", "notebook", "index", "honey"];
-pub fn images_dir(root: &Path) -> std::path::PathBuf {
-    root.join("config/notes-images")
+pub fn config_dir(root: &Path) -> PathBuf {
+    root.join("config")
+}
+pub fn notes_dir(root: &Path) -> PathBuf {
+    config_dir(root).join("notes")
+}
+pub fn storage_dir(root: &Path) -> PathBuf {
+    notes_dir(root)
+}
+pub fn images_dir(root: &Path) -> PathBuf {
+    notes_dir(root)
+}
+pub fn legacy_images_dir(root: &Path) -> PathBuf {
+    config_dir(root).join("notes-images")
+}
+fn is_safe_image_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains(':') {
+        return false;
+    }
+    let components: Vec<_> = Path::new(name).components().collect();
+    components.len() == 1 && components[0] == Component::Normal(OsStr::new(name))
+}
+pub fn resolve_image_path(root: &Path, name: &str) -> Option<PathBuf> {
+    if !is_safe_image_filename(name) {
+        return None;
+    }
+    let primary = notes_dir(root).join(name);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let legacy = legacy_images_dir(root).join(name);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+pub fn note_file_name(id: &str) -> String {
+    if !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !is_windows_reserved_stem(id)
+    {
+        return format!("{id}.txt");
+    }
+    let sanitized: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    let safe = if trimmed.is_empty() || is_windows_reserved_stem(trimmed) {
+        "note"
+    } else {
+        trimmed
+    };
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in id.as_bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{safe}-{hash:08x}.txt")
+}
+pub fn note_file_path(root: &Path, id: &str) -> PathBuf {
+    notes_dir(root).join(note_file_name(id))
+}
+pub fn delete_note_file(root: &Path, id: &str) {
+    let path = note_file_path(root, id);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => crate::logger::warn(
+            "notes",
+            format!("Failed to delete note file {}: {e}", path.display()),
+        ),
+    }
+}
+pub fn delete_unreferenced_note_images(
+    root: &Path,
+    candidate_images: &[String],
+    remaining_notes: &[Note],
+) -> Vec<String> {
+    let dirs = [notes_dir(root), legacy_images_dir(root)];
+    let mut seen = HashSet::new();
+    let mut deleted = Vec::new();
+    for name in candidate_images {
+        let name = name.as_str();
+        if !seen.insert(name) || !is_safe_image_filename(name) {
+            continue;
+        }
+        if remaining_notes
+            .iter()
+            .any(|n| n.images.iter().any(|img| img == name))
+        {
+            continue;
+        }
+        let mut removed_any = false;
+        for dir in &dirs {
+            let path = dir.join(name);
+            match fs::remove_file(&path) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => crate::logger::warn(
+                    "notes",
+                    format!("Failed to delete unreferenced note image {}: {e}", path.display()),
+                ),
+            }
+        }
+        if removed_any {
+            deleted.push(name.to_string());
+        }
+    }
+    deleted
 }
 fn dib_to_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     if dib.len() < 40 {
@@ -396,8 +542,45 @@ impl Board {
         }
         Ok(())
     }
+    pub fn sync_notes_folder(&self, root: &Path) -> Result<(), String> {
+        let dir = notes_dir(root);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let legacy_dir = legacy_images_dir(root);
+        for note in &self.notes {
+            let path = note_file_path(root, &note.id);
+            let content = note.plain();
+            let unchanged = fs::read(&path)
+                .ok()
+                .is_some_and(|existing| existing == content.as_bytes());
+            if !unchanged {
+                fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+            }
+            for img in &note.images {
+                if !is_safe_image_filename(img) {
+                    continue;
+                }
+                let dest = dir.join(img);
+                let legacy = legacy_dir.join(img);
+                if !dest.exists() && legacy.is_file() {
+                    if let Err(e) = fs::rename(&legacy, &dest).or_else(|_| {
+                        fs::copy(&legacy, &dest).and_then(|_| fs::remove_file(&legacy))
+                    }) {
+                        crate::logger::warn(
+                            "notes",
+                            format!(
+                                "Failed to migrate legacy note image {} -> {}: {e}",
+                                legacy.display(),
+                                dest.display()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let folder = root.join("config");
+        let folder = config_dir(root);
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         let dest = folder.join("native-notes.json");
         let tmp = folder.join("native-notes.json.tmp");
@@ -419,6 +602,7 @@ impl Board {
                 return Err(std::io::Error::last_os_error().to_string());
             }
         }
+        self.sync_notes_folder(root)?;
         Ok(())
     }
     pub fn create(&mut self) -> Result<String, String> {
@@ -858,5 +1042,163 @@ mod tests {
         assert_eq!(p.width, POPOUT_MIN_W);
         assert_eq!(p.height, 1200);
         assert!(p.open);
+    }
+    #[test]
+    fn delete_unreferenced_note_images_preserves_shared_and_rejects_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-notes-delete-images-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let cfg = config_dir(&root);
+        let img_dir = images_dir(&root);
+        let legacy_dir = legacy_images_dir(&root);
+
+        // Missing notes/ and notes-images/ directories and missing files are ignored cleanly.
+        let missing_res = delete_unreferenced_note_images(
+            &root,
+            &["missing-1.png".into(), "missing-2.png".into()],
+            &[],
+        );
+        assert!(missing_res.is_empty());
+
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let native_json = cfg.join("native-notes.json");
+        let secret_txt = cfg.join("secret.txt");
+        let traversal_target = img_dir.join("file.png");
+        fs::write(&native_json, b"{}").unwrap();
+        fs::write(&secret_txt, b"keep").unwrap();
+        fs::write(&traversal_target, b"keep-file").unwrap();
+
+        let img_single = img_dir.join("single.png");
+        let img_multi_a = img_dir.join("multi-a.png");
+        let img_multi_b = img_dir.join("multi-b.png");
+        let img_shared = img_dir.join("shared.png");
+        let img_legacy_unused = legacy_dir.join("legacy-unused.png");
+        let img_legacy_shared = legacy_dir.join("legacy-shared.png");
+        let sub_dir = img_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sub_file = sub_dir.join("nested.png");
+        fs::write(&img_single, b"1").unwrap();
+        fs::write(&img_multi_a, b"2").unwrap();
+        fs::write(&img_multi_b, b"3").unwrap();
+        fs::write(&img_shared, b"4").unwrap();
+        fs::write(&img_legacy_unused, b"6").unwrap();
+        fs::write(&img_legacy_shared, b"7").unwrap();
+        fs::write(&sub_file, b"5").unwrap();
+
+        let remaining = vec![Note {
+            id: "keep-1".into(),
+            body: String::new(),
+            rtf: None,
+            images: vec!["shared.png".into(), "legacy-shared.png".into()],
+            color: "amber".into(),
+            pinned: false,
+            popout: None,
+            created_at: 1,
+            updated_at: 1,
+        }];
+
+        // Single image deletion.
+        let deleted_single =
+            delete_unreferenced_note_images(&root, &["single.png".into()], &remaining);
+        assert_eq!(deleted_single, vec!["single.png"]);
+        assert!(!img_single.exists());
+        assert!(img_shared.exists());
+
+        // Multiple images + legacy fallback + duplicates + shared + missing + traversal/Windows-unsafe names.
+        let candidates = vec![
+            "multi-a.png".into(),
+            "multi-b.png".into(),
+            "multi-a.png".into(),
+            "legacy-unused.png".into(),
+            "legacy-shared.png".into(),
+            "shared.png".into(),
+            "does-not-exist.png".into(),
+            "../native-notes.json".into(),
+            "..\\secret.txt".into(),
+            "sub/nested.png".into(),
+            "sub\\nested.png".into(),
+            "C:file.png".into(),
+            "file.png:stream".into(),
+            ".".into(),
+            "..".into(),
+            "".into(),
+        ];
+        let deleted_multi = delete_unreferenced_note_images(&root, &candidates, &remaining);
+        assert_eq!(
+            deleted_multi,
+            vec!["multi-a.png", "multi-b.png", "legacy-unused.png"]
+        );
+        assert!(!img_multi_a.exists());
+        assert!(!img_multi_b.exists());
+        assert!(!img_legacy_unused.exists());
+        assert!(img_legacy_shared.exists(), "Shared legacy image must be preserved");
+        assert!(img_shared.exists(), "Shared image must be preserved");
+        assert!(native_json.exists(), "Traversal ../ must be rejected");
+        assert!(secret_txt.exists(), "Traversal ..\\ must be rejected");
+        assert!(sub_file.exists(), "Subdirectory / or \\ must be rejected");
+        assert!(
+            traversal_target.exists(),
+            "Drive-relative or ADS-style names must be rejected"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn notes_folder_sync_migrates_legacy_images_and_deletes_note_files() {
+        let root = std::env::temp_dir().join(format!(
+            "lumen-notes-folder-sync-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        let notes_folder = notes_dir(&root);
+        let legacy_dir = legacy_images_dir(&root);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_img = legacy_dir.join("legacy-pic.png");
+        fs::write(&legacy_img, b"legacy-png").unwrap();
+
+        assert_eq!(note_file_name("native-123_abc"), "native-123_abc.txt");
+        assert_ne!(note_file_name("CON"), "CON.txt");
+        assert!(note_file_name("CON").ends_with(".txt"));
+        let unsafe_name = note_file_name("../bad:id");
+        assert!(!unsafe_name.contains('/') && !unsafe_name.contains(':'));
+        assert!(unsafe_name.ends_with(".txt"));
+
+        let mut board = Board::default();
+        board.notes = vec![Note {
+            id: "native-1".into(),
+            body: "<b>Hello</b><br>World".into(),
+            rtf: None,
+            images: vec!["legacy-pic.png".into()],
+            color: "amber".into(),
+            pinned: false,
+            popout: None,
+            created_at: 1,
+            updated_at: 1,
+        }];
+
+        assert_eq!(
+            resolve_image_path(&root, "legacy-pic.png"),
+            Some(legacy_img.clone())
+        );
+
+        board.save(&root).unwrap();
+        let note_txt = note_file_path(&root, "native-1");
+        assert!(note_txt.is_file());
+        assert_eq!(fs::read_to_string(&note_txt).unwrap(), "Hello\nWorld");
+        let migrated_img = notes_folder.join("legacy-pic.png");
+        assert!(migrated_img.is_file());
+        assert!(!legacy_img.exists());
+        assert_eq!(resolve_image_path(&root, "legacy-pic.png"), Some(migrated_img));
+        assert_eq!(resolve_image_path(&root, "../evil.png"), None);
+
+        delete_note_file(&root, "native-1");
+        assert!(!note_txt.exists());
+        // Deleting an already-absent file is a clean no-op.
+        delete_note_file(&root, "native-1");
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

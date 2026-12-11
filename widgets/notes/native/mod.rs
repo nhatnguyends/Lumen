@@ -148,6 +148,7 @@ struct State {
     layout_cache: Option<(u64, Vec<(String, [f32; 4])>, f32)>,
     selected_image: Option<(String, usize)>,
     image_drag: Option<ImageDrag>,
+    last_opened_folder: Option<PathBuf>,
 }
 pub struct Host {
     state: Box<RefCell<State>>,
@@ -299,6 +300,7 @@ impl Host {
             layout_cache: None,
             selected_image: None,
             image_drag: None,
+            last_opened_folder: None,
         }));
         let (size, pos) = {
             let state = s.borrow();
@@ -363,6 +365,11 @@ impl Host {
         }
         popout::register_board(hwnd, root.to_path_buf());
         if !smoke && !crate::multi_monitor::is_duplicate(hwnd) {
+            if model::config_dir(root).join("native-notes.json").exists() {
+                if let Err(e) = s.borrow().board.sync_notes_folder(root) {
+                    crate::logger::warn("notes", format!("failed syncing notes folder: {e}"));
+                }
+            }
             let popouts: Vec<model::Note> = s
                 .borrow()
                 .board
@@ -579,6 +586,16 @@ impl State {
                 self.selected_image = None;
             }
         }
+        if let Some(drag) = &self.image_drag {
+            let valid = loaded
+                .notes
+                .iter()
+                .find(|n| n.id == drag.note_id)
+                .is_some_and(|n| drag.index < n.images.len());
+            if !valid {
+                self.image_drag = None;
+            }
+        }
         let blur_changed =
             loaded.blur != self.board.blur || loaded.frosted != self.board.frosted;
         let floating_changed = loaded.floating != self.board.floating;
@@ -593,6 +610,12 @@ impl State {
             popout::close(&id);
         }
         self.board = loaded;
+        self.image_cache.retain(|name, _| {
+            self.board
+                .notes
+                .iter()
+                .any(|n| n.images.iter().any(|img| img == name))
+        });
         for note in &self.board.notes {
             popout::sync_note(note);
         }
@@ -863,7 +886,7 @@ impl State {
         if let Some((w, h, _)) = self.image_cache.get(name) {
             return Some((*w, *h));
         }
-        let path = model::images_dir(&self.root).join(name);
+        let path = model::resolve_image_path(&self.root, name)?;
         let decoded = image::open(path).ok()?.into_rgba8();
         let (w, h) = decoded.dimensions();
         let mut pixels = decoded.into_raw();
@@ -962,7 +985,11 @@ impl State {
                 .iter()
                 .any(|n| n.images.iter().any(|img| img == &name));
             if !still_used {
-                let _ = std::fs::remove_file(model::images_dir(&self.root).join(&name));
+                model::delete_unreferenced_note_images(
+                    &self.root,
+                    std::slice::from_ref(&name),
+                    &self.board.notes,
+                );
                 self.image_cache.remove(&name);
             }
             self.card_cache.remove(&note_id);
@@ -1550,10 +1577,19 @@ impl State {
                 self.scroll.snap(0.);
             }
             Action::Undo => {
-                if let Some(n) = self.undo.take() {
+                if let Some(mut n) = self.undo.take() {
                     if self.board.notes.len() < 400 {
+                        if !self.smoke {
+                            n.images
+                                .retain(|img| model::resolve_image_path(&self.root, img).is_some());
+                        }
                         self.board.notes.push(n);
+                        self.layout_cache = None;
+                        self.card_cache.clear();
                         self.schedule();
+                        if !self.smoke {
+                            self.flush();
+                        }
                     } else {
                         self.undo = Some(n);
                         self.status = "The board already contains 400 notes".into();
@@ -1569,18 +1605,23 @@ impl State {
             }
             Action::Hide => self.hide(),
             Action::Folder => {
-                let folder = self.root.join("config");
-                if let Err(e) = std::fs::create_dir_all(&folder) {
-                    self.status = e.to_string();
+                let folder = model::notes_dir(&self.root);
+                let folder = std::path::absolute(&folder).unwrap_or(folder);
+                let prep = if self.smoke {
+                    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())
                 } else {
-                    windows_sys::Win32::UI::Shell::ShellExecuteW(
-                        self.hwnd,
-                        wide("open").as_ptr(),
-                        wide(folder).as_ptr(),
-                        null(),
-                        null(),
-                        SW_SHOWNORMAL,
-                    );
+                    self.board.sync_notes_folder(&self.root)
+                };
+                if let Err(e) = prep {
+                    self.status = e;
+                } else {
+                    self.last_opened_folder = Some(folder.clone());
+                    if !self.smoke {
+                        if let Err(e) = open_folder_in_shell(&folder) {
+                            crate::logger::warn("notes", &e);
+                            self.status = e;
+                        }
+                    }
                 }
             }
             Action::Card(id) => self.open_editor(Some(id)),
@@ -1624,21 +1665,68 @@ impl State {
                     }
                 }
             }
-            Action::Pin(id) | Action::Delete(id) => {
+            Action::Pin(id) => {
                 self.finish_editor();
                 if let Some(i) = self.board.notes.iter().position(|n| n.id == id) {
-                    match a {
-                        Action::Pin(_) => self.board.notes[i].pinned = !self.board.notes[i].pinned,
-                        _ => {
-                            popout::close(&id);
-                            self.undo = Some(self.board.notes.remove(i));
+                    self.board.notes[i].pinned = !self.board.notes[i].pinned;
+                    self.board.notes[i].updated_at = model::now();
+                    popout::sync_note(&self.board.notes[i]);
+                    self.schedule();
+                }
+            }
+            Action::Delete(id) => {
+                self.finish_editor();
+                let popout_images = popout::close_for_delete(self.hwnd, &id);
+                if let Some(i) = self.board.notes.iter().position(|n| n.id == id) {
+                    let mut removed = self.board.notes.remove(i);
+                    if let Some(p) = &mut removed.popout {
+                        p.open = false;
+                    }
+                    if self
+                        .selected_image
+                        .as_ref()
+                        .is_some_and(|(nid, _)| nid == &id)
+                    {
+                        self.selected_image = None;
+                    }
+                    if self.image_drag.as_ref().is_some_and(|d| d.note_id == id) {
+                        self.image_drag = None;
+                    }
+                    self.card_cache.remove(&id);
+                    self.text_cache.remove(&id);
+                    self.card_hovers.remove(&id);
+                    self.layout_cache = None;
+
+                    let mut candidate_images = removed.images.clone();
+                    for img in popout_images {
+                        if !candidate_images.contains(&img) {
+                            candidate_images.push(img);
                         }
                     }
-                    if let Some(n) = self.board.notes.iter_mut().find(|n| n.id == id) {
-                        n.updated_at = model::now();
-                        popout::sync_note(n);
-                    }
+
+                    self.undo = Some(removed);
                     self.schedule();
+                    let flushed = self.flush();
+
+                    for name in &candidate_images {
+                        let still_used = self
+                            .board
+                            .notes
+                            .iter()
+                            .any(|n| n.images.iter().any(|img| img == name));
+                        if !still_used {
+                            self.image_cache.remove(name);
+                        }
+                    }
+
+                    if !self.smoke && flushed {
+                        model::delete_note_file(&self.root, &id);
+                        model::delete_unreferenced_note_images(
+                            &self.root,
+                            &candidate_images,
+                            &self.board.notes,
+                        );
+                    }
                 }
             }
         }
@@ -1979,6 +2067,7 @@ impl State {
             Some(Action::Undo) => 4,
             Some(Action::Done) => 5,
             Some(Action::Search) => 6,
+            Some(Action::Folder) => 7,
             _ => 0,
         };
         let header_key = if bg_reused
@@ -2118,6 +2207,9 @@ impl State {
             pair
         };
         if !reused_header {
+        let folder_rect = self.footer_folder();
+        let folder_hover = self.hover.as_ref() == Some(&Action::Folder);
+        let folder_down = folder_hover && self.pressed.as_ref() == Some(&Action::Folder);
         frame.background_alpha_for(self.hwnd, own_alpha);
         {
             let c = Canvas::new(frame.dc, self.dpi);
@@ -2141,12 +2233,11 @@ impl State {
                     continue;
                 }
                 let hover = self.hover.as_ref() == Some(&a);
+                let down = hover && self.pressed.as_ref() == Some(&a);
                 if a == Action::New {
-                    let down = hover && self.pressed.as_ref() == Some(&a);
-                    let radius = (rect[2] - rect[0]) * 0.5;
                     c.soft_shadow(
                         rect,
-                        radius,
+                        (rect[2] - rect[0]) * 0.5,
                         if down {
                             14.
                         } else if hover {
@@ -2174,23 +2265,39 @@ impl State {
                     c.line(&[(x - arm, y), (x + arm, y)], ink, 255, 1.7);
                     c.line(&[(x, y - arm), (x, y + arm)], ink, 255, 1.7);
                     continue;
-                } else if hover {
-                    c.hover_surface(rect, 16., 0.7, paper);
                 }
-                if matches!(a, Action::New | Action::Undo | Action::Done) {
-                    c.text_alpha(
-                        label,
-                        rect,
-                        if a == Action::New { 23. } else { 16. },
-                        false,
-                        ink,
-                        1,
-                        if a == Action::Undo && self.undo.is_none() {
-                            60
-                        } else {
-                            220
-                        },
+                draw_secondary_pill(&c, rect, ink, paper, hover, down);
+                if a == Action::Undo {
+                    let undo_fg = if hover && self.undo.is_some() {
+                        ink
+                    } else {
+                        muted
+                    };
+                    let alpha = if self.undo.is_none() {
+                        95
+                    } else if down {
+                        255
+                    } else if hover {
+                        235
+                    } else {
+                        180
+                    };
+                    icons::undo(
+                        &c,
+                        (rect[0] + rect[2]) * 0.5 - 8.,
+                        (rect[1] + rect[3]) * 0.5 - 8.,
+                        undo_fg,
+                        alpha,
                     );
+                } else if a == Action::Done {
+                    let alpha = if down {
+                        255
+                    } else if hover {
+                        235
+                    } else {
+                        220
+                    };
+                    c.text_alpha(label, rect, 16., false, ink, 1, alpha);
                 }
             }
             let search = self.search_rect();
@@ -2292,27 +2399,6 @@ impl State {
                     );
                 }
             }
-        }
-        for (a, r, _) in self.toolbar() {
-            if a == Action::New
-                || (self.hover.as_ref() == Some(&a)
-                    && !matches!(a, Action::Settings | Action::Hide))
-            {
-                frame.retain_control_backing(
-                    backing,
-                    r,
-                    if a == Action::New {
-                        (r[2] - r[0]) / 2.
-                    } else {
-                        16.
-                    },
-                    1.,
-                );
-            }
-        }
-        crate::settings_ui::retain_header_backing(&mut frame, backing, self.hwnd, w);
-        {
-            let c = Canvas::new(frame.dc, self.dpi);
             c.text(
                 &if self.status.is_empty() {
                     format!("{} notes", self.board.notes.len())
@@ -2322,27 +2408,56 @@ impl State {
                 if self.chrome().tiny() {
                     [16., h - 32., w - 80., h - 10.]
                 } else {
-                    [24., h - 41., w - 168., h - 19.]
+                    [24., h - 41., w - 94., h - 19.]
                 },
                 11.,
                 false,
                 muted,
                 0,
             );
-            if self.chrome().tiny() {
-                icons::folder(&c, w - 34., h - 30., muted);
+            draw_secondary_pill(&c, folder_rect, ink, paper, folder_hover, folder_down);
+            let folder_fg = if folder_hover { ink } else { muted };
+            let folder_icon_alpha = if folder_down {
+                255
+            } else if folder_hover {
+                235
             } else {
-                icons::folder(&c, w - 124., h - 40., muted);
-                c.text(
-                    "Open folder",
-                    [w - 104., h - 41., w - 24., h - 19.],
-                    11.,
-                    false,
-                    muted,
-                    1,
+                180
+            };
+            icons::folder_alpha(
+                &c,
+                (folder_rect[0] + folder_rect[2]) * 0.5 - 8.,
+                (folder_rect[1] + folder_rect[3]) * 0.5 - 8.,
+                folder_fg,
+                folder_icon_alpha,
+            );
+        }
+        for (a, r, _) in self.toolbar() {
+            if a == Action::New
+                || ((self.hover.as_ref() == Some(&a) || self.pressed.as_ref() == Some(&a))
+                    && !matches!(a, Action::Settings | Action::Hide))
+            {
+                frame.retain_control_backing(
+                    backing,
+                    r,
+                    if a == Action::New {
+                        (r[2] - r[0]) / 2.
+                    } else {
+                        (r[3] - r[1]) * 0.5
+                    },
+                    1.,
                 );
             }
         }
+        if folder_hover || self.pressed.as_ref() == Some(&Action::Folder) {
+            frame.retain_control_backing(
+                backing,
+                folder_rect,
+                (folder_rect[3] - folder_rect[1]) * 0.5,
+                1.,
+            );
+        }
+        crate::settings_ui::retain_header_backing(&mut frame, backing, self.hwnd, w);
         crate::render::flush(frame.dc);
         if !header_key.is_empty() {
             if let Some(hb) = self
@@ -2761,6 +2876,42 @@ impl State {
         }
     }
 }
+fn draw_secondary_pill(
+    c: &Canvas,
+    rect: [f32; 4],
+    ink: u32,
+    paper: bool,
+    hover: bool,
+    down: bool,
+) {
+    if !hover {
+        return;
+    }
+    let radius = (rect[3] - rect[1]) * 0.5;
+    let light = paper || crate::contrast::luminance(ink) < 0.5;
+    c.hover_surface(rect, radius, if down { 0.9 } else { 0.7 }, light);
+    if down {
+        c.round(rect, radius, ink, if light { 38 } else { 48 }, false, false);
+    }
+}
+unsafe fn open_folder_in_shell(folder: &Path) -> Result<(), String> {
+    let res = windows_sys::Win32::UI::Shell::ShellExecuteW(
+        null_mut(),
+        wide("open").as_ptr(),
+        wide(folder).as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    ) as isize;
+    if res <= 32 {
+        Err(format!(
+            "Failed to open folder {} (ShellExecuteW={res})",
+            folder.display()
+        ))
+    } else {
+        Ok(())
+    }
+}
 fn inside(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[0] < r[2] && p[1] >= r[1] && p[1] < r[3]
 }
@@ -2893,8 +3044,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     s.scrollbar_drag = Some(p[1] - bar[1]);
                 }
             }
-            s.pressed = s.hit(p);
+            if s.scrollbar_drag.is_some() {
+                s.pressed = None;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            let hit = s.hit(p);
+            s.pressed = hit.clone();
+            if hit != s.hover {
+                s.hover = hit;
+                s.sync_hover();
+            }
             SetCapture(hwnd);
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_LBUTTONUP => {
@@ -2908,21 +3071,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            if s.scrollbar_drag.take().is_none() {
-                let a = s.pressed.take();
-                let hit = s.hit(p);
-                if a.is_some() && a == hit {
-                    s.action(a.unwrap());
-                } else if a.is_none()
-                    && hit.is_none()
-                    && (s.editor.is_some() || s.palette_note.is_some())
-                {
-                    s.finish_editor();
-                    s.palette_note = None;
+            if s.scrollbar_drag.take().is_some() {
+                s.pressed = None;
+                if !s.cursor_in_widget() {
+                    s.handle_mouse_leave(false);
+                } else {
                     InvalidateRect(hwnd, null(), 0);
                 }
-            } else if !s.cursor_in_widget() {
-                s.handle_mouse_leave(false);
+                return 0;
+            }
+            let a = s.pressed.take();
+            let hit = s.hit(p);
+            if a.is_some() && a == hit {
+                s.action(a.unwrap());
+            } else if a.is_some() {
+                if hit != s.hover {
+                    s.hover = hit;
+                    s.sync_hover();
+                }
+                InvalidateRect(hwnd, null(), 0);
+            } else if hit.is_none() && (s.editor.is_some() || s.palette_note.is_some()) {
+                s.finish_editor();
+                s.palette_note = None;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -3429,7 +3600,7 @@ mod tests {
                     );
                 }
                 let [w, h] = s.dimensions();
-                assert!(matches!(s.hit([w - 70., h - 30.]), Some(Action::Folder)));
+                assert!(matches!(s.hit([w - 36., h - 30.]), Some(Action::Folder)));
                 s.board.notes.clear();
                 s.paint();
                 assert!(
@@ -3464,9 +3635,7 @@ mod tests {
                 );
             }
             gallery.save(output.join("notes-themes.png")).unwrap();
-            std::fs::remove_file(root.join("config/native-notes.json")).unwrap();
-            std::fs::remove_dir(root.join("config")).unwrap();
-            std::fs::remove_dir(root).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
     #[test]
@@ -3544,9 +3713,7 @@ mod tests {
                 std::fs::read(root.join("config/native-notes.json")).unwrap(),
                 original
             );
-            std::fs::remove_file(root.join("config/native-notes.json")).unwrap();
-            std::fs::remove_dir(root.join("config")).unwrap();
-            std::fs::remove_dir(root).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
         }
     }
     #[test]
@@ -4577,6 +4744,833 @@ mod tests {
             popout::close(&id);
             drop(host);
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    struct TempRoot(PathBuf);
+    impl TempRoot {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}-{seq}",
+                std::process::id(),
+                model::now()
+            ));
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn pack_client_point(x_dip: f32, y_dip: f32, dpi: f32) -> isize {
+        let px = (x_dip * dpi).round() as i32;
+        let py = (y_dip * dpi).round() as i32;
+        (((py as i16 as u16) as usize) << 16 | (px as i16 as u16) as usize) as isize
+    }
+
+    unsafe fn pack_screen_point(hwnd: HWND, x_dip: f32, y_dip: f32, dpi: f32) -> isize {
+        let mut pt = POINT {
+            x: (x_dip * dpi).round() as i32,
+            y: (y_dip * dpi).round() as i32,
+        };
+        ClientToScreen(hwnd, &mut pt);
+        (((pt.y as i16 as u16) as usize) << 16 | (pt.x as i16 as u16) as usize) as isize
+    }
+
+    fn rect_center(r: [f32; 4]) -> [f32; 2] {
+        [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5]
+    }
+
+    unsafe fn rect_snapshot(frame: &Buffer, dpi: f32, r: [f32; 4]) -> Vec<u8> {
+        let pixels = frame.snapshot();
+        let x0 = ((r[0] * dpi).ceil() as i32).clamp(0, frame.width) as usize;
+        let y0 = ((r[1] * dpi).ceil() as i32).clamp(0, frame.height) as usize;
+        let x1 = ((r[2] * dpi).floor() as i32).clamp(0, frame.width) as usize;
+        let y1 = ((r[3] * dpi).floor() as i32).clamp(0, frame.height) as usize;
+        let mut out = Vec::with_capacity((x1.saturating_sub(x0)) * (y1.saturating_sub(y0)) * 4);
+        for y in y0..y1 {
+            let row = (y * frame.width as usize + x0) * 4;
+            let end = (y * frame.width as usize + x1) * 4;
+            out.extend_from_slice(&pixels[row..end]);
+        }
+        out
+    }
+
+    fn snapshot_diff(a: &[u8], b: &[u8]) -> (usize, u32) {
+        assert_eq!(a.len(), b.len());
+        let mut changed_pixels = 0usize;
+        let mut total_delta = 0u32;
+        for (pa, pb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+            let d = pa[0].abs_diff(pb[0]) as u32
+                + pa[1].abs_diff(pb[1]) as u32
+                + pa[2].abs_diff(pb[2]) as u32
+                + pa[3].abs_diff(pb[3]) as u32;
+            if d > 0 {
+                changed_pixels += 1;
+                total_delta += d;
+            }
+        }
+        (changed_pixels, total_delta)
+    }
+
+    fn save_test_png(path: &Path, rgba: [u8; 4]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        image::RgbaImage::from_pixel(16, 16, image::Rgba(rgba))
+            .save(path)
+            .unwrap();
+    }
+
+    unsafe fn make_hdrop(path: &Path) -> windows_sys::Win32::UI::Shell::HDROP {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+        };
+        #[repr(C)]
+        struct DropFiles {
+            p_files: u32,
+            pt_x: i32,
+            pt_y: i32,
+            f_nc: i32,
+            f_wide: i32,
+        }
+        let header_size = std::mem::size_of::<DropFiles>();
+        assert_eq!(header_size, 20);
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain([0u16, 0u16])
+            .collect();
+        let total_bytes = header_size + wide_path.len() * 2;
+        let hmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        assert!(!hmem.is_null(), "GlobalAlloc for HDROP must succeed");
+        let ptr = GlobalLock(hmem) as *mut u8;
+        assert!(!ptr.is_null(), "GlobalLock for HDROP must succeed");
+        std::ptr::write_unaligned(
+            ptr as *mut DropFiles,
+            DropFiles {
+                p_files: header_size as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            },
+        );
+        std::ptr::copy_nonoverlapping(
+            wide_path.as_ptr(),
+            ptr.add(header_size) as *mut u16,
+            wide_path.len(),
+        );
+        GlobalUnlock(hmem);
+        hmem as windows_sys::Win32::UI::Shell::HDROP
+    }
+
+    #[test]
+    fn open_folder_button_renders_distinct_hover_and_clicked_states() {
+        let _ui = crate::native_ui_test_lock();
+        let prev_lg = crate::glass::liquid_glass();
+        let prev_fg = crate::glass::frosted_glass();
+        crate::glass::set_liquid_glass(true);
+        crate::glass::set_frosted_glass(false);
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let temp = TempRoot::new("lumen-notes-folder-states");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let wall_path = temp.path().join("fixture-wall.png");
+            save_test_png(&wall_path, [24, 34, 52, 255]);
+            let glass = Rc::new(RefCell::new(Glass::fixture_tiled_file(&wall_path, 13., 1.)));
+            let host = Host::create(temp.path(), glass, true, true).unwrap();
+            let hwnd = host.hwnd();
+
+            {
+                let mut s = host.state.borrow_mut();
+                s.board.design = "lumen".into();
+                s.board.notes.clear();
+                for i in 0..8 {
+                    s.board.create().unwrap();
+                    s.board.notes[i].body = format!("Scrollable note {i}");
+                }
+                let deleted = s.board.notes[0].clone();
+                s.undo = Some(deleted);
+            }
+
+            for (label, [w, h], tiny_expected, opacity) in [
+                ("normal-100", [420, 520], false, 100.),
+                ("normal-70", [420, 520], false, 70.),
+                ("tiny-70", [220, 200], true, 70.),
+            ] {
+                let dpi = host.state.borrow().dpi;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    (w as f32 * dpi).round() as i32,
+                    (h as f32 * dpi).round() as i32,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+
+                // Reset pointer state to idle and paint twice so header_base cache is populated.
+                let outside_pt = [10., 10.];
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    0,
+                    pack_client_point(outside_pt[0], outside_pt[1], dpi),
+                );
+                let folder_rect = {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.chrome().tiny(), tiny_expected, "{label}: tiny mismatch");
+                    s.board.opacity = opacity;
+                    s.pressed = None;
+                    s.hover = None;
+                    s.background_key.clear();
+                    s.header_base_key.clear();
+                    s.paint();
+                    s.paint();
+                    assert!(
+                        s.header_base.is_some() && !s.header_base_key.is_empty(),
+                        "{label}: header_base cache must populate on idle paint"
+                    );
+                    s.paint();
+                    s.footer_folder()
+                };
+                assert!(
+                    (folder_rect[2] - folder_rect[0] - (folder_rect[3] - folder_rect[1])).abs()
+                        < 0.01,
+                    "{label}: Open folder button must be icon-only square"
+                );
+                let folder_center = rect_center(folder_rect);
+                let idle_px = {
+                    let s = host.state.borrow();
+                    rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, folder_rect)
+                };
+
+                // Hover via real WM_MOUSEMOVE at footer_folder() center.
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    0,
+                    pack_client_point(folder_center[0], folder_center[1], dpi),
+                );
+                let hover_px = {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.hover, Some(Action::Folder), "{label}: hover must hit Folder");
+                    assert_eq!(s.pressed, None);
+                    s.paint();
+                    let frame = s.frame.as_ref().unwrap();
+                    if opacity < 100. {
+                        let half = ((folder_rect[3] - folder_rect[1]) * 0.25).max(2.);
+                        let inner = rect_snapshot(
+                            frame,
+                            s.dpi,
+                            [
+                                folder_center[0] - half,
+                                folder_center[1] - half,
+                                folder_center[0] + half,
+                                folder_center[1] + half,
+                            ],
+                        );
+                        assert!(
+                            !inner.is_empty() && inner.chunks_exact(4).all(|p| p[3] == 255),
+                            "{label}: hovered Folder control backing must keep alpha == 255"
+                        );
+                    }
+                    rect_snapshot(frame, s.dpi, folder_rect)
+                };
+                let (h_changed, h_delta) = snapshot_diff(&idle_px, &hover_px);
+                assert!(
+                    h_changed > 8 && h_delta > 64,
+                    "{label}: hovered Open folder pixels must differ from idle (changed={h_changed}, delta={h_delta})"
+                );
+
+                // Click/press via real WM_LBUTTONDOWN at footer_folder() center.
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONDOWN,
+                    1,
+                    pack_client_point(folder_center[0], folder_center[1], dpi),
+                );
+                let down_px = {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.hover, Some(Action::Folder));
+                    assert_eq!(s.pressed, Some(Action::Folder));
+                    s.paint();
+                    let frame = s.frame.as_ref().unwrap();
+                    if opacity < 100. {
+                        let half = ((folder_rect[3] - folder_rect[1]) * 0.25).max(2.);
+                        let inner = rect_snapshot(
+                            frame,
+                            s.dpi,
+                            [
+                                folder_center[0] - half,
+                                folder_center[1] - half,
+                                folder_center[0] + half,
+                                folder_center[1] + half,
+                            ],
+                        );
+                        assert!(
+                            !inner.is_empty() && inner.chunks_exact(4).all(|p| p[3] == 255),
+                            "{label}: pressed Folder control backing must keep alpha == 255"
+                        );
+                    }
+                    rect_snapshot(frame, s.dpi, folder_rect)
+                };
+                let (di_changed, di_delta) = snapshot_diff(&idle_px, &down_px);
+                let (dh_changed, dh_delta) = snapshot_diff(&hover_px, &down_px);
+                assert!(
+                    di_changed > 8 && di_delta > 64,
+                    "{label}: pressed Open folder pixels must differ from idle (changed={di_changed}, delta={di_delta})"
+                );
+                assert!(
+                    dh_changed > 8 && dh_delta > 64,
+                    "{label}: pressed Open folder pixels must differ from hover (changed={dh_changed}, delta={dh_delta})"
+                );
+
+                // Off-target WM_LBUTTONUP clears pressed without triggering Action::Folder and restores non-pressed pixels.
+                let off_target = {
+                    let s = host.state.borrow();
+                    [w as f32 * 0.5, s.content_top() - 4.]
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    1,
+                    pack_client_point(off_target[0], off_target[1], dpi),
+                );
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONUP,
+                    0,
+                    pack_client_point(off_target[0], off_target[1], dpi),
+                );
+                {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.pressed, None, "{label}: off-target LBUTTONUP must clear pressed");
+                    assert_eq!(
+                        s.last_opened_folder, None,
+                        "{label}: off-target LBUTTONUP must not trigger Action::Folder"
+                    );
+                    s.paint();
+                    let released_px = rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, folder_rect);
+                    let (rd_changed, _) = snapshot_diff(&down_px, &released_px);
+                    assert!(rd_changed > 8, "{label}: releasing off-target must clear pressed pixels");
+                    assert_eq!(
+                        released_px, idle_px,
+                        "{label}: releasing off-target must restore idle pixels"
+                    );
+                }
+
+                // Scrollbar-drag WM_LBUTTONDOWN clears/does not set pressed.
+                let bar_center = {
+                    let mut s = host.state.borrow_mut();
+                    s.pressed = Some(Action::Folder);
+                    let bar = crate::geometry::scrollbar(
+                        w,
+                        (s.viewport()[1] + 40.) as i32,
+                        s.viewport()[0] as i32,
+                        s.scroll.max,
+                        s.scroll.value(s.now()),
+                    )
+                    .expect("8 notes should produce a scrollbar");
+                    rect_center(bar)
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONDOWN,
+                    1,
+                    pack_client_point(bar_center[0], bar_center[1], dpi),
+                );
+                {
+                    let s = host.state.borrow();
+                    assert!(s.scrollbar_drag.is_some(), "{label}: scrollbar drag should start");
+                    assert_eq!(
+                        s.pressed, None,
+                        "{label}: scrollbar-drag LBUTTONDOWN must clear pressed"
+                    );
+                }
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONUP,
+                    0,
+                    pack_client_point(bar_center[0], bar_center[1], dpi),
+                );
+                assert_eq!(host.state.borrow().scrollbar_drag, None);
+
+                // Check Action::Undo (normal) / Action::Done (tiny with editor) hover vs clicked consistency.
+                if tiny_expected {
+                    let note_id = host.state.borrow().board.notes[0].id.clone();
+                    host.state.borrow_mut().open_editor(Some(note_id));
+                }
+                let undo_rect = {
+                    let mut s = host.state.borrow_mut();
+                    s.paint();
+                    s.footer_undo()
+                };
+                let expected_action = if tiny_expected {
+                    Action::Done
+                } else {
+                    Action::Undo
+                };
+                let undo_center = rect_center(undo_rect);
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    0,
+                    pack_client_point(outside_pt[0], outside_pt[1], dpi),
+                );
+                let undo_idle = {
+                    let mut s = host.state.borrow_mut();
+                    s.paint();
+                    rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, undo_rect)
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEMOVE,
+                    0,
+                    pack_client_point(undo_center[0], undo_center[1], dpi),
+                );
+                let undo_hover = {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.hover, Some(expected_action.clone()));
+                    s.paint();
+                    rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, undo_rect)
+                };
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONDOWN,
+                    1,
+                    pack_client_point(undo_center[0], undo_center[1], dpi),
+                );
+                let undo_down = {
+                    let mut s = host.state.borrow_mut();
+                    assert_eq!(s.pressed, Some(expected_action));
+                    s.paint();
+                    rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, undo_rect)
+                };
+                assert!(
+                    snapshot_diff(&undo_idle, &undo_hover).0 > 8,
+                    "{label}: Undo/Done hover must differ from idle"
+                );
+                assert!(
+                    snapshot_diff(&undo_hover, &undo_down).0 > 8,
+                    "{label}: Undo/Done pressed must differ from hover"
+                );
+                assert!(
+                    snapshot_diff(&undo_idle, &undo_down).0 > 8,
+                    "{label}: Undo/Done pressed must differ from idle"
+                );
+                SendMessageW(
+                    hwnd,
+                    WM_LBUTTONUP,
+                    0,
+                    pack_client_point(outside_pt[0], outside_pt[1], dpi),
+                );
+                if tiny_expected {
+                    host.state.borrow_mut().finish_editor();
+                }
+            }
+
+            drop(host);
+        }
+        crate::glass::set_liquid_glass(prev_lg);
+        crate::glass::set_frosted_glass(prev_fg);
+    }
+
+    #[test]
+    fn open_folder_action_resolves_and_creates_notes_storage_dir() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let temp = TempRoot::new("lumen-notes-open-folder");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let storage = temp.path().join("config").join("notes");
+            assert_eq!(model::storage_dir(temp.path()), storage);
+            let expected_abs = std::path::absolute(&storage).unwrap();
+            assert!(!storage.exists(), "config/notes must be absent initially");
+
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            glass.borrow_mut().refresh();
+            let host = Host::create(temp.path(), glass, true, true).unwrap();
+            let hwnd = host.hwnd();
+            assert!(
+                !storage.exists(),
+                "smoke=true Host::create must not pre-create config/notes"
+            );
+
+            for (label, [w, h], tiny_expected) in [
+                ("normal", [420, 520], false),
+                ("tiny", [220, 200], true),
+            ] {
+                if storage.exists() {
+                    std::fs::remove_dir_all(&storage).unwrap();
+                }
+                let dpi = host.state.borrow().dpi;
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    (w as f32 * dpi).round() as i32,
+                    (h as f32 * dpi).round() as i32,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let center = {
+                    let mut s = host.state.borrow_mut();
+                    s.last_opened_folder = None;
+                    assert_eq!(s.chrome().tiny(), tiny_expected, "{label}: tiny layout mismatch");
+                    rect_center(s.footer_folder())
+                };
+                assert!(
+                    !storage.exists(),
+                    "{label}: config/notes must be absent before clicking Open folder"
+                );
+
+                let screen_l = pack_screen_point(hwnd, center[0], center[1], dpi);
+                assert_eq!(
+                    SendMessageW(hwnd, WM_NCHITTEST, 0, screen_l),
+                    HTCLIENT as isize,
+                    "{label}: footer_folder() center must return HTCLIENT"
+                );
+
+                let client_l = pack_client_point(center[0], center[1], dpi);
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, client_l);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, client_l);
+
+                assert!(
+                    storage.is_dir(),
+                    "{label}: clicking Open folder must create model::storage_dir(&root)"
+                );
+                assert_eq!(
+                    host.state.borrow().last_opened_folder.as_ref(),
+                    Some(&expected_abs),
+                    "{label}: last_opened_folder must match std::path::absolute(storage_dir)"
+                );
+            }
+
+            drop(host);
+        }
+    }
+
+    #[test]
+    fn deleting_note_removes_note_and_associated_images_from_storage() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let temp = TempRoot::new("lumen-notes-delete-storage");
+            let root = temp.path();
+            let img_dir = model::images_dir(root);
+            let legacy_dir = model::legacy_images_dir(root);
+            std::fs::create_dir_all(&img_dir).unwrap();
+            std::fs::create_dir_all(&legacy_dir).unwrap();
+
+            save_test_png(&img_dir.join("a-unique-1.png"), [230, 60, 40, 255]);
+            save_test_png(&legacy_dir.join("a-unique-2.png"), [40, 190, 80, 255]);
+            save_test_png(&img_dir.join("shared.png"), [50, 120, 235, 255]);
+            save_test_png(&img_dir.join("popout-board.png"), [240, 190, 40, 255]);
+
+            let legacy_bytes = br#"{"version":1,"notes":[{"id":"legacy-keep","body":"Legacy"}]}"#;
+            std::fs::write(model::config_dir(root).join("notes.json"), legacy_bytes).unwrap();
+
+            let mut board = model::Board::default();
+            board.size = [420, 650];
+            board.position = Some([140, 100]);
+            board.notes = vec![
+                model::Note {
+                    id: "note-a".into(),
+                    body: "Note A with unique + shared images".into(),
+                    rtf: None,
+                    images: vec![
+                        "a-unique-1.png".into(),
+                        "a-unique-2.png".into(),
+                        "shared.png".into(),
+                    ],
+                    color: "amber".into(),
+                    pinned: false,
+                    popout: None,
+                    created_at: 1000,
+                    updated_at: 4000,
+                },
+                model::Note {
+                    id: "note-b".into(),
+                    body: "Note B without images".into(),
+                    rtf: None,
+                    images: vec![],
+                    color: "mint".into(),
+                    pinned: false,
+                    popout: None,
+                    created_at: 1000,
+                    updated_at: 3000,
+                },
+                model::Note {
+                    id: "note-c".into(),
+                    body: "Note C sharing image".into(),
+                    rtf: None,
+                    images: vec!["shared.png".into()],
+                    color: "sky".into(),
+                    pinned: false,
+                    popout: None,
+                    created_at: 1000,
+                    updated_at: 2000,
+                },
+                model::Note {
+                    id: "note-d".into(),
+                    body: "Note D with popout".into(),
+                    rtf: None,
+                    images: vec!["popout-board.png".into()],
+                    color: "rose".into(),
+                    pinned: false,
+                    popout: None,
+                    created_at: 1000,
+                    updated_at: 1000,
+                },
+            ];
+            board.save(root).unwrap();
+            for id in ["note-a", "note-b", "note-c", "note-d"] {
+                assert!(
+                    model::note_file_path(root, id).is_file(),
+                    "{id}.txt must exist in config/notes/ after save"
+                );
+            }
+            assert!(
+                img_dir.join("a-unique-2.png").is_file()
+                    && !legacy_dir.join("a-unique-2.png").exists(),
+                "a-unique-2.png must migrate from config/notes-images/ to config/notes/"
+            );
+
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            glass.borrow_mut().refresh();
+            let mut host = Host::create(root, glass, true, false).unwrap();
+            let hwnd = host.hwnd();
+            host.show();
+
+            // Paint once so note-a images are loaded into image_cache and locate note-a's trash target.
+            let (dpi, trash_pt) = {
+                let mut s = host.state.borrow_mut();
+                s.paint();
+                assert!(s.image_cache.contains_key("a-unique-1.png"));
+                assert!(s.image_cache.contains_key("a-unique-2.png"));
+                assert!(s.image_cache.contains_key("shared.png"));
+                let rect_a = s
+                    .layout()
+                    .into_iter()
+                    .find(|(id, _)| id == "note-a")
+                    .expect("note-a in layout")
+                    .1;
+                let trash = [rect_a[2] - 18., rect_a[1] + 16.];
+                assert_eq!(s.hit(trash), Some(Action::Delete("note-a".into())));
+                (s.dpi, trash)
+            };
+
+            // Delete note A via real mouse click on its trash target.
+            let trash_l = pack_client_point(trash_pt[0], trash_pt[1], dpi);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, trash_l);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, trash_l);
+
+            // Immediately verify storage, disk images, image_cache, and Board::load.
+            {
+                let s = host.state.borrow();
+                assert!(!s.board.notes.iter().any(|n| n.id == "note-a"));
+                assert!(!s.image_cache.contains_key("a-unique-1.png"));
+                assert!(!s.image_cache.contains_key("a-unique-2.png"));
+                assert!(
+                    s.image_cache.contains_key("shared.png"),
+                    "shared.png still used by note-c must stay in image_cache"
+                );
+            }
+            assert!(
+                !model::note_file_path(root, "note-a").exists(),
+                "note-a.txt must be deleted from config/notes/"
+            );
+            assert!(
+                !img_dir.join("a-unique-1.png").exists(),
+                "a-unique-1.png must be deleted immediately"
+            );
+            assert!(
+                !img_dir.join("a-unique-2.png").exists()
+                    && !legacy_dir.join("a-unique-2.png").exists(),
+                "a-unique-2.png must be deleted immediately"
+            );
+            assert!(
+                img_dir.join("shared.png").exists(),
+                "shared.png referenced by note-c must be preserved on disk"
+            );
+            let loaded_after_a = model::Board::load(root).unwrap();
+            let ids_after_a: Vec<&str> = loaded_after_a.notes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ids_after_a, vec!["note-b", "note-c", "note-d"]);
+
+            // Undo must restore note-a without re-introducing deleted image references.
+            {
+                let mut s = host.state.borrow_mut();
+                s.action(Action::Undo);
+                let restored_a = s
+                    .board
+                    .notes
+                    .iter()
+                    .find(|n| n.id == "note-a")
+                    .expect("Undo restores note-a");
+                assert_eq!(restored_a.images, vec!["shared.png".to_string()]);
+            }
+            assert!(
+                model::note_file_path(root, "note-a").is_file(),
+                "Undo must restore note-a.txt in config/notes/"
+            );
+            let loaded_after_undo = model::Board::load(root).unwrap();
+            let disk_a = loaded_after_undo
+                .notes
+                .iter()
+                .find(|n| n.id == "note-a")
+                .unwrap();
+            assert_eq!(disk_a.images, vec!["shared.png".to_string()]);
+
+            // Re-delete note-a cleanly before testing note-b.
+            host.state
+                .borrow_mut()
+                .action(Action::Delete("note-a".into()));
+            assert!(img_dir.join("shared.png").exists());
+
+            // Delete note B (0 images).
+            host.state
+                .borrow_mut()
+                .action(Action::Delete("note-b".into()));
+            let loaded_after_b = model::Board::load(root).unwrap();
+            let ids_after_b: Vec<&str> = loaded_after_b.notes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(ids_after_b, vec!["note-c", "note-d"]);
+            assert!(img_dir.join("shared.png").exists());
+
+            // Open popout for note D, drop an extra image onto the popout window (unflushed to board),
+            // and also stream an RTF edit in popout before deleting note D on the board.
+            host.state
+                .borrow_mut()
+                .action(Action::PopOut("note-d".into()));
+            assert!(popout::is_open("note-d"));
+
+            let pop_hwnd = popout::open(
+                root,
+                host.state
+                    .borrow()
+                    .board
+                    .notes
+                    .iter()
+                    .find(|n| n.id == "note-d")
+                    .unwrap()
+                    .clone(),
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+            let drop_src = root.join("drop-source.png");
+            save_test_png(&drop_src, [180, 70, 220, 255]);
+            let hdrop = make_hdrop(&drop_src);
+            SendMessageW(pop_hwnd, WM_DROPFILES, hdrop as usize, 0);
+
+            // Identify the popout-created image file before deleting note D.
+            let files_before_d_delete: std::collections::HashSet<String> =
+                std::fs::read_dir(&img_dir)
+                    .unwrap()
+                    .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+                    .collect();
+            assert!(
+                files_before_d_delete.len() >= 3,
+                "Expected shared.png, popout-board.png, and dropped img-*.png in notes-images"
+            );
+            assert!(files_before_d_delete.contains("popout-board.png"));
+
+            // Also test RTF \pict extraction path on popout close_for_delete via stream_note_rtf if retained,
+            // or text edit queued before delete.
+            if let Some(edit_hwnd) = popout::test_edit_hwnd("note-d") {
+                let pic_png_path = root.join("rtf-pic.png");
+                save_test_png(&pic_png_path, [10, 200, 200, 255]);
+                let png_bytes = std::fs::read(&pic_png_path).unwrap();
+                let hex: String = png_bytes.iter().map(|b| format!("{b:02x}")).collect();
+                let rtf_note = model::Note {
+                    id: "note-d".into(),
+                    body: "Updated in popout".into(),
+                    rtf: Some(format!(
+                        "{{\\rtf1\\ansi Updated in popout{{\\pict\\pngblip\\picw16\\pich16 {hex}}}\\par}}"
+                    )),
+                    images: vec![],
+                    color: "rose".into(),
+                    pinned: false,
+                    popout: None,
+                    created_at: 1000,
+                    updated_at: 5000,
+                };
+                let _ = editor::stream_note_rtf(edit_hwnd, &rtf_note);
+            }
+
+            {
+                let mut s = host.state.borrow_mut();
+                s.action(Action::Delete("note-d".into()));
+                // Any queued popout commands must have been purged so process_popout_commands does not resurrect note-d.
+                s.process_popout_commands();
+                assert!(!s.board.notes.iter().any(|n| n.id == "note-d"));
+            }
+
+            assert!(
+                !popout::is_open("note-d"),
+                "Deleting note D must close its open popout window"
+            );
+            assert!(
+                !img_dir.join("popout-board.png").exists(),
+                "popout-board.png must be deleted"
+            );
+            assert!(
+                !model::note_file_path(root, "note-d").exists(),
+                "note-d.txt must be deleted from config/notes/"
+            );
+            let mut remaining_files: Vec<String> = std::fs::read_dir(&img_dir)
+                .unwrap()
+                .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+                .collect();
+            remaining_files.sort();
+            assert_eq!(
+                remaining_files,
+                vec!["note-c.txt".to_string(), "shared.png".to_string()],
+                "All note-d files and images (board + popout/RTF) must be deleted while note-c.txt and shared.png remain"
+            );
+
+            // Undo after deleting a popped-out note must keep popout.open == false and drop deleted images.
+            {
+                let mut s = host.state.borrow_mut();
+                s.action(Action::Undo);
+                let restored_d = s
+                    .board
+                    .notes
+                    .iter()
+                    .find(|n| n.id == "note-d")
+                    .expect("Undo restores note-d");
+                assert!(
+                    restored_d.popout.as_ref().is_none_or(|p| !p.open),
+                    "popout.open must be cleared on undo after popout deletion"
+                );
+                assert!(
+                    restored_d.images.is_empty(),
+                    "Undo must not re-introduce deleted images for note-d"
+                );
+                s.action(Action::Delete("note-d".into()));
+                s.hide();
+            }
+
+            let final_board = model::Board::load(root).unwrap();
+            let final_ids: Vec<&str> = final_board.notes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(final_ids, vec!["note-c"]);
+            assert_eq!(
+                std::fs::read(model::config_dir(root).join("notes.json")).unwrap(),
+                legacy_bytes,
+                "Legacy config/notes.json must remain untouched"
+            );
+
+            drop(host);
         }
     }
 }
