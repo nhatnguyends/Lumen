@@ -1,8 +1,8 @@
-Lumen 0.2.1 gives Sticky Notes its own dedicated notes & images folder (`config/notes/`), cleans up deleted note files and images immediately from disk, and polishes the Sticky Notes footer buttons:
+Lumen 0.2.2 fixes an App Dock animation deadlock that could freeze hover, scroll, and search transitions until restart, and hardens frame pacing recovery across all native widgets:
 
-- **Dedicated Sticky Notes Storage Folder & Backwards Compatibility**: Synced every note to its own `.txt` file under `config/notes/` with co-located note images (automatically migrating images from `config/notes-images/`), while preserving full backwards compatibility with `config/native-notes.json`, legacy `config/notes.json`, and legacy `config/notes-images/` fallback resolution.
-- **Complete Note & Image Cleanup on Delete**: Deleting a note on the Sticky Notes widget (including active pop-out windows) now deletes both its `.txt` file and any unreferenced images from `config/notes/` (and legacy `config/notes-images/`) while keeping images still referenced by other notes intact.
-- **Sticky Notes Footer Polish**: Updated the Open folder button to an icon-only button opening `config/notes/` with hover and clicked pill states matching the rest of the widget, and replaced the Undo glyph with a thicker vector icon toned to match the Open folder button.
+- **App Dock Animation & Responsiveness Fix**: Fixed a deadlock where dropping `MOTION_FRAME` during re-entrant Win32 modal loops (such as opening the system tray popup menu or file/folder dialogs) left `frame_queued` stuck `true`, freezing hover, scroll, and search animations until restart.
+- **Non-Blocking Tray Menu**: Released the App Dock mutable state borrow before opening the system tray popup menu so animations stay responsive while the menu is open.
+- **Cross-Widget Frame Recovery**: Added `is_frame_in_flight` and `reclaim_stale_frame` self-healing checks in `pace_vsync` and all native widget/settings fallback `WM_TIMER` handlers (App Dock, App Dock Settings, General Settings, Calendar, Clock, Control Center, YouTube Music, Sticky Notes, and Sticky Notes Pop-out) with regression test coverage.
 
 Optional Python entry points remain available:
 
@@ -14,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.1-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.2-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.
