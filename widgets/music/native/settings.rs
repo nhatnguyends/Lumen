@@ -63,6 +63,12 @@ impl State {
         }
         rows.extend([
             Row::note("Auto prefers Brave (ad-free) when installed, then Chrome or Edge. Switching browsers uses a separate YouTube Music sign-in profile."),
+            Row::toggle(
+                206,
+                "Compatibility mode (No-CDP / SMTC)",
+                "Launch in your normal browser profile without debugger attachment if tracks fail around 1:00",
+                self.config.compat_mode,
+            ),
             Row::section("Background"),
             Row::slider(102, "Glass tint", self.config.tint, 0., 100., "%"),
             Row::slider(103, "Frost strength", self.config.frost_strength, 0., 100., "%"),
@@ -132,6 +138,18 @@ impl State {
                 self.config.browser = value.clone();
                 if self.backend.is_some() {
                     self.send(serde_json::json!({"action": "setBrowser", "browser": value}));
+                }
+                self.sync_settings();
+                self.settings_dirty = true;
+                return true;
+            }
+            (206, Value::Bool(value)) => {
+                if self.config.compat_mode == value {
+                    return false;
+                }
+                self.config.compat_mode = value;
+                if self.backend.is_some() {
+                    self.send(serde_json::json!({"action": "setCompatMode", "compatMode": value}));
                 }
                 self.sync_settings();
                 self.settings_dirty = true;

@@ -488,7 +488,7 @@ fn handle_bootstrap_conn(mut stream: TcpStream, expected_path: &str, title: &str
     if method == "GET" && path == expected_path {
         let body = format!("<!doctype html><title>{title}</title>");
         let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -643,6 +643,19 @@ impl CdpPipe {
                                     };
                                     let _ = tx.send(reply);
                                 }
+                            } else {
+                                let cmd_id = reader_state.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                                if let Some(bytes) = beforeunload_accept_payload(&msg, cmd_id) {
+                                    if let Ok(guard) = reader_state.write_handle.lock() {
+                                        if let Some(ref wh) = *guard {
+                                            let _ = write_all_handle(wh.0, &bytes);
+                                        }
+                                    }
+                                    crate::logger::info(
+                                        "music",
+                                        "auto-accepted beforeunload dialog on player close",
+                                    );
+                                }
                             }
                         }
                     }
@@ -756,6 +769,32 @@ fn write_all_handle(handle: HANDLE, mut bytes: &[u8]) -> bool {
         bytes = &bytes[written as usize..];
     }
     true
+}
+
+fn beforeunload_accept_payload(msg: &Value, cmd_id: u64) -> Option<Vec<u8>> {
+    if msg.get("method").and_then(|v| v.as_str()) != Some("Page.javascriptDialogOpening") {
+        return None;
+    }
+    if msg
+        .get("params")
+        .and_then(|p| p.get("type"))
+        .and_then(|v| v.as_str())
+        != Some("beforeunload")
+    {
+        return None;
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("id".into(), Value::from(cmd_id));
+    payload.insert("method".into(), Value::from("Page.handleJavaScriptDialog"));
+    payload.insert("params".into(), serde_json::json!({ "accept": true }));
+    if let Some(session_id) = msg.get("sessionId").and_then(|v| v.as_str()) {
+        if !session_id.is_empty() {
+            payload.insert("sessionId".into(), Value::from(session_id));
+        }
+    }
+    let mut bytes = serde_json::to_vec(&Value::Object(payload)).ok()?;
+    bytes.push(0);
+    Some(bytes)
 }
 
 pub fn spawn_with_cdp_pipe(exe: &Path, args: &[String]) -> Result<(ChildProcess, CdpPipe), String> {
@@ -971,5 +1010,27 @@ mod tests {
         assert_eq!(resolve_direct_browser_exe("opera", stub.clone()), newest);
         assert_eq!(resolve_direct_browser_exe("chrome", stub.clone()), stub);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn beforeunload_accept_payload_handles_session_and_ignores_other_dialogs() {
+        let prompt = serde_json::json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": "sess-42",
+            "params": { "type": "beforeunload", "message": "" }
+        });
+        let raw = beforeunload_accept_payload(&prompt, 9).unwrap();
+        assert_eq!(raw.last().copied(), Some(0));
+        let parsed: Value = serde_json::from_slice(&raw[..raw.len() - 1]).unwrap();
+        assert_eq!(parsed["id"], 9);
+        assert_eq!(parsed["method"], "Page.handleJavaScriptDialog");
+        assert_eq!(parsed["sessionId"], "sess-42");
+        assert_eq!(parsed["params"]["accept"], true);
+
+        let alert = serde_json::json!({
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "alert", "message": "hi" }
+        });
+        assert!(beforeunload_accept_payload(&alert, 10).is_none());
     }
 }

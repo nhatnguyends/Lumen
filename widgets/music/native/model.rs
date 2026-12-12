@@ -27,6 +27,7 @@ pub struct Config {
     pub version: u32,
     pub design: String,
     pub browser: String,
+    pub compat_mode: bool,
     pub position: Option<[i32; 2]>,
     pub size: [i32; 2],
     pub floating: bool,
@@ -45,6 +46,7 @@ impl Default for Config {
             version: 1,
             design: "coverflow".into(),
             browser: "auto".into(),
+            compat_mode: false,
             position: None,
             size: [491, 479],
             floating: false,
@@ -299,6 +301,23 @@ mod tests {
         }
         c.browser = "firefox".into();
         assert!(c.validate().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compat_mode_defaults_false_and_round_trips() {
+        let root = std::env::temp_dir().join(format!("lumen-music-compat-{}", std::process::id()));
+        fs::create_dir_all(root.join("config")).unwrap();
+        let legacy: Config = serde_json::from_str(r#"{"version":1,"design":"coverflow"}"#).unwrap();
+        assert!(!legacy.compat_mode);
+
+        let mut c = Config::default();
+        assert!(!c.compat_mode);
+        c.compat_mode = true;
+        c.validate().unwrap();
+        c.save(&root).unwrap();
+        let restored = Config::load(&root).unwrap();
+        assert!(restored.compat_mode);
         fs::remove_dir_all(root).unwrap();
     }
 }

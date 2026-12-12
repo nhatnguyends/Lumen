@@ -307,7 +307,7 @@ impl State {
     }
     unsafe fn draw_header(&mut self, dc: HDC, w: f32) {
         use crate::settings_ui::{widget_header_hits, HeaderAction};
-        if !self.playback.signed_in {
+        if !self.playback.signed_in && !self.config.compat_mode {
             let right = if w < 220. { 76. } else { 80. };
             let r = [18., 14., right, 40.];
             let c = Canvas::new(dc, self.dpi);
@@ -327,7 +327,7 @@ impl State {
         }
         // Match the visual stacking order: chrome is drawn and hit-tested last,
         // so compact Coverflow cards never intercept Settings/Hide.
-        if let Some(r) = popout_button_rect(w, self.playback.signed_in) {
+        if let Some(r) = popout_button_rect(w, self.playback.signed_in || self.config.compat_mode) {
             self.buttons.push(Button {
                 rect: r,
                 action: Action::PopOut,

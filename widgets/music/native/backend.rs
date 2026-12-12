@@ -13,10 +13,7 @@ use player_page::{
     has_auth_session_cookies, music_page_command, music_page_select, sanitize_page_state,
     sanitize_playlist_id, validate_video_id,
 };
-use player_window::{
-    MusicWindowHost, hide_music_background_window, youtube_music_favicon_script,
-    youtube_music_no_close_prompt_script,
-};
+use player_window::{MusicWindowHost, hide_music_background_window};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -299,6 +296,11 @@ struct MusicPlayer {
     empty_title_polls: u8,
     last_off_origin_url: String,
     last_reported_error: Option<String>,
+    compat_mode: bool,
+    played_since_launch: bool,
+    active_track_play_started: Option<Instant>,
+    last_cookie_check: Option<Instant>,
+    compat_fallback_triggered: bool,
 }
 
 enum ProbeOutcome {
@@ -306,6 +308,17 @@ enum ProbeOutcome {
     Playing,
     Preempted,
     Failed(String),
+}
+
+pub(crate) fn is_mid_playback_player_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("đã xảy ra lỗi")
+        || lower.contains("an error occurred")
+        || lower.contains("something went wrong")
+        || lower.contains("playback error")
+        || lower.contains("video unavailable")
+        || lower.contains("media error")
+        || lower.contains("page is unavailable")
 }
 
 pub(crate) fn is_target_or_session_error(err: &str) -> bool {
@@ -371,6 +384,11 @@ impl MusicPlayer {
             empty_title_polls: 0,
             last_off_origin_url: String::new(),
             last_reported_error: None,
+            compat_mode: false,
+            played_since_launch: false,
+            active_track_play_started: None,
+            last_cookie_check: None,
+            compat_fallback_triggered: false,
         };
         player.load();
         player
@@ -755,6 +773,10 @@ impl MusicPlayer {
         self.empty_title_polls = 0;
         self.last_off_origin_url.clear();
         self.last_reported_error = None;
+        self.played_since_launch = false;
+        self.active_track_play_started = None;
+        self.last_cookie_check = None;
+        self.compat_fallback_triggered = false;
         self.playback_session.clear();
         self.playback_id.clear();
         self.sessions.clear();
@@ -896,28 +918,6 @@ impl MusicPlayer {
             if let Some(pipe) = &self.pipe {
                 if let Err(err) = pipe.send("Page.enable", json!({}), Some(&session_id)) {
                     crate::logger::warn("music", format!("Page.enable failed: {err}"));
-                }
-                if let Err(err) = pipe.send(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"source": youtube_music_no_close_prompt_script()}),
-                    Some(&session_id),
-                ) {
-                    crate::logger::warn(
-                        "music",
-                        format!("failed to install no-close-prompt script: {err}"),
-                    );
-                }
-                if let Some(favicon_js) = youtube_music_favicon_script() {
-                    if let Err(err) = pipe.send(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source": favicon_js}),
-                        Some(&session_id),
-                    ) {
-                        crate::logger::warn(
-                            "music",
-                            format!("failed to install favicon script: {err}"),
-                        );
-                    }
                 }
             }
 
@@ -1066,23 +1066,9 @@ impl MusicPlayer {
             self.playback_id = target_id.clone();
             self.playback_session = session_id.clone();
             if target_id != old_playback_id {
-                let no_prompt_js = youtube_music_no_close_prompt_script();
                 if let Some(pipe) = &self.pipe {
                     let _ = pipe.send("Page.enable", json!({}), Some(&session_id));
-                    let _ = pipe.send(
-                        "Page.addScriptToEvaluateOnNewDocument",
-                        json!({"source": no_prompt_js}),
-                        Some(&session_id),
-                    );
-                    if let Some(favicon_js) = youtube_music_favicon_script() {
-                        let _ = pipe.send(
-                            "Page.addScriptToEvaluateOnNewDocument",
-                            json!({"source": favicon_js}),
-                            Some(&session_id),
-                        );
-                    }
                 }
-                let _ = self.evaluate(&session_id, no_prompt_js, false);
             }
             crate::logger::info(
                 "music",
@@ -1126,8 +1112,40 @@ impl MusicPlayer {
         Ok(result.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
+    fn launch_compat_browser(&mut self, url: &str) -> Result<(), String> {
+        cdp_pipe::validate_player_url(url)?;
+        self.stop();
+        let found = self.resolve_browser().ok_or_else(|| {
+            "Install a Chromium browser (Brave, Chrome, Edge, CocCoc, Vivaldi, or Opera) to open the music player.".to_string()
+        })?;
+        let args = [
+            format!("--app={url}"),
+            "--autoplay-policy=no-user-gesture-required".to_owned(),
+        ];
+        let child = Command::new(&found.executable)
+            .env_remove("__COMPAT_LAYER")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Cannot start browser in compatibility mode: {e}"))?;
+        crate::logger::info(
+            "music",
+            format!(
+                "launched compat (No-CDP/SMTC) browser={} pid={} url={url}",
+                found.browser,
+                child.id()
+            ),
+        );
+        Ok(())
+    }
+
     fn open(&mut self, url: &str) -> Result<(), String> {
         cdp_pipe::validate_player_url(url)?;
+        if self.compat_mode {
+            return self.launch_compat_browser(url);
+        }
         let was_ready = self.ready();
         self.ensure(Some(url), true)?;
         let should_reload = url != "https://music.youtube.com/"
@@ -1376,6 +1394,10 @@ impl MusicPlayer {
         cmd_rx: Option<&Receiver<Value>>,
     ) -> Result<(), String> {
         validate_video_id(video_id)?;
+        if self.compat_mode {
+            let nav_url = self.resume_watch_url(video_id);
+            return self.launch_compat_browser(&nav_url);
+        }
         let pos = if position.is_finite() {
             position.max(0.0)
         } else {
@@ -1566,6 +1588,14 @@ impl MusicPlayer {
         value: Option<f64>,
         cmd_rx: Option<&Receiver<Value>>,
     ) -> Result<(), String> {
+        if self.compat_mode {
+            let url = if !self.resume_video_id.is_empty() {
+                self.resume_watch_url(&self.resume_video_id)
+            } else {
+                "https://music.youtube.com/".to_owned()
+            };
+            return self.launch_compat_browser(&url);
+        }
         let was_ready = self.ready();
         if !was_ready && !self.resume_video_id.is_empty() && action != "pause" {
             let vid = self.resume_video_id.clone();
@@ -1635,6 +1665,10 @@ impl MusicPlayer {
                     self.empty_title_polls = 0;
                     self.last_off_origin_url.clear();
                     self.last_reported_error = None;
+                    self.played_since_launch = false;
+                    self.active_track_play_started = None;
+                    self.last_cookie_check = None;
+                    self.compat_fallback_triggered = false;
                     if let Some(mut host) = self.host.take() {
                         host.destroy();
                     }
@@ -1678,7 +1712,12 @@ impl MusicPlayer {
         if self.stop_flag.load(Ordering::Acquire) {
             return Ok(());
         }
-        if !state.signed_in {
+        if !state.signed_in
+            && self
+                .last_cookie_check
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.last_cookie_check = Some(Instant::now());
             if let Some(pipe) = &self.pipe {
                 if let Ok(cookies) = pipe.send(
                     "Network.getCookies",
@@ -1692,19 +1731,79 @@ impl MusicPlayer {
                 }
             }
         }
+        if state.playing {
+            self.played_since_launch = true;
+            let track_switched = self
+                .current
+                .as_ref()
+                .is_some_and(|c| c.video_id != state.video_id);
+            if self.active_track_play_started.is_none() || track_switched {
+                self.active_track_play_started = Some(Instant::now());
+            }
+        }
         if state.error.is_some() {
             self.empty_title_polls = 0;
             self.transition_hold_polls = 0;
+            let err_msg = state.error.as_deref().unwrap_or("");
+            let track_elapsed_s = self
+                .active_track_play_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
             if self.last_reported_error != state.error {
                 crate::logger::warn(
                     "music",
                     format!(
-                        "player page error (url={}): {}",
+                        "player page error: url={} browser={:?} signed_in={} played_since_launch={} track_elapsed_s={:.1} pos={:.1}s msg={:?} diag={}",
                         state.page_url,
-                        state.error.as_deref().unwrap_or("")
+                        self.browser_name,
+                        state.signed_in,
+                        self.played_since_launch,
+                        track_elapsed_s,
+                        state.position,
+                        err_msg,
+                        state.diag
                     ),
                 );
                 self.last_reported_error = state.error.clone();
+            }
+            let mid_play_err = is_mid_playback_player_error(err_msg)
+                && (self.played_since_launch || state.position >= 10.0 || track_elapsed_s >= 10.0);
+            if mid_play_err && !self.compat_fallback_triggered {
+                self.compat_fallback_triggered = true;
+                let fallback_url = if validate_video_id(&state.video_id).is_ok() {
+                    if !state.playlist_id.is_empty() {
+                        format!(
+                            "https://music.youtube.com/watch?v={}&list={}",
+                            state.video_id, state.playlist_id
+                        )
+                    } else {
+                        format!("https://music.youtube.com/watch?v={}", state.video_id)
+                    }
+                } else if !self.resume_video_id.is_empty() {
+                    self.resume_watch_url(&self.resume_video_id)
+                } else {
+                    "https://music.youtube.com/".to_owned()
+                };
+                crate::logger::warn(
+                    "music",
+                    format!(
+                        "mid-playback YouTube error detected; auto-switching to No-CDP SMTC compatibility mode: {fallback_url}"
+                    ),
+                );
+                send_event(
+                    &self.events,
+                    &self.notifier,
+                    json!({
+                        "type": "compatFallback",
+                        "reason": err_msg,
+                        "url": fallback_url,
+                    }),
+                );
+                self.compat_mode = true;
+                if let Err(e) = self.launch_compat_browser(&fallback_url) {
+                    crate::logger::error("music", format!("compat fallback launch failed: {e}"));
+                }
+                return Ok(());
             }
         } else {
             self.last_reported_error = None;
@@ -1839,6 +1938,10 @@ impl MusicPlayer {
         self.empty_title_polls = 0;
         self.last_off_origin_url.clear();
         self.last_reported_error = None;
+        self.played_since_launch = false;
+        self.active_track_play_started = None;
+        self.last_cookie_check = None;
+        self.compat_fallback_triggered = false;
         if let Some(mut host) = self.host.take() {
             host.destroy();
         }
@@ -1866,6 +1969,17 @@ fn dispatch_command(
         "signout" => player.sign_out(),
         "setBrowser" => {
             player.set_preferred_browser(msg["browser"].as_str().unwrap_or("auto"));
+            Ok(())
+        }
+        "setCompatMode" => {
+            let enabled = msg["compatMode"].as_bool().unwrap_or(false);
+            if player.compat_mode != enabled {
+                player.compat_mode = enabled;
+                crate::logger::info("music", format!("compat_mode set to {enabled}"));
+                if enabled && player.ready() {
+                    player.stop();
+                }
+            }
             Ok(())
         }
         "layout" => Ok(()),
@@ -2225,5 +2339,20 @@ mod tests {
             assert_eq!(player.resume_playlist_id, "");
             assert_eq!(player.resume_position, 0.0);
         }
+    }
+
+    #[test]
+    fn mid_playback_player_error_matches_localized_and_english_messages() {
+        assert!(is_mid_playback_player_error(
+            "Đã xảy ra lỗi. Hãy làm mới hoặc thử lại sau. Tìm hiểu thêm"
+        ));
+        assert!(is_mid_playback_player_error(
+            "An error occurred. Please try again later."
+        ));
+        assert!(is_mid_playback_player_error("Media error 3"));
+        assert!(!is_mid_playback_player_error(
+            "Sign in to confirm you're not a bot"
+        ));
+        assert!(!is_mid_playback_player_error(""));
     }
 }

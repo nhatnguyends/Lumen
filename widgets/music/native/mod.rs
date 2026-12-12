@@ -306,11 +306,18 @@ impl State {
         let queue_changed = loaded.queue != self.config.queue;
         let design_changed = loaded.design != self.config.design;
         let browser_changed = loaded.browser != self.config.browser;
+        let compat_changed = loaded.compat_mode != self.config.compat_mode;
         self.config = loaded;
         if browser_changed && self.backend.is_some() {
             self.send(serde_json::json!({
                 "action": "setBrowser",
                 "browser": self.config.browser
+            }));
+        }
+        if compat_changed && self.backend.is_some() {
+            self.send(serde_json::json!({
+                "action": "setCompatMode",
+                "compatMode": self.config.compat_mode
             }));
         }
         if queue_changed {
@@ -468,6 +475,12 @@ impl State {
                     })) {
                         crate::logger::warn("music", format!("failed to send initial browser preference: {e}"));
                     }
+                    if let Err(e) = b.send(serde_json::json!({
+                        "action": "setCompatMode",
+                        "compatMode": self.config.compat_mode
+                    })) {
+                        crate::logger::warn("music", format!("failed to send initial compatMode: {e}"));
+                    }
                     self.backend = Some(b);
                 }
                 Err(e) => {
@@ -578,6 +591,8 @@ impl State {
                     if IsWindowVisible(self.hwnd) != 0 {
                         SetTimer(self.hwnd, 91, 80, None);
                     }
+                } else if self.config.compat_mode {
+                    self.send(serde_json::json!({"action":"toggle"}));
                 } else if !self.playback.available && self.playback.title.is_empty() {
                     self.send(serde_json::json!({"action":"browse"}));
                 } else {
@@ -661,6 +676,23 @@ impl State {
                         }
                         self.error = error.into();
                     }
+                    dirty = true;
+                    backend_dirty = true;
+                }
+                "compatFallback" => {
+                    let reason = event["reason"].as_str().unwrap_or("");
+                    crate::logger::warn(
+                        "music",
+                        format!("widget switched to compat mode: {reason}"),
+                    );
+                    self.config.compat_mode = true;
+                    self.backend_live = false;
+                    self.playback.playing = false;
+                    self.error =
+                        "Playback failed at 1:00 — switched to Compatibility mode (No-CDP / SMTC)"
+                            .into();
+                    self.save();
+                    self.sync_settings();
                     dirty = true;
                     backend_dirty = true;
                 }
@@ -1073,7 +1105,9 @@ impl State {
                         frame.retain_control_backing(bg, *rect, *radius, 1.);
                     }
                     crate::settings_ui::retain_header_backing(&mut frame, bg, self.hwnd, width);
-                    if let Some(r) = view::popout_button_rect(width, self.playback.signed_in) {
+                    if let Some(r) =
+                        view::popout_button_rect(width, self.playback.signed_in || self.config.compat_mode)
+                    {
                         let motion = crate::widget_header::visual(self.hwnd);
                         let strength = if self.hover == Some(Action::PopOut) {
                             1.0

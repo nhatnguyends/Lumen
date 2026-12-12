@@ -35,9 +35,20 @@ pub const MUSIC_PLAY_PROBE: &str = r###"(() => {
   const api = document.getElementById?.('movie_player');
   const playerState = typeof api?.getPlayerState === 'function' ? api.getPlayerState() : -1;
   const hasControls = !!(video || btn || (playerState >= 1 && playerState <= 5));
-  const errNode = document.querySelector('yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason')
-    || document.querySelector('ytmusic-player yt-player-error-message-renderer');
-  const errText = errNode && errNode.getBoundingClientRect?.().height > 0 ? (errNode.textContent?.replace(/\s+/g, ' ').trim() || '') : '';
+  const findVisibleError = () => {
+    const nodes = document.querySelectorAll(
+      'yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason, ytmusic-player yt-player-error-message-renderer'
+    );
+    for (const node of nodes) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (!(node.getBoundingClientRect?.().height > 0)) continue;
+      const t = node.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (t) return t;
+    }
+    return '';
+  };
+  const errText = findVisibleError();
   const detectPageError = () => {
     if (errText) return errText;
     if (video?.error) return `Media error ${video.error.code}`;
@@ -140,10 +151,21 @@ pub const MUSIC_PAGE_STATE: &str = r###"(() => {
   const available = !!title && hasMedia;
   const fallbackArt = videoId ? 'https://i.ytimg.com/vi/' + videoId + '/hqdefault.jpg' : null;
   const art = current?.thumb || imgSrc(bar?.querySelector('img')) || meta?.artwork?.at(-1)?.src || fallbackArt;
-  const errNode = document.querySelector('yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason')
-    || document.querySelector('ytmusic-player yt-player-error-message-renderer');
-  const rawErrText = (errNode && errNode.getBoundingClientRect?.().height > 0 ? text(errNode).replace(/\s+/g, ' ').trim() : '')
-    || (video?.error ? `Media error ${video.error.code}` : '');
+  const findVisibleError = () => {
+    const nodes = document.querySelectorAll(
+      'yt-playability-error-supported-renderers #reason, yt-playability-error-supported-renderers .reason, ytmusic-player yt-player-error-message-renderer #reason, ytmusic-player .ytp-error-content-wrap-reason, #movie_player .ytp-error-content-wrap-reason, ytmusic-player #error-screen #reason, ytmusic-player yt-player-error-message-renderer'
+    );
+    for (const node of nodes) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (!(node.getBoundingClientRect?.().height > 0)) continue;
+      const t = text(node).replace(/\s+/g, ' ').trim();
+      if (t) return t;
+    }
+    return '';
+  };
+  const rawErrText = findVisibleError()
+    || (video?.error ? `Media error ${video.error.code} ${video.error.message || ''}`.trim() : '');
   const detectPageError = () => {
     if (rawErrText) return rawErrText;
     if (hasMedia || title) return '';
@@ -161,6 +183,45 @@ pub const MUSIC_PAGE_STATE: &str = r###"(() => {
     return '';
   };
   const errText = detectPageError();
+  let diag = '';
+  if (errText) {
+    try {
+      const parts = [
+        `ps=${playerState}`,
+        `vs=${video ? video.readyState : -1}/${video ? video.networkState : -1}`,
+        `paused=${video ? !!video.paused : true}`,
+        `t=${video && Number.isFinite(video.currentTime) ? video.currentTime.toFixed(1) : -1}`,
+      ];
+      if (video?.error) {
+        parts.push(`verr=${video.error.code}:${video.error.message || ''}`);
+      }
+      if (typeof api?.getDebugText === 'function') {
+        const dbg = JSON.parse(api.getDebugText());
+        for (const k of ['debug_error', 'debug_videoId', 'cbrand', 'cbr', 'cver', 'cos', 'cplatform', 'cpn', 'fmt', 'afmt', 's', 'vss_host']) {
+          if (dbg && dbg[k] !== undefined && dbg[k] !== '') {
+            const v = typeof dbg[k] === 'object' ? JSON.stringify(dbg[k]) : String(dbg[k]);
+            parts.push(`${k}=${v.slice(0, 120)}`);
+          }
+        }
+      }
+      const res = performance.getEntriesByType?.('resource') || [];
+      const bg = [];
+      const gv = [];
+      for (let i = Math.max(0, res.length - 80); i < res.length; i++) {
+        const r = res[i];
+        const name = String(r.name || '');
+        const st = r.responseStatus ?? '?';
+        if (name.includes('jnn-pa.googleapis.com')) {
+          bg.push(`${name.split('?')[0].split('/').slice(-2).join('/')}:${st}:${Math.round(r.duration || 0)}ms`);
+        } else if (name.includes('googlevideo.com/videoplayback')) {
+          gv.push(`${st}:${r.transferSize || 0}b`);
+        }
+      }
+      if (bg.length) parts.push(`bg=[${bg.slice(-4).join(',')}]`);
+      if (gv.length) parts.push(`gv(${gv.length})=[${gv.slice(-6).join(',')}]`);
+      diag = parts.join(' | ').slice(0, 900);
+    } catch (_) {}
+  }
   return { available, playing,
     title, artist,
     album:meta?.album || '', art,
@@ -171,7 +232,7 @@ pub const MUSIC_PAGE_STATE: &str = r###"(() => {
     playlistId:new URL(location.href).searchParams.get('list') || api?.getPlaylistId?.() || '',
     pageUrl:location.href || '',
     signedIn,
-    queue,error:errText || null};
+    queue,error:errText || null,diag};
 })()"###;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -209,6 +270,8 @@ pub struct PlayerPageState {
     pub playlist_id: String,
     #[serde(skip_serializing)]
     pub page_url: String,
+    #[serde(skip_serializing)]
+    pub diag: String,
 }
 
 pub fn validate_video_id(video_id: &str) -> Result<(), String> {
@@ -494,6 +557,7 @@ pub fn sanitize_page_state(raw: &Value, prev_signed_in: Option<bool>) -> Option<
         },
         playlist_id: sanitize_playlist_id(raw["playlistId"].as_str().unwrap_or("")),
         page_url: clean_text(&raw["pageUrl"]),
+        diag: clean_text(&raw["diag"]),
     })
 }
 
@@ -961,5 +1025,23 @@ mod tests {
         assert!(MUSIC_PAGE_STATE.contains("offOrigin"));
         assert!(MUSIC_PAGE_STATE.contains("ytmusic-not-found-page-renderer"));
         assert!(MUSIC_PLAY_PROBE.contains("ytmusic-not-found-page-renderer"));
+        assert!(MUSIC_PAGE_STATE.contains("findVisibleError"));
+        assert!(MUSIC_PLAY_PROBE.contains("findVisibleError"));
+    }
+
+    #[test]
+    fn sanitize_page_state_preserves_diagnostic_summary() {
+        let raw = json!({
+            "available": false,
+            "playing": false,
+            "title": "Song",
+            "artist": "Artist",
+            "error": "An error occurred. Please try again later.",
+            "diag": "ps=-1 | vs=0/3 | debug_error=errorCode=2",
+            "pageUrl": "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            "signedIn": true
+        });
+        let parsed = sanitize_page_state(&raw, Some(true)).unwrap();
+        assert_eq!(parsed.diag, "ps=-1 | vs=0/3 | debug_error=errorCode=2");
     }
 }
