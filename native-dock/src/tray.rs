@@ -233,9 +233,12 @@ impl Tray {
         eprintln!("native-tray registered={added}");
         added
     }
-    pub unsafe fn menu(&self) -> u32 {
+    pub fn update_available(&self) -> bool {
+        self.update_available
+    }
+    pub unsafe fn show_menu(hwnd: HWND, update_available: bool) -> u32 {
         let menu = CreatePopupMenu();
-        let update_label = if self.update_available {
+        let update_label = if update_available {
             "Update now"
         } else {
             "Check for updates"
@@ -250,19 +253,22 @@ impl Tray {
         }
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
-        SetForegroundWindow(self.data.hWnd);
+        SetForegroundWindow(hwnd);
         let result = TrackPopupMenu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             point.x,
             point.y,
             0,
-            self.data.hWnd,
+            hwnd,
             null(),
         );
         DestroyMenu(menu);
-        PostMessageW(self.data.hWnd, WM_NULL, 0, 0);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
         result as u32
+    }
+    pub unsafe fn menu(&self) -> u32 {
+        Self::show_menu(self.data.hWnd, self.update_available)
     }
 }
 impl Drop for Tray {

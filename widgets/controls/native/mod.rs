@@ -4013,6 +4013,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == 3 => {
+            crate::motion::reclaim_stale_frame(
+                hwnd,
+                crate::motion::VSYNC_FRAME,
+                &mut s.frame_queued,
+            );
             if s.frame_queued {
                 return 0;
             }
@@ -4027,6 +4032,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == 2 => {
+            crate::motion::reclaim_stale_frame(
+                hwnd,
+                crate::motion::VSYNC_FRAME,
+                &mut s.frame_queued,
+            );
             if s.frame_queued {
                 return 0;
             }

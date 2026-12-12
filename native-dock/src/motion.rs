@@ -267,13 +267,42 @@ pub fn clear_pending_vsync() {
     PENDING_VSYNC_START.with(|c| c.set(None));
     SCHEDULED_VSYNC.with(|s| *s.borrow_mut() = None);
 }
+pub unsafe fn is_frame_in_flight(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+) -> bool {
+    let entry = (hwnd as usize, message);
+    if PENDING_VSYNC.with(|q| q.borrow().contains(&entry))
+        || SCHEDULED_VSYNC.with(|s| s.borrow().as_ref().is_some_and(|v| v.queued.contains(&entry)))
+    {
+        return true;
+    }
+    if hwnd.is_null() {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    let mut msg: MSG = std::mem::zeroed();
+    PeekMessageW(&mut msg, hwnd, message, message, PM_NOREMOVE) != 0
+}
+pub unsafe fn reclaim_stale_frame(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    frame_queued: &mut bool,
+) -> bool {
+    if *frame_queued && !is_frame_in_flight(hwnd, message) {
+        *frame_queued = false;
+        true
+    } else {
+        false
+    }
+}
 pub unsafe fn pace_vsync(
     hwnd: windows_sys::Win32::Foundation::HWND,
     frame_started: std::time::Instant,
     frame_queued: &mut bool,
     message: u32,
 ) {
-    if *frame_queued {
+    if *frame_queued && is_frame_in_flight(hwnd, message) {
         return;
     }
     *frame_queued = true;
@@ -994,5 +1023,68 @@ mod tests {
         assert!(m.launch_frame(end_time).is_none());
         assert!(!m.tick(end_time));
         assert!(m.launching.is_none());
+    }
+    #[test]
+    fn stale_frame_queued_recovers_when_posted_frame_is_dropped() {
+        let _ui = crate::native_ui_test_lock();
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+        struct Guard(windows_sys::Win32::Foundation::HWND, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                clear_pending_vsync();
+                set_low_power(self.1);
+                unsafe {
+                    if !self.0.is_null() {
+                        let mut msg: MSG = std::mem::zeroed();
+                        while PeekMessageW(&mut msg, self.0, VSYNC_FRAME, VSYNC_FRAME, PM_REMOVE) != 0 {}
+                        DestroyWindow(self.0);
+                    }
+                }
+            }
+        }
+
+        clear_pending_vsync();
+        let prev_low = low_power();
+        set_low_power(true);
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::model::wide("Static").as_ptr(),
+                crate::model::wide("Lumen stale frame test").as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _guard = Guard(hwnd, prev_low);
+
+            let start = std::time::Instant::now();
+            let mut queued = false;
+            pace_vsync(hwnd, start, &mut queued, VSYNC_FRAME);
+            assert!(queued);
+            assert!(is_frame_in_flight(hwnd, VSYNC_FRAME));
+            assert!(!reclaim_stale_frame(hwnd, VSYNC_FRAME, &mut queued));
+            assert!(queued);
+
+            flush_pending_vsync(start);
+            assert!(is_frame_in_flight(hwnd, VSYNC_FRAME));
+            assert!(!reclaim_stale_frame(hwnd, VSYNC_FRAME, &mut queued));
+            assert!(queued);
+
+            // Simulate a dropped VSYNC_FRAME (e.g. skipped during a re-entrant modal loop).
+            let mut msg: MSG = std::mem::zeroed();
+            assert_ne!(PeekMessageW(&mut msg, hwnd, VSYNC_FRAME, VSYNC_FRAME, PM_REMOVE), 0);
+            assert!(!is_frame_in_flight(hwnd, VSYNC_FRAME));
+            assert!(reclaim_stale_frame(hwnd, VSYNC_FRAME, &mut queued));
+            assert!(!queued);
+        }
     }
 }

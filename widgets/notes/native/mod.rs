@@ -3236,6 +3236,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_TIMER if w == ANIMATE => {
+            crate::motion::reclaim_stale_frame(
+                hwnd,
+                crate::motion::VSYNC_FRAME,
+                &mut s.frame_queued,
+            );
             if !s.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }

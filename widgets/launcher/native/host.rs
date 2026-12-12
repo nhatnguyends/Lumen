@@ -3181,7 +3181,24 @@ unsafe extern "system" fn wndproc(
         crate::tray::MESSAGE => {
             let action = match lparam as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => 1,
-                WM_RBUTTONUP => app.tray.as_ref().map_or(0, |t| t.menu()),
+                WM_RBUTTONUP => {
+                    let update_available = app.tray.as_ref().map(|t| t.update_available());
+                    drop(app);
+                    let choice = update_available
+                        .map_or(0, |avail| crate::tray::Tray::show_menu(hwnd, avail));
+                    if IsWindow(hwnd) == 0 {
+                        return 0;
+                    }
+                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+                    if ptr.is_null() {
+                        return 0;
+                    }
+                    let Ok(reborrowed) = (*ptr).try_borrow_mut() else {
+                        return 0;
+                    };
+                    app = reborrowed;
+                    choice
+                }
                 _ => 0,
             };
             if action == 1 || action == 2 {
@@ -3802,6 +3819,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_TIMER if wparam == MOTION_TIMER => {
+            crate::motion::reclaim_stale_frame(hwnd, MOTION_FRAME, &mut app.frame_queued);
             if !app.frame_queued {
                 app.motion_tick(hwnd);
             }

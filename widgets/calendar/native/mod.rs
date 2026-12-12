@@ -1191,6 +1191,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 KillTimer(hwnd, 2);
                 s.hover_clock = None;
             }
+            crate::motion::reclaim_stale_frame(
+                hwnd,
+                crate::motion::VSYNC_FRAME,
+                &mut s.frame_queued,
+            );
             if !s.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }

@@ -1572,6 +1572,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 && matches!(s.config.design.as_str(), "orbit" | "disc" | "turntable")
             {
                 s.spin_angle = responsive::advance_spin(s.spin_angle, elapsed);
+                crate::motion::reclaim_stale_frame(
+                    hwnd,
+                    crate::motion::VSYNC_FRAME,
+                    &mut s.frame_queued,
+                );
                 if !s.frame_queued {
                     InvalidateRect(hwnd, null(), 0);
                 }
@@ -1583,6 +1588,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 && s.config.design == "coverflow"
                 && IsWindowVisible(hwnd) != 0
             {
+                crate::motion::reclaim_stale_frame(
+                    hwnd,
+                    crate::motion::VSYNC_FRAME,
+                    &mut s.frame_queued,
+                );
                 if !s.frame_queued {
                     InvalidateRect(hwnd, null(), 0);
                 }

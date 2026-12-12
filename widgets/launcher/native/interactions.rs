@@ -60,6 +60,9 @@ impl App {
         self.started.elapsed().as_secs_f64() * 1000.
     }
     pub(super) unsafe fn ensure_motion_timer(&mut self, hwnd: HWND) {
+        if crate::motion::reclaim_stale_frame(hwnd, MOTION_FRAME, &mut self.frame_queued) {
+            InvalidateRect(hwnd, null(), 0);
+        }
         if !self.motion.timer_running {
             self.motion.clock = Some(crate::motion::FrameClock::start());
             // 16 ms rounds to two system ticks on some Windows configurations.

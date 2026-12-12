@@ -1281,6 +1281,11 @@ unsafe extern "system" fn settings_proc(
             0
         }
         WM_TIMER if wparam == 1 => {
+            crate::motion::reclaim_stale_frame(
+                hwnd,
+                crate::motion::VSYNC_FRAME,
+                &mut app.settings.frame_queued,
+            );
             let now = app.now();
             app.settings.scroll = app.settings.smooth_scroll.value(now).round() as i32;
             if !app.settings.frame_queued {
