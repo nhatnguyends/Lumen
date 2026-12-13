@@ -61,7 +61,7 @@ cargo build --release --locked --manifest-path native-dock/Cargo.toml
 ```
 
 Local release builds output to `native-dock/target/release/lumen.exe` (debug builds to `native-dock/target/debug/lumen.exe`). Always stop any running `lumen.exe` instance before rebuilding, then launch it again afterwards. Portable packaging uses a separate static-CRT build under `native-dock/target/portable-debug/`, writing ZIPs under `share/`; no installer is generated.
-YouTube Music playback runs natively in Rust against an owned Chrome or Edge profile over DevTools pipes; widget windows remain Rust. See [Music](docs/youtube-music.md).
+YouTube Music playback runs natively in Rust against an owned Chromium profile (Brave, Chrome, Edge, Cốc Cốc, Vivaldi, or Opera) over DevTools pipes, with an optional **Compatibility mode (No-CDP / SMTC)** toggle and automatic fallback if YouTube interrupts playback mid-track; widget windows remain Rust. See [Music](docs/youtube-music.md).
 
 ## Widgets
 
@@ -84,13 +84,24 @@ Packages live in `widgets/<id>/native/`; see [package development](widgets/READM
 
 App Dock preserves live cursor hover highlights during 120Hz scrolling, keeps
 the right-clicked tile visibly selected while its context menu is open, dismisses
-context menus cleanly on any outside click, offers a **Copy** command for real
-files, folders and shortcuts (omitted for virtual shell locations such as Recycle
-Bin or This PC and Store apps), and animates launched icons with a curved 200%
-zoom-and-fade burst. Icon groups that span multiple lines share a single unified
-rounded background contour, prefer staying horizontal with the fewest rows while
-packing cleanly into rectangular blocks, and extract/trim Windows icons cleanly
-for consistent sizing across systems.
+context menus cleanly on any outside click, supports sorting and multi-selection
+grouping/ungrouping/removal, and integrates Windows Shell actions (**Copy**,
+**Cut**, **Delete** to Recycle Bin, **Reveal in Explorer**, and **Properties**)
+plus Recycle Bin empty/full custom icons and persistent exclusion for hidden
+Desktop-synced items. Launched icons animate with a curved 200% zoom-and-fade
+burst. Icon groups that span multiple lines share a single unified rounded
+background contour, prefer staying horizontal with the fewest rows while packing
+cleanly into rectangular blocks, and extract/trim Windows icons cleanly for
+consistent sizing across systems.
+
+YouTube Music provides Coverflow and compact layouts, pop-out mode, instant
+background playback, queue browsing, WebP/SMTC artwork sync, per-browser
+selection, native `beforeunload` close handling without JS prototype hooks, and
+**Compatibility mode (No-CDP / SMTC)** for debugger-free playback via Windows
+SMTC. Sticky Notes supports pop-out windows and dedicated per-note folder
+storage with automatic note and image cleanup on deletion. All native widgets
+and settings views run a 120Hz VSync frame loop with non-blocking tray menus
+and automatic stale-frame recovery.
 
 Control Center groups displays, audio outputs and microphones into one control
 per family. Device names lead each row; newly connected devices appear in the

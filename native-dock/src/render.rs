@@ -1074,9 +1074,22 @@ impl Batch {
         true
     }
     pub fn blit_scaled(&self, image: &Image, r: [f32; 4], center: [f32; 2], scale: f32) -> bool {
+        self.blit_scaled_alpha(image, r, center, scale, 1.)
+    }
+    pub fn blit_scaled_alpha(
+        &self,
+        image: &Image,
+        r: [f32; 4],
+        center: [f32; 2],
+        scale: f32,
+        opacity: f32,
+    ) -> bool {
         let (Some(target), Some(pixels)) = (self.target, image._pixels.as_ref()) else {
             return false;
         };
+        if opacity <= 0. {
+            return true;
+        }
         let _cost = Cost::new(2);
         let dpi = self.scale;
         let r_px = r.map(|v| v * dpi);
@@ -1094,7 +1107,7 @@ impl Batch {
                 [image.width as usize, image.height as usize],
                 r_px,
                 [cx_px, cy_px, scale, 0.],
-                1.,
+                opacity,
                 image.tint,
             );
         }
@@ -1107,9 +1120,22 @@ impl Batch {
         center: [f32; 2],
         scale: f32,
     ) -> bool {
+        self.blit_scaled_smooth_alpha(image, r, center, scale, 1.)
+    }
+    pub fn blit_scaled_smooth_alpha(
+        &self,
+        image: &Image,
+        r: [f32; 4],
+        center: [f32; 2],
+        scale: f32,
+        opacity: f32,
+    ) -> bool {
         let (Some(target), Some(pixels)) = (self.target, image._pixels.as_ref()) else {
             return false;
         };
+        if opacity <= 0. {
+            return true;
+        }
         let _cost = Cost::new(2);
         let dpi = self.scale;
         let r_px = r.map(|v| v * dpi);
@@ -1127,7 +1153,7 @@ impl Batch {
                 [image.width as usize, image.height as usize],
                 r_px,
                 [cx_px, cy_px, scale, 0.],
-                1.,
+                opacity,
                 image.tint,
             );
         }
@@ -4446,6 +4472,149 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn blit_scaled_alpha_and_smooth_alpha_scale_opacity_and_preserve_transparent_pixels() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+        let make_circle_icon = |side: u32| {
+            let mut rgba = vec![0u8; (side * side * 4) as usize];
+            let c = side as f32 * 0.5;
+            let rad = side as f32 * 0.30;
+            for y in 0..side {
+                for x in 0..side {
+                    let dx = x as f32 + 0.5 - c;
+                    let dy = y as f32 + 0.5 - c;
+                    if dx * dx + dy * dy <= rad * rad {
+                        let i = ((y * side + x) as usize) * 4;
+                        rgba[i..i + 4].copy_from_slice(&[240, 120, 60, 255]);
+                    }
+                }
+            }
+            Image::from_rgba(side, side, rgba).unwrap()
+        };
+
+        let icon_1x = make_circle_icon(24);
+        let icon_2x = make_circle_icon(48);
+        let opacity = 0.45f32;
+        let expected_a = (255.0 * opacity).round() as u8;
+        let bg = [20u8, 40, 80, 255];
+
+        unsafe {
+            let mut full_scaled = crate::compositor::Buffer::plain(64, 64, 1.).unwrap();
+            let mut dim_scaled = crate::compositor::Buffer::plain(64, 64, 1.).unwrap();
+            let mut dim_smooth = crate::compositor::Buffer::plain(64, 64, 1.).unwrap();
+            let mut zero_scaled = crate::compositor::Buffer::plain(64, 64, 1.).unwrap();
+            let mut bg_dim = crate::compositor::Buffer::plain(64, 64, 1.).unwrap();
+
+            for buf in [&mut full_scaled, &mut dim_scaled, &mut dim_smooth, &mut zero_scaled] {
+                buf.pixels_mut().fill(0);
+            }
+            for px in bg_dim.pixels_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&bg);
+            }
+
+            {
+                let s = AlphaTargetScope::new(full_scaled.dc, 1.);
+                assert!(s.batch().unwrap().blit_scaled(
+                    &icon_1x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                ));
+            }
+            {
+                let s = AlphaTargetScope::new(dim_scaled.dc, 1.);
+                assert!(s.batch().unwrap().blit_scaled_alpha(
+                    &icon_1x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                    opacity,
+                ));
+            }
+            {
+                let s = AlphaTargetScope::new(dim_smooth.dc, 1.);
+                // 48x48 source into ~25.32x25.32 dest exercises Target::draw_area (span ~ 1.9).
+                assert!(s.batch().unwrap().blit_scaled_smooth_alpha(
+                    &icon_2x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                    opacity,
+                ));
+            }
+            {
+                let s = AlphaTargetScope::new(zero_scaled.dc, 1.);
+                assert!(s.batch().unwrap().blit_scaled_alpha(
+                    &icon_1x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                    0.0,
+                ));
+                assert!(s.batch().unwrap().blit_scaled_smooth_alpha(
+                    &icon_2x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                    0.0,
+                ));
+            }
+            {
+                let s = AlphaTargetScope::new(bg_dim.dc, 1.);
+                assert!(s.batch().unwrap().blit_scaled_smooth_alpha(
+                    &icon_2x,
+                    [20., 20., 44., 44.],
+                    [32., 32.],
+                    1.055,
+                    opacity,
+                ));
+            }
+
+            let full_px = full_scaled.snapshot();
+            let dim_px = dim_scaled.snapshot();
+            let smooth_px = dim_smooth.snapshot();
+            let zero_px = zero_scaled.snapshot();
+            let bg_px = bg_dim.snapshot();
+
+            assert!(zero_px.iter().all(|&b| b == 0));
+
+            let center = (32 * 64 + 32) * 4;
+            assert_eq!(full_px[center + 3], 255);
+            assert!(
+                dim_px[center + 3].abs_diff(expected_a) <= 2,
+                "blit_scaled_alpha center alpha={}, expected ~{}",
+                dim_px[center + 3],
+                expected_a
+            );
+            assert!(
+                smooth_px[center + 3].abs_diff(expected_a) <= 2,
+                "blit_scaled_smooth_alpha center alpha={}, expected ~{}",
+                smooth_px[center + 3],
+                expected_a
+            );
+            assert!(
+                dim_px[center] <= dim_px[center + 3]
+                    && dim_px[center + 1] <= dim_px[center + 3]
+                    && dim_px[center + 2] <= dim_px[center + 3]
+            );
+            assert!(
+                smooth_px[center] <= smooth_px[center + 3]
+                    && smooth_px[center + 1] <= smooth_px[center + 3]
+                    && smooth_px[center + 2] <= smooth_px[center + 3]
+            );
+
+            // Corners inside the bounding rect [20..44) x [20..44) are outside the circle alpha
+            // silhouette and must remain 100% untouched on both transparent and colored backgrounds.
+            for (x, y) in [(20usize, 20usize), (43, 20), (20, 43), (43, 43)] {
+                let i = (y * 64 + x) * 4;
+                assert_eq!(&dim_px[i..i + 4], &[0, 0, 0, 0]);
+                assert_eq!(&smooth_px[i..i + 4], &[0, 0, 0, 0]);
+                assert_eq!(&bg_px[i..i + 4], &bg);
             }
         }
     }

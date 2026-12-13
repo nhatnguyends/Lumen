@@ -4,6 +4,9 @@ use crate::motion::{Drag, Landing, Point};
 pub(super) const MOTION_TIMER: usize = 3;
 pub(super) const LAUNCH_TIMER: usize = 4;
 pub(super) const CARET_TIMER: usize = 5;
+pub(super) const CUT_DIM_OPACITY: f32 = 0.45;
+pub(super) const CUT_HOLD_MS: f64 = 5000.0;
+pub(super) const CUT_FADE_MS: f64 = 350.0;
 impl App {
     pub(super) unsafe fn adaptive_ink(
         &mut self,
@@ -22,6 +25,7 @@ impl App {
     pub(super) unsafe fn clear_search(&mut self, hwnd: HWND) {
         SetWindowTextW(self.edit, wide("").as_ptr());
         self.query.clear();
+        self.multi_selected.clear();
         self.bump_dock_revision();
         self.selected = 0;
         self.scroll.snap(0.);
@@ -125,12 +129,37 @@ impl App {
             InvalidateRect(hwnd, null(), 0);
         }
     }
-    pub(super) unsafe fn pointer_down(&mut self, hwnd: HWND, pos: usize, p: Point) {
+    pub(super) unsafe fn pointer_down(&mut self, hwnd: HWND, pos: usize, p: Point, ctrl: bool) {
         let (visible, grid_layout) = self.cached_visible_and_layout(hwnd);
         let Some(&index) = visible.get(pos) else {
             return;
         };
         let id = self.dock.items[index].id.clone();
+        if ctrl {
+            if self.keyboard_selection && self.multi_selected.is_empty() {
+                if let Some(&prev_idx) = visible.get(self.selected) {
+                    let prev_id = &self.dock.items[prev_idx].id;
+                    if prev_id != &id {
+                        self.multi_selected.insert(prev_id.clone());
+                    }
+                }
+            }
+            if !self.multi_selected.remove(&id) {
+                self.multi_selected.insert(id.clone());
+            }
+            self.selected = pos;
+            self.keyboard_selection = false;
+            self.tile_drag = None;
+            self.motion.hover(Some(id), p, self.now());
+            SetFocus(hwnd);
+            self.arm_motion(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
+        if !self.multi_selected.is_empty() {
+            self.multi_selected.clear();
+            InvalidateRect(hwnd, null(), 0);
+        }
         self.selected = pos;
         self.keyboard_selection = false;
         self.motion.hover(Some(id.clone()), p, self.now());
@@ -313,7 +342,7 @@ impl App {
             self.suppress_click_until = now + 500.;
             self.motion.group_target(None, now);
             self.motion.hover(None, drag.pointer, now);
-        } else if now >= self.suppress_click_until {
+        } else if now >= self.suppress_click_until && GetKeyState(VK_CONTROL as i32) >= 0 {
             if let Some(index) = self.dock.items.iter().position(|i| i.id == drag.id) {
                 self.launch(hwnd, index);
             }
@@ -344,8 +373,46 @@ impl App {
         self.arm_motion(hwnd);
         InvalidateRect(hwnd, null(), 0);
     }
+    pub(super) fn item_icon_opacity(&self, id: &str, now: f64) -> f32 {
+        if !self.cut_ids.contains(id) {
+            return 1.0;
+        }
+        let Some(&start) = self.cut_times.get(id) else {
+            return CUT_DIM_OPACITY;
+        };
+        let elapsed = now - start;
+        if elapsed < CUT_HOLD_MS {
+            CUT_DIM_OPACITY
+        } else if elapsed >= CUT_HOLD_MS + CUT_FADE_MS {
+            1.0
+        } else {
+            let t = ((elapsed - CUT_HOLD_MS) / CUT_FADE_MS).clamp(0.0, 1.0) as f32;
+            let eased = crate::motion::bezier(t, [0.25, 0.1, 0.25, 1.0]);
+            CUT_DIM_OPACITY + (1.0 - CUT_DIM_OPACITY) * eased
+        }
+    }
+    pub(super) fn cut_animating(&self, now: f64) -> bool {
+        self.cut_ids.iter().any(|id| {
+            self.cut_times.get(id).is_some_and(|&start| {
+                let elapsed = now - start;
+                elapsed >= CUT_HOLD_MS && elapsed < CUT_HOLD_MS + CUT_FADE_MS
+            })
+        })
+    }
+    pub(super) fn prune_expired_cuts(&mut self, now: f64) {
+        let expire_after = CUT_HOLD_MS + CUT_FADE_MS;
+        let cut_ids = &mut self.cut_ids;
+        self.cut_times.retain(|id, &mut start| {
+            let keep = cut_ids.contains(id) && now - start < expire_after;
+            if !keep {
+                cut_ids.remove(id);
+            }
+            keep
+        });
+    }
     pub(super) unsafe fn motion_tick(&mut self, hwnd: HWND) {
         let now = self.now();
+        self.prune_expired_cuts(now);
         let resized = self.apply_resize();
         if let Some(drag) = &self.tile_drag {
             if drag.active && now - drag.scrolled > 70. {
@@ -378,6 +445,7 @@ impl App {
             || self.tile_drag.as_ref().is_some_and(|d| d.active)
             || self.popup.as_ref().is_some_and(|p| p.moving(now))
             || self.group_selection_moving(now)
+            || self.cut_animating(now)
             || self.cache_pending;
         let timer_active = active;
         if !timer_active {
@@ -430,6 +498,31 @@ impl App {
         if let Some(image) = source.resized(target_px) {
             self.profile_counts[1] += 1;
             self.zoomed_icons.insert(key, (source_id, seq, image));
+            return true;
+        }
+        false
+    }
+    fn ensure_zoomed_icon_2x(&mut self, id: &str, base_px: u32) -> bool {
+        let Some(Icon::Image(source)) = self.icons.get(id) else {
+            return false;
+        };
+        let target_2x = base_px.saturating_mul(2);
+        if target_2x == 0 {
+            return false;
+        }
+        let source_id = source.identity();
+        self.zoom_cache_seq = self.zoom_cache_seq.wrapping_add(1);
+        let seq = self.zoom_cache_seq;
+        let key = (id.to_owned(), base_px);
+        if let Some((old_id, last_seq, _)) = self.zoomed_icons_2x.get_mut(&key) {
+            if *old_id == source_id {
+                *last_seq = seq;
+                return true;
+            }
+        }
+        if let Some(image) = source.resized(target_2x) {
+            self.profile_counts[1] += 1;
+            self.zoomed_icons_2x.insert(key, (source_id, seq, image));
             return true;
         }
         false
@@ -526,6 +619,7 @@ impl App {
         let scrolling = self.scroll.moving(self.paint_time);
         let item_id = self.dock.items[item_idx].id.clone();
         let item_name = self.dock.items[item_idx].name.clone();
+        let icon_opacity = self.item_icon_opacity(&item_id, self.paint_time);
         let rest_px = (icon_size as f32 * dpi).round().max(1.) as u32;
         if let Some(Icon::Image(source)) = self.icons.get(&item_id) {
             let key = (source.identity(), rest_px);
@@ -618,7 +712,7 @@ impl App {
                 || ((scale - Self::HOVER_STEADY_SCALE).abs() >= 0.001
                     && (scale - Self::PRESS_STEADY_SCALE).abs() >= 0.001);
             let center_y = r[1] + lift + 8. + icon_size as f32 * 0.5;
-            let draw_icon_shadow = |this: &Self, b: &render::Batch| {
+            let draw_icon_shadow = |this: &Self, b: &render::Batch, shadow_center: [f32; 2], opacity: f32| {
                 if let Some((pad, shadow)) = this.icon_shadows.get(&item_id) {
                     let rest_icon_px = this.scaled_icons.get(&item_id).map_or(
                         (icon_size as f32 * dpi).round().max(1.),
@@ -626,9 +720,9 @@ impl App {
                     );
                     let slot_dip = (icon_size as f32 * dpi).round().max(1.) / dpi;
                     let spread = *pad as f32 / rest_icon_px * slot_dip;
-                    let bx = anchor_cx - slot_dip * 0.5;
-                    let by = center_y - slot_dip * 0.5;
-                    b.blit_scaled(
+                    let bx = shadow_center[0] - slot_dip * 0.5;
+                    let by = shadow_center[1] - slot_dip * 0.5;
+                    b.blit_scaled_alpha(
                         shadow,
                         [
                             bx - spread + 0.65,
@@ -636,8 +730,9 @@ impl App {
                             bx + slot_dip + spread + 0.65,
                             by + slot_dip + spread + 1.2,
                         ],
-                        [anchor_cx, center_y],
+                        shadow_center,
                         eff_scale,
+                        opacity,
                     );
                 }
             };
@@ -649,7 +744,12 @@ impl App {
                 };
                 let sprite_eff_scale = Self::zoomed_eff_scale(icon_size, dpi, sprite_scale);
                 let target_px = (icon_size as f32 * sprite_eff_scale * dpi).round().max(1.) as u32;
-                if self.ensure_zoomed_icon(&item_id, target_px) {
+                let icon_ready = if !scale_moving {
+                    self.ensure_zoomed_icon(&item_id, target_px)
+                } else {
+                    self.ensure_zoomed_icon_2x(&item_id, target_px)
+                };
+                if icon_ready {
                     let font_size_q = if labels_visible {
                         Some(self.ensure_zoomed_label(
                             &item_id,
@@ -663,29 +763,42 @@ impl App {
                     } else {
                         None
                     };
-                    if let (Some(b), Some((_, _, zoomed_icon))) =
-                        (batch, self.zoomed_icons.get(&(item_id.clone(), target_px)))
-                    {
-                        draw_icon_shadow(self, b);
+                    if let Some(b) = batch {
                         let icon_ok = if !scale_moving {
-                            let side_dip = target_px as f32 / dpi;
-                            let ix = if !x_moving {
-                                (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                            if let Some((_, _, zoomed_icon)) =
+                                self.zoomed_icons.get(&(item_id.clone(), target_px))
+                            {
+                                let side_dip = target_px as f32 / dpi;
+                                let ix = if !x_moving {
+                                    (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                                } else {
+                                    anchor_cx - side_dip * 0.5
+                                };
+                                let iy = if !translating {
+                                    (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                                } else {
+                                    center_y - side_dip * 0.5
+                                };
+                                draw_icon_shadow(
+                                    self,
+                                    b,
+                                    [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                                    icon_opacity,
+                                );
+                                b.blit_alpha(
+                                    zoomed_icon,
+                                    [ix, iy, ix + side_dip, iy + side_dip],
+                                    icon_opacity,
+                                    !translating,
+                                )
                             } else {
-                                anchor_cx - side_dip * 0.5
-                            };
-                            let iy = if !translating {
-                                (center_y * dpi - target_px as f32 * 0.5).round() / dpi
-                            } else {
-                                center_y - side_dip * 0.5
-                            };
-                            b.blit(
-                                zoomed_icon,
-                                [ix, iy, ix + side_dip, iy + side_dip],
-                                !translating,
-                            )
-                        } else {
-                            let p = ((scale - 1.0) / (sprite_scale - 1.0).max(1e-4)).clamp(0.0, 1.0);
+                                false
+                            }
+                        } else if let Some((_, _, zoomed_icon_2x)) =
+                            self.zoomed_icons_2x.get(&(item_id.clone(), target_px))
+                        {
+                            let p =
+                                ((scale - 1.0) / (sprite_scale - 1.0).max(1e-4)).clamp(0.0, 1.0);
                             let dy0 = if !translating {
                                 let rest_cy = r[1] + 8. + icon_size as f32 * 0.5;
                                 let rest_snapped_cy = ((r[1] * dpi).round()
@@ -709,14 +822,23 @@ impl App {
                             };
                             let icon_cx = anchor_cx;
                             let icon_cy = center_y + dy0 + (dy1 - dy0) * p;
-                            let size_dip = icon_size as f32 * eff_scale;
+                            let size_dip = (rest_px as f32 / dpi) * eff_scale;
                             let icon_rect = [
                                 icon_cx - size_dip * 0.5,
                                 icon_cy - size_dip * 0.5,
                                 icon_cx + size_dip * 0.5,
                                 icon_cy + size_dip * 0.5,
                             ];
-                            b.blit_scaled(zoomed_icon, icon_rect, [icon_cx, icon_cy], 1.0)
+                            draw_icon_shadow(self, b, [icon_cx, icon_cy], icon_opacity);
+                            b.blit_scaled_smooth_alpha(
+                                zoomed_icon_2x,
+                                icon_rect,
+                                [icon_cx, icon_cy],
+                                1.0,
+                                icon_opacity,
+                            )
+                        } else {
+                            false
                         };
                         if icon_ok {
                             if let Some(fs_q) = font_size_q {
@@ -861,7 +983,6 @@ impl App {
                     if let (Some(b), Some((_, _, zoomed_icon))) =
                         (batch, self.zoomed_icons.get(&(item_id.clone(), target_px)))
                     {
-                        draw_icon_shadow(self, b);
                         let side_dip = target_px as f32 / dpi;
                         let ix = if !x_moving {
                             (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
@@ -873,9 +994,16 @@ impl App {
                         } else {
                             center_y - side_dip * 0.5
                         };
-                        if b.blit(
+                        draw_icon_shadow(
+                            self,
+                            b,
+                            [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                            icon_opacity,
+                        );
+                        if b.blit_alpha(
                             zoomed_icon,
                             [ix, iy, ix + side_dip, iy + side_dip],
+                            icon_opacity,
                             !translating,
                         ) {
                             if let Some(fs_q) = font_size_q {
@@ -928,52 +1056,138 @@ impl App {
                         }
                     }
                 }
-            } else if let (Some(b), Some((_, rest_icon))) =
-                (batch, self.scaled_icons.get(&item_id))
-            {
-                draw_icon_shadow(self, b);
-                let size_dip = icon_size as f32 * eff_scale;
-                let icon_rect = [
-                    anchor_cx - size_dip * 0.5,
-                    center_y - size_dip * 0.5,
-                    anchor_cx + size_dip * 0.5,
-                    center_y + size_dip * 0.5,
-                ];
-                if b.blit_scaled(rest_icon, icon_rect, [anchor_cx, center_y], 1.0) {
+            } else if self.ensure_zoomed_icon_2x(&item_id, rest_px) {
+                if let (Some(b), Some((_, _, zoomed_icon_2x))) =
+                    (batch, self.zoomed_icons_2x.get(&(item_id.clone(), rest_px)))
+                {
+                    let dy0 = if !translating {
+                        let rest_cy = r[1] + 8. + icon_size as f32 * 0.5;
+                        let rest_snapped_cy = ((r[1] * dpi).round()
+                            + (8.0 * dpi).round()
+                            + rest_px as f32 * 0.5)
+                            / dpi;
+                        rest_snapped_cy - rest_cy
+                    } else {
+                        0.0
+                    };
+                    let icon_cy = center_y + dy0;
+                    draw_icon_shadow(self, b, [anchor_cx, icon_cy], icon_opacity);
+                    let size_dip = (rest_px as f32 / dpi) * eff_scale;
+                    let icon_rect = [
+                        anchor_cx - size_dip * 0.5,
+                        icon_cy - size_dip * 0.5,
+                        anchor_cx + size_dip * 0.5,
+                        icon_cy + size_dip * 0.5,
+                    ];
+                    if b.blit_scaled_smooth_alpha(
+                        zoomed_icon_2x,
+                        icon_rect,
+                        [anchor_cx, icon_cy],
+                        1.0,
+                        icon_opacity,
+                    ) {
+                        if labels_visible {
+                            if let Some((_, rest_label)) = self.labels.get(&item_id) {
+                                let y = r[1] + lift + icon_size as f32 + 14.0;
+                                let rect = render::label_rect(
+                                    rest_label,
+                                    anchor_cx,
+                                    y,
+                                    dpi,
+                                    !translating && !x_moving,
+                                );
+                                if text_has_shadow {
+                                    if let Some((pad, shadow)) = self.label_shadows.get(&item_id) {
+                                        let spread = *pad as f32 / dpi;
+                                        b.blit_scaled(
+                                            shadow,
+                                            [
+                                                rect[0] - spread + 0.2,
+                                                rect[1] - spread + 0.65,
+                                                rect[2] + spread + 0.2,
+                                                rect[3] + spread + 0.65,
+                                            ],
+                                            [anchor_cx, center_y],
+                                            scale,
+                                        );
+                                    }
+                                }
+                                b.blit_scaled(rest_label, rect, [anchor_cx, center_y], scale);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if !ghost && icon_opacity < 0.999 && !resizing_drag && !zoomed && tilt.abs() < 0.001 {
+            if let (Some(b), Some((_, rest_icon))) = (batch, self.scaled_icons.get(&item_id)) {
+                let slot_dip = rest_px as f32 / dpi;
+                let ix = if !x_moving {
+                    rest_icon_left_px / dpi
+                } else {
+                    center - slot_dip * 0.5
+                };
+                let lift_snapped =
+                    !translating && (!lifted || (lift * dpi - (lift * dpi).round()).abs() < 0.01);
+                let iy = if lift_snapped {
+                    ((r[1] + lift + 8.) * dpi).round() / dpi
+                } else {
+                    r[1] + lift + 8.
+                };
+                if let Some((pad, shadow)) = self.icon_shadows.get(&item_id) {
+                    let rest_icon_px = rest_icon.pixel_size()[0].max(1) as f32;
+                    let spread = *pad as f32 / rest_icon_px * slot_dip;
+                    b.blit_alpha(
+                        shadow,
+                        [
+                            ix - spread + 0.65,
+                            iy - spread + 1.2,
+                            ix + slot_dip + spread + 0.65,
+                            iy + slot_dip + spread + 1.2,
+                        ],
+                        icon_opacity,
+                        false,
+                    );
+                }
+                if b.blit_alpha(
+                    rest_icon,
+                    [ix, iy, ix + slot_dip, iy + slot_dip],
+                    icon_opacity,
+                    lift_snapped,
+                ) {
                     if labels_visible {
                         if let Some((_, rest_label)) = self.labels.get(&item_id) {
-                            let y = r[1] + lift + icon_size as f32 + 14.0;
-                            let rect = render::label_rect(
-                                rest_label,
-                                anchor_cx,
-                                y,
-                                dpi,
-                                !translating && !x_moving,
-                            );
+                            let y = r[1] + lift + icon_size as f32 + 14.;
+                            let label_snap = lift_snapped && !x_moving;
+                            let rect =
+                                render::label_rect(rest_label, anchor_cx, y, dpi, label_snap);
                             if text_has_shadow {
                                 if let Some((pad, shadow)) = self.label_shadows.get(&item_id) {
                                     let spread = *pad as f32 / dpi;
-                                    b.blit_scaled(
+                                    b.blit(
                                         shadow,
                                         [
                                             rect[0] - spread + 0.2,
-                                            rect[1] - spread + 0.65,
+                                            y - spread + 0.65,
                                             rect[2] + spread + 0.2,
                                             rect[3] + spread + 0.65,
                                         ],
-                                        [anchor_cx, center_y],
-                                        scale,
+                                        false,
                                     );
                                 }
                             }
-                            b.blit_scaled(rest_label, rect, [anchor_cx, center_y], scale);
+                            b.blit(rest_label, rect, label_snap);
                         }
                     }
                     return;
                 }
             }
         }
-        if !ghost && (resizing_drag || (!zoomed && tilt.abs() < 0.001)) {
+        if !ghost
+            && icon_opacity >= 0.999
+            && (resizing_drag || (!zoomed && tilt.abs() < 0.001))
+        {
             if let Some((_, icon)) = self.scaled_icons.get(&item_id) {
                 let icon_id = icon.identity();
                 let dpi_bits = dpi.to_bits();
@@ -1188,21 +1402,17 @@ impl App {
                     img.pixel_size()[0].max(1) as f32
                 });
             let spread = *pad as f32 / px * size;
-            let draw = if ghost || zoomed {
-                Canvas::image_cpu
+            let srect = [
+                icon_rect[0] - spread + 0.65,
+                icon_rect[1] - spread + 1.2,
+                icon_rect[2] + spread + 0.65,
+                icon_rect[3] + spread + 1.2,
+            ];
+            if ghost || zoomed {
+                canvas.image_cpu_alpha(shadow, srect, icon_opacity);
             } else {
-                Canvas::image
-            };
-            draw(
-                &canvas,
-                shadow,
-                [
-                    icon_rect[0] - spread + 0.65,
-                    icon_rect[1] - spread + 1.2,
-                    icon_rect[2] + spread + 0.65,
-                    icon_rect[3] + spread + 1.2,
-                ],
-            );
+                canvas.image_alpha(shadow, srect, icon_opacity);
+            }
         }
         match self.icons.get(&item_id) {
             Some(Icon::Image(image)) => {
@@ -1218,29 +1428,68 @@ impl App {
                         .map_or(image, |(_, img)| img)
                 };
                 if ghost || zoomed {
-                    canvas.image_cpu(image, icon_rect);
+                    canvas.image_cpu_alpha(image, icon_rect, icon_opacity);
                 } else {
-                    canvas.image(image, icon_rect);
+                    canvas.image_alpha(image, icon_rect, icon_opacity);
                 }
             }
-            Some(Icon::Shell(handle)) if !handle.is_null() && !render::has_alpha(dc) => {
-                DrawIconEx(
-                    dc,
-                    (icon_rect[0] * dpi) as i32,
-                    (icon_rect[1] * dpi) as i32,
-                    *handle,
-                    (size * dpi) as i32,
-                    (size * dpi) as i32,
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
+            Some(Icon::Shell(handle))
+                if !handle.is_null() && (!render::has_alpha(dc) || icon_opacity < 0.999) =>
+            {
+                if icon_opacity < 0.999 {
+                    if let Some(img) = render::Image::from_icon(*handle) {
+                        if ghost || zoomed {
+                            canvas.image_cpu_alpha(&img, icon_rect, icon_opacity);
+                        } else {
+                            canvas.image_alpha(&img, icon_rect, icon_opacity);
+                        }
+                    } else if !render::has_alpha(dc) {
+                        DrawIconEx(
+                            dc,
+                            (icon_rect[0] * dpi) as i32,
+                            (icon_rect[1] * dpi) as i32,
+                            *handle,
+                            (size * dpi) as i32,
+                            (size * dpi) as i32,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
+                } else {
+                    DrawIconEx(
+                        dc,
+                        (icon_rect[0] * dpi) as i32,
+                        (icon_rect[1] * dpi) as i32,
+                        *handle,
+                        (size * dpi) as i32,
+                        (size * dpi) as i32,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
             }
             _ => {
-                canvas.round(icon_rect, 12., p.text, 25, false, false);
+                canvas.round(
+                    icon_rect,
+                    12.,
+                    p.text,
+                    (25. * icon_opacity).round() as u8,
+                    false,
+                    false,
+                );
                 let mut buf = [0u8; 4];
                 let ch = item_name.chars().next().unwrap_or('·').encode_utf8(&mut buf);
-                canvas.text(ch, icon_rect, size * 0.5, true, p.text, 1);
+                canvas.text_alpha(
+                    ch,
+                    icon_rect,
+                    size * 0.5,
+                    true,
+                    p.text,
+                    1,
+                    (255. * icon_opacity).round() as u8,
+                );
             }
         }
         if labels_visible {
@@ -1366,6 +1615,7 @@ impl App {
         let batch = render::Batch::new(dc, self.dpi);
         let drawing_started = std::time::Instant::now();
         let now = self.paint_time;
+        self.prune_expired_cuts(now);
         let columns = self.columns(hwnd);
         let rows = self.page_rows(hwnd);
         let row = self.row_height();
@@ -1373,6 +1623,7 @@ impl App {
         let (visible, grid_layout) = self.cached_visible_and_layout(hwnd);
         if self.tile_cache.len() > 128
             || self.zoomed_icons.len() > 64
+            || self.zoomed_icons_2x.len() > 64
             || self.zoomed_labels.len() > 64
         {
             let keep: std::collections::HashSet<&str> = self
@@ -1390,10 +1641,17 @@ impl App {
                 self.scaled_icons.retain(|id, _| keep.contains(id.as_str()));
                 self.icon_shadows.retain(|id, _| keep.contains(id.as_str()));
             }
-            if self.zoomed_icons.len() > 64 || self.zoomed_labels.len() > 64 {
+            if self.zoomed_icons.len() > 64
+                || self.zoomed_icons_2x.len() > 64
+                || self.zoomed_labels.len() > 64
+            {
                 self.zoomed_icons.retain(|(id, _), _| keep.contains(id.as_str()));
+                self.zoomed_icons_2x.retain(|(id, _), _| keep.contains(id.as_str()));
                 self.zoomed_labels.retain(|(id, _), _| keep.contains(id.as_str()));
-                if self.zoomed_icons.len() > 64 || self.zoomed_labels.len() > 64 {
+                if self.zoomed_icons.len() > 64
+                    || self.zoomed_icons_2x.len() > 64
+                    || self.zoomed_labels.len() > 64
+                {
                     let mut active: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();
                     if let Some(id) = self.motion.hovered.as_deref() {
@@ -1433,6 +1691,19 @@ impl App {
                         let excess = self.zoomed_icons.len() - 64;
                         for (k, _) in victims.into_iter().take(excess) {
                             self.zoomed_icons.remove(&k);
+                        }
+                    }
+                    if self.zoomed_icons_2x.len() > 64 {
+                        let mut victims: Vec<((String, u32), u64)> = self
+                            .zoomed_icons_2x
+                            .iter()
+                            .filter(|((id, _), _)| !active.contains(id.as_str()))
+                            .map(|(k, (_, seq, _))| (k.clone(), *seq))
+                            .collect();
+                        victims.sort_by_key(|(_, seq)| *seq);
+                        let excess = self.zoomed_icons_2x.len() - 64;
+                        for (k, _) in victims.into_iter().take(excess) {
+                            self.zoomed_icons_2x.remove(&k);
                         }
                     }
                     if self.zoomed_labels.len() > 64 {
@@ -1633,12 +1904,14 @@ impl App {
             let mut p = palette(self.dock.light);
             p.text = self.search_ink;
             p.muted = self.search_muted;
-            let popup_selected = self
+            let is_multi_selected = self.multi_selected.contains(id_str);
+            let is_popup_target = self
                 .popup
                 .as_ref()
-                .and_then(popup::Popup::target_item_id)
-                == Some(id_str);
-            let selected = (self.keyboard_selection && self.selected == pos) || popup_selected;
+                .is_some_and(|p| p.targets_item(id_str));
+            let selected = (self.keyboard_selection && self.selected == pos)
+                || is_popup_target
+                || is_multi_selected;
             let hover = if self.resize_drag.is_some() {
                 0.
             } else {
@@ -1654,10 +1927,24 @@ impl App {
                     Canvas::new(dc, self.dpi).glow(r, 20., visual.pointer, 0xffffff, glow_alpha);
                 }
             }
-            if popup_selected {
+            if is_multi_selected || is_popup_target {
                 let c = Canvas::new(dc, self.dpi);
-                c.round(r, 20., accent, 24, false, false);
-                c.round(r, 20., accent, 155, true, false);
+                c.round(
+                    r,
+                    20.,
+                    accent,
+                    if is_multi_selected { 38 } else { 24 },
+                    false,
+                    false,
+                );
+                c.round(
+                    r,
+                    20.,
+                    accent,
+                    if is_multi_selected { 205 } else { 155 },
+                    true,
+                    false,
+                );
             }
             if visual.launch > 0.001 {
                 let c = Canvas::new(dc, self.dpi);
@@ -1803,6 +2090,10 @@ impl App {
                 visual.lift
             };
             self.paint_item(dc, Some(&batch), item_idx, r, scale, lift, false, 0.);
+            if !offscreen && is_multi_selected && self.group_selection.is_none() {
+                let c = Canvas::new(dc, self.dpi);
+                group_selection::paint_circular_checkbox(&c, r, accent, 235, 0xffffff, 180, 255);
+            }
             if !offscreen {
                 self.paint_group_checkbox(dc, &self.dock.items[item_idx].id, r);
             }
@@ -1813,6 +2104,7 @@ impl App {
             || self.tile_drag.as_ref().is_some_and(|d| d.active)
             || self.popup.as_ref().is_some_and(|p| p.moving(now))
             || self.group_selection_moving(now)
+            || self.cut_animating(now)
             || self.cache_pending
         {
             self.ensure_motion_timer(hwnd);

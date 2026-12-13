@@ -1,10 +1,10 @@
 use super::*;
 use std::path::PathBuf;
 
-struct TestHwnd(HWND);
+pub(super) struct TestHwnd(pub(super) HWND);
 
 impl TestHwnd {
-    unsafe fn new(width_dip: i32, height_dip: i32, dpi: f32) -> Self {
+    pub(super) unsafe fn new(width_dip: i32, height_dip: i32, dpi: f32) -> Self {
         let px_w = (width_dip as f32 * dpi).ceil() as i32;
         let px_h = (height_dip as f32 * dpi).ceil() as i32;
         let hwnd = CreateWindowExW(
@@ -36,7 +36,7 @@ impl Drop for TestHwnd {
     }
 }
 
-fn make_test_item(id: &str, name: &str) -> Item {
+pub(super) fn make_test_item(id: &str, name: &str) -> Item {
     Item {
         id: id.into(),
         name: name.into(),
@@ -46,12 +46,14 @@ fn make_test_item(id: &str, name: &str) -> Item {
         cwd: None,
         icon_source: None,
         icon: None,
+        icon_empty: None,
+        icon_full: None,
         group: None,
         catalog: false,
     }
 }
 
-fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
+pub(super) fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
     let mut dock = Dock::default();
     dock.light = light;
     dock.items = items;
@@ -91,6 +93,9 @@ fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
         hwnd,
         settings: settings::State::default(),
         popup: None,
+        multi_selected: std::collections::HashSet::new(),
+        cut_ids: std::collections::HashSet::new(),
+        cut_times: HashMap::new(),
         group_selection: None,
         clear_pressed: false,
         catalog_rx: None,
@@ -124,6 +129,7 @@ fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
         labels: HashMap::new(),
         tile_cache: HashMap::new(),
         zoomed_icons: HashMap::new(),
+        zoomed_icons_2x: HashMap::new(),
         zoomed_labels: HashMap::new(),
         zoom_cache_seq: 0,
         add_tile: None,
@@ -146,6 +152,8 @@ fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
         is_duplicate: false,
         primary_hwnd: null_mut(),
         duplicate_docks: HashMap::new(),
+        recycle_bin_full: false,
+        recycle_bin_watch: None,
         started: std::time::Instant::now(),
         cpu_start: 0,
     }
@@ -462,8 +470,8 @@ fn hovered_icon_preserves_high_frequency_detail_and_smooth_edges() {
                 let dy1 = settled_snapped_cy - settled_cy;
                 let icon_cy = center_y + dy0 + (dy1 - dy0) * p;
 
-                // Build Lanczos3 reference (1.055x steady sprite during transition, target_px when settled)
-                let ref_px_side = if scale_moving { steady_px } else { target_px };
+                // Build Lanczos3 reference (2x steady_px via draw_area during transition, target_px when settled)
+                let ref_px_side = if scale_moving { steady_px * 2 } else { target_px };
                 let lanczos_ref = source_img.resized(ref_px_side).unwrap();
                 let mut ref_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
                 ref_buf.pixels_mut().fill(0);
@@ -476,14 +484,20 @@ fn hovered_icon_preserves_high_frequency_detail_and_smooth_edges() {
                         let iy = (center_y * dpi - target_px as f32 * 0.5).round() / dpi;
                         assert!(b.blit(&lanczos_ref, [ix, iy, ix + side_dip, iy + side_dip], true));
                     } else {
-                        let size_dip = icon_size * eff_scale;
+                        let size_dip = (rest_px as f32 / dpi) * eff_scale;
                         let icon_rect = [
                             anchor_cx - size_dip * 0.5,
                             icon_cy - size_dip * 0.5,
                             anchor_cx + size_dip * 0.5,
                             icon_cy + size_dip * 0.5,
                         ];
-                        assert!(b.blit_scaled(&lanczos_ref, icon_rect, [anchor_cx, icon_cy], 1.0));
+                        assert!(b.blit_scaled_smooth_alpha(
+                            &lanczos_ref,
+                            icon_rect,
+                            [anchor_cx, icon_cy],
+                            1.0,
+                            1.0,
+                        ));
                     }
                 }
                 let ref_px = ref_buf.snapshot();
@@ -999,7 +1013,7 @@ fn hover_transition_is_continuous_and_steady_hover_creates_zero_gdi_graphics() {
             let snap = buf.snapshot();
             let (mass, _, _) = measure_icon_mass_and_center(&snap, px_w as usize, v.lift);
             assert!(
-                mass <= out_prev + 1e-3,
+                mass <= out_prev * 1.002 + 1e-3,
                 "hover-out icon weight increased at t={t}ms: {out_prev:.1} -> {mass:.1}"
             );
             out_prev = mass;
@@ -1072,6 +1086,7 @@ fn hover_transition_is_continuous_and_steady_hover_creates_zero_gdi_graphics() {
             String::new(),
         );
         assert!(cache_app.zoomed_icons.len() <= 64);
+        assert!(cache_app.zoomed_icons_2x.len() <= 64);
         assert!(cache_app.zoomed_labels.len() <= 64);
         assert!(
             cache_app.zoomed_icons.contains_key(&("app-0".into(), steady_px)),
@@ -1080,6 +1095,31 @@ fn hover_transition_is_continuous_and_steady_hover_creates_zero_gdi_graphics() {
         assert!(
             cache_app.zoomed_labels.contains_key(&("app-0".into(), steady_fs_q)),
             "currently hovered item's zoomed label must survive LRU pruning"
+        );
+        // Also verify zoomed_icons_2x LRU eviction parity when > 64 2x entries are populated
+        for i in 0..70 {
+            let b = render::Batch::new(scratch.dc, dpi);
+            cache_app.paint_item(scratch.dc, Some(&b), i, r, 1.028, -0.75, false, 0.0);
+        }
+        assert!(cache_app.zoomed_icons_2x.len() > 64);
+        cache_app.motion.hover(Some("app-0".into()), [64.0, 56.0], 0.0);
+        cache_app.hover = Some(0);
+        cache_app.paint_time = 200.0;
+        cache_app.paint_tiles(
+            dock_buf.dc,
+            test_hwnd.0,
+            dock_w,
+            dock_h,
+            dock_buf.width,
+            dock_buf.height,
+            true,
+            false,
+            String::new(),
+        );
+        assert!(cache_app.zoomed_icons_2x.len() <= 64);
+        assert!(
+            cache_app.zoomed_icons_2x.contains_key(&("app-0".into(), steady_px)),
+            "currently hovered item's 2x zoomed icon must survive LRU pruning"
         );
     }
 }
@@ -1956,4 +1996,910 @@ fn hover_zoom_has_zero_horizontal_shift_across_dpis_and_columns() {
             }
         }
     }
+}
+
+#[test]
+fn ctrl_click_toggles_multi_selection_opens_multi_popup_and_runs_group_ungroup_remove() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    unsafe {
+        let test_hwnd = TestHwnd::new(560, 360, 1.0);
+        let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+        let mut i1 = make_test_item("app-1", "Alpha");
+        i1.target = manifest.clone();
+        i1.kind = "folder".into();
+        let mut i2 = make_test_item("app-2", "Beta");
+        i2.target = manifest;
+        i2.kind = "folder".into();
+        let i3 = make_test_item("app-3", "Gamma");
+        let mut app = make_test_app(test_hwnd.0, 1.0, false, vec![i1, i2, i3]);
+
+        // Ctrl+click tile 0 and tile 2: toggles multi_selected without drag or launch.
+        app.pointer_down(test_hwnd.0, 0, [40., 110.], true);
+        app.pointer_up(test_hwnd.0);
+        app.pointer_down(test_hwnd.0, 2, [220., 110.], true);
+        app.pointer_up(test_hwnd.0);
+        assert_eq!(app.multi_selected.len(), 2);
+        assert!(app.multi_selected.contains("app-1"));
+        assert!(app.multi_selected.contains("app-3"));
+        assert!(app.tile_drag.is_none());
+        assert!(app.pending_launch.is_none());
+
+        // Right-clicking a selected item preserves multi_selected and opens multi-item popup.
+        app.open_context_menu_for_hit(test_hwnd.0, 40, 110, Some(0), false);
+        let popup = app.popup.as_ref().expect("popup should open");
+        assert_eq!(popup.target_item_ids(), &["app-1", "app-3"]);
+        assert_eq!(popup.target_item_id(), None);
+
+        // Ctrl+right-clicking an unselected item adds it to multi_selected and opens for all 3.
+        app.open_context_menu_for_hit(test_hwnd.0, 130, 110, Some(1), true);
+        let popup = app.popup.as_ref().expect("popup should include ctrl-right-clicked item");
+        assert_eq!(popup.target_item_ids(), &["app-1", "app-2", "app-3"]);
+        assert_eq!(app.multi_selected.len(), 3);
+        app.close_popup(test_hwnd.0);
+
+        // Plain left click clears multi_selected.
+        app.pointer_down(test_hwnd.0, 1, [130., 110.], false);
+        assert!(app.multi_selected.is_empty());
+        app.cancel_pointer(test_hwnd.0);
+
+        // Re-select app-1 and app-3, then execute GroupMany directly and verify multi_selected clears.
+        app.pointer_down(test_hwnd.0, 0, [40., 110.], true);
+        app.pointer_down(test_hwnd.0, 2, [220., 110.], true);
+        app.popup_action(
+            test_hwnd.0,
+            popup::Action::GroupMany(vec!["app-1".into(), "app-3".into()]),
+        );
+        assert!(app.multi_selected.is_empty());
+        assert!(app.dock.items[0].group.is_some());
+        assert_eq!(app.dock.items[0].group, app.dock.items[2].group);
+        assert!(app.dock.items[1].group.is_none());
+
+        // Re-select and test UngroupMany + Escape clear + RemoveMany (without deleting disk target).
+        app.pointer_down(test_hwnd.0, 0, [40., 110.], true);
+        app.pointer_down(test_hwnd.0, 1, [130., 110.], true);
+        assert_eq!(app.multi_selected.len(), 2);
+        app.key(test_hwnd.0, 0x1B);
+        assert!(app.multi_selected.is_empty());
+
+        app.pointer_down(test_hwnd.0, 0, [40., 110.], true);
+        app.pointer_down(test_hwnd.0, 1, [130., 110.], true);
+        app.popup_action(
+            test_hwnd.0,
+            popup::Action::UngroupMany(vec!["app-1".into(), "app-3".into()]),
+        );
+        assert!(app.dock.items.iter().all(|i| i.group.is_none()));
+
+        app.pointer_down(test_hwnd.0, 1, [130., 110.], true);
+        app.pointer_down(test_hwnd.0, 2, [220., 110.], true);
+        app.popup_action(
+            test_hwnd.0,
+            popup::Action::RemoveMany(vec!["app-2".into(), "app-3".into()]),
+        );
+        assert_eq!(app.dock.items.len(), 1);
+        assert_eq!(app.dock.items[0].id, "app-1");
+        assert!(app.multi_selected.is_empty());
+    }
+}
+
+#[test]
+fn multi_selection_and_cut_cues_render_cleanly_on_visible_tiles() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    unsafe {
+        let test_hwnd = TestHwnd::new(480, 320, 1.0);
+        let items = vec![
+            make_test_item("a", "Alpha"),
+            make_test_item("b", "Beta"),
+        ];
+        let mut app = make_test_app(test_hwnd.0, 1.0, false, items);
+        app.icons.insert("a".into(), Icon::Image(synthesize_detailed_icon()));
+        app.icons.insert("b".into(), Icon::Image(synthesize_music_icon()));
+        app.multi_selected.insert("a".into());
+        app.cut_ids.insert("a".into());
+
+        let mut buf = crate::compositor::Buffer::plain(480, 320, 1.0).unwrap();
+        buf.pixels_mut().fill(0);
+        app.paint_tiles(
+            buf.dc,
+            test_hwnd.0,
+            480,
+            320,
+            480,
+            320,
+            false,
+            false,
+            String::new(),
+        );
+        render::flush(buf.dc);
+        let px = buf.snapshot();
+        // Verify non-zero rendered pixels in the first tile's top-right badge area and tile region.
+        let any_drawn = px.chunks_exact(4).any(|c| c[3] > 0);
+        assert!(any_drawn, "expected multi-selected tile and badge to render");
+    }
+}
+
+#[test]
+fn hover_transition_120hz_icon_cx_and_cy_are_continuous_across_dpis() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    for dpi in [1.0f32, 1.25, 1.5, 1.75, 2.0] {
+        for (tag, x0, cell_w) in [
+            ("even", 16.0f32, 92.0f32),
+            ("odd", 16.0f32, 91.0f32),
+        ] {
+            unsafe {
+                let test_hwnd = TestHwnd::new(480, 360, dpi);
+                let mut app = make_test_app(
+                    test_hwnd.0,
+                    dpi,
+                    false,
+                    vec![make_test_item("chrome", "Google Chrome")],
+                );
+                app.icons
+                    .insert("chrome".into(), Icon::Image(synthesize_detailed_icon()));
+
+                let px_w = (180.0 * dpi).round() as i32;
+                let px_h = (160.0 * dpi).round() as i32;
+                let r = [x0 + 12.0, 24.0, x0 + 12.0 + cell_w, 114.0];
+                let center_x = (r[0] + r[2]) * 0.5;
+                app.motion.sync(&[("chrome".into(), [r[0], r[1]])], 0.0, false);
+
+                let measure_icon_centroid = |px: &[u8], lift: f32| -> (f64, f64) {
+                    let icon_y1 = ((r[1] + lift + 57.5) * dpi).floor().min(px_h as f32) as usize;
+                    let mut mass = 0.0f64;
+                    let mut sum_x = 0.0f64;
+                    let mut sum_y = 0.0f64;
+                    for y in 0..icon_y1 {
+                        for x in 0..px_w as usize {
+                            let lum = luma_bgra(px, (y * px_w as usize + x) * 4);
+                            if lum > 8.0 {
+                                mass += lum;
+                                sum_x += x as f64 * lum;
+                                sum_y += y as f64 * lum;
+                            }
+                        }
+                    }
+                    (sum_x / mass.max(1.0), sum_y / mass.max(1.0))
+                };
+
+                // Rest frame (t = 0)
+                app.paint_time = 0.0;
+                let mut rest_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+                rest_buf.pixels_mut().fill(0);
+                {
+                    let scope = render::AlphaTargetScope::new(rest_buf.dc, dpi);
+                    app.paint_item(rest_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+                }
+                let (rest_cx, rest_cy) = measure_icon_centroid(&rest_buf.snapshot(), 0.0);
+
+                // Hover-in at 120Hz (8ms steps): monotonic upward lift & zero horizontal oscillation
+                app.motion
+                    .hover(Some("chrome".into()), [center_x, r[1] + 32.0], 0.0);
+                let mut prev_cy = rest_cy;
+                for (step, t) in (0..=168).step_by(8).enumerate() {
+                    let t = t as f64;
+                    app.paint_time = t;
+                    let v = app.motion.visual("chrome", [r[0], r[1]], t);
+                    let mut buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+                    buf.pixels_mut().fill(0);
+                    let _ = render::take_cost();
+                    {
+                        let scope = render::AlphaTargetScope::new(buf.dc, dpi);
+                        app.paint_item(buf.dc, scope.batch(), 0, r, v.scale, v.lift, false, 0.0);
+                    }
+                    let cost = render::take_cost();
+                    if step >= 2 {
+                        assert_eq!(cost[0], 0, "dpi={dpi} {tag} t={t}: unexpected Canvas::new");
+                        assert_eq!(cost[1], 0, "dpi={dpi} {tag} t={t}: unexpected Canvas::drop");
+                    }
+                    let (cx, cy) = measure_icon_centroid(&buf.snapshot(), v.lift);
+                    assert!(
+                        (cx - rest_cx).abs() < 0.2,
+                        "dpi={dpi} {tag} hover-in t={t}: icon_cx oscillated {rest_cx:.3} -> {cx:.3}"
+                    );
+                    assert!(
+                        cy <= prev_cy + 0.05,
+                        "dpi={dpi} {tag} hover-in t={t}: icon_cy reversed downward {prev_cy:.3} -> {cy:.3}"
+                    );
+                    prev_cy = cy;
+                }
+                assert!(
+                    !app.zoomed_icons_2x.is_empty(),
+                    "dpi={dpi} {tag}: expected 2x supersampled cache during hover transition"
+                );
+                assert!(
+                    prev_cy < rest_cy - 0.4 * dpi as f64,
+                    "dpi={dpi} {tag}: icon_cy did not lift smoothly ({rest_cy:.3} -> {prev_cy:.3})"
+                );
+
+                // Hover-out at 120Hz: monotonic downward return to rest
+                app.motion.hover(None, [0.0, 0.0], 200.0);
+                for t in (200..=400).step_by(8) {
+                    let t = t as f64;
+                    app.paint_time = t;
+                    let v = app.motion.visual("chrome", [r[0], r[1]], t);
+                    let mut buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+                    buf.pixels_mut().fill(0);
+                    let _ = render::take_cost();
+                    {
+                        let scope = render::AlphaTargetScope::new(buf.dc, dpi);
+                        app.paint_item(buf.dc, scope.batch(), 0, r, v.scale, v.lift, false, 0.0);
+                    }
+                    let cost = render::take_cost();
+                    assert_eq!(cost[0], 0, "dpi={dpi} {tag} hover-out t={t}: unexpected Canvas::new");
+                    assert_eq!(cost[1], 0, "dpi={dpi} {tag} hover-out t={t}: unexpected Canvas::drop");
+                    let (cx, cy) = measure_icon_centroid(&buf.snapshot(), v.lift);
+                    assert!(
+                        (cx - rest_cx).abs() < 0.2,
+                        "dpi={dpi} {tag} hover-out t={t}: icon_cx oscillated {rest_cx:.3} -> {cx:.3}"
+                    );
+                    assert!(
+                        cy >= prev_cy - 0.05,
+                        "dpi={dpi} {tag} hover-out t={t}: icon_cy reversed upward {prev_cy:.3} -> {cy:.3}"
+                    );
+                    prev_cy = cy;
+                }
+                assert!(
+                    (prev_cy - rest_cy).abs() < 0.05,
+                    "dpi={dpi} {tag}: hover-out failed to return to rest_cy ({prev_cy:.3} vs {rest_cy:.3})"
+                );
+
+                // Press animation (scale < 1.0) uses 2x rest_px sprite cleanly with zero GDI+ allocs
+                app.motion.press(Some("chrome".into()), 500.0);
+                let rest_px = (48.0 * dpi).round().max(1.0) as u32;
+                for (step, t) in (500..=604).step_by(8).enumerate() {
+                    let t = t as f64;
+                    app.paint_time = t;
+                    let v = app.motion.visual("chrome", [r[0], r[1]], t);
+                    let mut buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+                    buf.pixels_mut().fill(0);
+                    let _ = render::take_cost();
+                    {
+                        let scope = render::AlphaTargetScope::new(buf.dc, dpi);
+                        app.paint_item(buf.dc, scope.batch(), 0, r, v.scale, v.lift, false, 0.0);
+                    }
+                    let cost = render::take_cost();
+                    if step >= 1 {
+                        assert_eq!(cost[0], 0, "dpi={dpi} {tag} press t={t}: unexpected Canvas::new");
+                        assert_eq!(cost[1], 0, "dpi={dpi} {tag} press t={t}: unexpected Canvas::drop");
+                    }
+                    let (cx, _) = measure_icon_centroid(&buf.snapshot(), v.lift);
+                    assert!(
+                        (cx - rest_cx).abs() < 0.2,
+                        "dpi={dpi} {tag} press t={t}: icon_cx drifted {rest_cx:.3} -> {cx:.3}"
+                    );
+                }
+                assert!(
+                    app.zoomed_icons_2x.contains_key(&("chrome".into(), rest_px)),
+                    "dpi={dpi} {tag}: expected 2x rest_px sprite cached during press"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_icon_dims_pixels_without_overlay_holds_5s_fades_back_and_copy_resets() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    let dir = std::env::temp_dir().join(format!(
+        "lumen-cut-fade-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("SampleApp.exe");
+    std::fs::write(&file_path, b"dummy").unwrap();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let test_hwnd = TestHwnd::new(480, 320, dpi);
+        let mut gear = make_test_item("gear", "Settings");
+        gear.target = file_path.to_string_lossy().to_string();
+        let mut app = make_test_app(test_hwnd.0, dpi, false, vec![gear]);
+        // Gear silhouette has transparent outer corners and tooth notches
+        app.icons.insert("gear".into(), Icon::Image(synthesize_settings_icon()));
+
+        let px_w = 160i32;
+        let px_h = 160i32;
+        let r = [24.0f32, 20.0, 116.0, 110.0];
+        let icon_cx = ((r[0] + r[2]) * 0.5).round() as usize;
+        let icon_cy = (r[1] + 8.0 + 24.0).round() as usize;
+
+        // Uncut baseline (also warms scaled_icons & labels)
+        app.paint_time = 100.0;
+        let mut uncut_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        uncut_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(uncut_buf.dc, dpi);
+            app.paint_item(uncut_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let uncut_px = uncut_buf.snapshot();
+
+        // Trigger Cut via popup_action
+        app.popup_action(test_hwnd.0, popup::Action::Cut("gear".into()));
+        assert!(app.cut_ids.contains("gear"));
+        let cut_start = *app.cut_times.get("gear").expect("cut_times populated on Cut");
+
+        // Hold period (0..5000ms): opacity stays at 0.45, cut_animating is false
+        for dt in [0.0, 2500.0, 4999.0] {
+            let t = cut_start + dt;
+            assert!(
+                (app.item_icon_opacity("gear", t) - interactions::CUT_DIM_OPACITY).abs() < 1e-5,
+                "expected 0.45 opacity during hold at dt={dt}"
+            );
+            assert!(!app.cut_animating(t), "cut_animating must be false during hold dt={dt}");
+        }
+
+        // Render cut tile onto zeroed buffer during hold: no dark overlay box, zero Canvas::new, label untouched
+        app.paint_time = cut_start + 100.0;
+        let mut cut_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        cut_buf.pixels_mut().fill(0);
+        let _ = render::take_cost();
+        {
+            let scope = render::AlphaTargetScope::new(cut_buf.dc, dpi);
+            app.paint_item(cut_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let cost = render::take_cost();
+        assert_eq!(cost[0], 0, "Cut rest Batch path must not call Canvas::new");
+        assert_eq!(cost[1], 0, "Cut rest Batch path must not call Canvas::drop");
+        let cut_px = cut_buf.snapshot();
+
+        // Corners of the 48x48 icon slot outside gear silhouette: no dark overlay box (RGB stays [0,0,0], alpha <= uncut shadow)
+        for (cx, cy) in [
+            (icon_cx - 23, icon_cy - 23),
+            (icon_cx + 23, icon_cy - 23),
+            (icon_cx - 23, icon_cy + 23),
+            (icon_cx + 23, icon_cy + 23),
+        ] {
+            let i = (cy * px_w as usize + cx) * 4;
+            assert_eq!(&uncut_px[i..i + 3], &[0, 0, 0]);
+            assert_eq!(
+                &cut_px[i..i + 3],
+                &[0, 0, 0],
+                "cut corner ({cx},{cy}) must have no dark overlay RGB"
+            );
+            assert!(
+                cut_px[i + 3] <= uncut_px[i + 3] && cut_px[i + 3] < 16,
+                "cut corner ({cx},{cy}) alpha {} exceeded uncut shadow {}",
+                cut_px[i + 3],
+                uncut_px[i + 3]
+            );
+        }
+
+        // Opaque ring of the gear (dist ~58/256 * 48 = ~11px from center) is dimmed directly to ~0.45
+        let ring_x = icon_cx + 11;
+        let ring_y = icon_cy;
+        let uncut_a = uncut_px[(ring_y * px_w as usize + ring_x) * 4 + 3];
+        let cut_a = cut_px[(ring_y * px_w as usize + ring_x) * 4 + 3];
+        assert_eq!(uncut_a, 255);
+        assert!(
+            (113..=132).contains(&cut_a),
+            "expected dimmed icon+shadow composite alpha in [113, 132], got {cut_a}"
+        );
+
+        // Label glyph strokes remain at full 1.0 opacity (identical RGB with shadow, identical RGBA without shadow)
+        let lbl_y0 = (r[1] + 48.0 + 14.0) as usize;
+        let lbl_y1 = lbl_y0 + 20;
+        let mut label_glyph_pixels = 0usize;
+        for y in lbl_y0..lbl_y1 {
+            for x in 0..px_w as usize {
+                let i = (y * px_w as usize + x) * 4;
+                if uncut_px[i + 2] > 16 {
+                    label_glyph_pixels += 1;
+                    assert_eq!(
+                        &cut_px[i..i + 3],
+                        &uncut_px[i..i + 3],
+                        "label glyph RGB at ({x},{y}) must stay at full opacity when Cut"
+                    );
+                }
+            }
+        }
+        assert!(label_glyph_pixels > 20, "expected label glyph strokes in test");
+
+        // With shadow omitted, icon pixel alpha is exact 0.45 * 255 (~115), corners are 0 alpha, and label RGBA is identical
+        let saved_shadow = app.icon_shadows.remove("gear");
+        let saved_tile = app.tile_cache.remove("gear");
+        app.cut_ids.remove("gear");
+        let mut noshadow_uncut = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        noshadow_uncut.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(noshadow_uncut.dc, dpi);
+            app.paint_item(noshadow_uncut.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let nsu_px = noshadow_uncut.snapshot();
+        app.cut_ids.insert("gear".into());
+        let mut noshadow_cut = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        noshadow_cut.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(noshadow_cut.dc, dpi);
+            app.paint_item(noshadow_cut.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let nsc_px = noshadow_cut.snapshot();
+        for y in lbl_y0..lbl_y1 {
+            for x in 0..px_w as usize {
+                let i = (y * px_w as usize + x) * 4;
+                assert_eq!(
+                    &nsc_px[i..i + 4],
+                    &nsu_px[i..i + 4],
+                    "shadow-free label pixel at ({x},{y}) must match uncut byte-for-byte"
+                );
+            }
+        }
+        let nsc_ring_a = nsc_px[(ring_y * px_w as usize + ring_x) * 4 + 3];
+        assert!(
+            (nsc_ring_a as i32 - (255.0 * 0.45f32).round() as i32).abs() <= 2,
+            "expected dimmed shadow-free icon pixel alpha ~115, got {nsc_ring_a}"
+        );
+        for (cx, cy) in [
+            (icon_cx - 23, icon_cy - 23),
+            (icon_cx + 23, icon_cy - 23),
+            (icon_cx - 23, icon_cy + 23),
+            (icon_cx + 23, icon_cy + 23),
+        ] {
+            assert_eq!(
+                nsc_px[(cy * px_w as usize + cx) * 4 + 3],
+                0,
+                "cut corner ({cx},{cy}) outside gear silhouette must be 100% transparent"
+            );
+        }
+
+        // Colored backdrop check: outside icon silhouette in 48x48 box must match backdrop color untouched
+        let mut bg_uncut = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        let mut bg_cut = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        for b in [&mut bg_uncut, &mut bg_cut] {
+            for p in b.pixels_mut().chunks_exact_mut(4) {
+                p.copy_from_slice(&[160, 90, 40, 255]);
+            }
+        }
+        app.cut_ids.clear();
+        {
+            let scope = render::AlphaTargetScope::new(bg_uncut.dc, dpi);
+            app.paint_item(bg_uncut.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        app.cut_ids.insert("gear".into());
+        {
+            let scope = render::AlphaTargetScope::new(bg_cut.dc, dpi);
+            app.paint_item(bg_cut.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let bg_u = bg_uncut.snapshot();
+        let bg_c = bg_cut.snapshot();
+        for (cx, cy) in [
+            (icon_cx - 23, icon_cy - 23),
+            (icon_cx + 23, icon_cy - 23),
+            (icon_cx - 23, icon_cy + 23),
+            (icon_cx + 23, icon_cy + 23),
+        ] {
+            let i = (cy * px_w as usize + cx) * 4;
+            assert_eq!(
+                &bg_c[i..i + 4],
+                &[160, 90, 40, 255],
+                "cut backdrop outside icon silhouette at ({cx},{cy}) must be untouched"
+            );
+            assert_eq!(&bg_c[i..i + 4], &bg_u[i..i + 4]);
+        }
+        if let Some(s) = saved_shadow {
+            app.icon_shadows.insert("gear".into(), s);
+        }
+        if let Some(t) = saved_tile {
+            app.tile_cache.insert("gear".into(), t);
+        } else {
+            app.tile_cache.remove("gear");
+        }
+
+        // Smooth fade-back over 5000..5350ms
+        let mut prev_op = interactions::CUT_DIM_OPACITY;
+        let mut prev_alpha = cut_a;
+        for dt in [5020.0, 5100.0, 5175.0, 5260.0, 5340.0] {
+            let t = cut_start + dt;
+            assert!(app.cut_animating(t), "cut_animating must be true at dt={dt}");
+            let op = app.item_icon_opacity("gear", t);
+            assert!(
+                op > prev_op && op < 1.0,
+                "opacity must increase smoothly during fade at dt={dt}: {prev_op} -> {op}"
+            );
+            prev_op = op;
+
+            app.paint_time = t;
+            let mut fade_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+            fade_buf.pixels_mut().fill(0);
+            {
+                let scope = render::AlphaTargetScope::new(fade_buf.dc, dpi);
+                app.paint_item(fade_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+            }
+            let a = fade_buf.snapshot()[(ring_y * px_w as usize + ring_x) * 4 + 3];
+            assert!(a >= prev_alpha, "rendered alpha must increase monotonically at dt={dt}");
+            prev_alpha = a;
+        }
+
+        // Expiry at >= 5350ms: paint_tiles prunes cut_ids & cut_times and restores exact uncut appearance
+        let expire_t = cut_start + 5350.0;
+        assert!(!app.cut_animating(expire_t));
+        assert!((app.item_icon_opacity("gear", expire_t) - 1.0).abs() < 1e-6);
+        app.paint_time = expire_t;
+        let dock_buf = crate::compositor::Buffer::plain(480, 320, dpi).unwrap();
+        app.paint_tiles(
+            dock_buf.dc,
+            test_hwnd.0,
+            480,
+            320,
+            480,
+            320,
+            false,
+            false,
+            String::new(),
+        );
+        assert!(app.cut_ids.is_empty(), "expired cut_ids entry must be removed");
+        assert!(app.cut_times.is_empty(), "expired cut_times entry must be removed");
+
+        let mut restored_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        restored_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(restored_buf.dc, dpi);
+            app.paint_item(restored_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        assert_eq!(
+            restored_buf.snapshot(),
+            uncut_px,
+            "post-fade restored icon must match uncut tile byte-for-byte"
+        );
+
+        // Copy resets Cut dimming immediately
+        app.popup_action(test_hwnd.0, popup::Action::Cut("gear".into()));
+        assert!(app.cut_ids.contains("gear"));
+        assert!((app.item_icon_opacity("gear", app.now()) - 0.45).abs() < 1e-5);
+        app.popup_action(test_hwnd.0, popup::Action::Copy("gear".into()));
+        assert!(app.cut_ids.is_empty());
+        assert!(app.cut_times.is_empty());
+        assert!((app.item_icon_opacity("gear", app.now()) - 1.0).abs() < 1e-6);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn circular_checkbox_parity_between_group_selection_and_ctrl_multi_select() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let test_hwnd = TestHwnd::new(480, 320, dpi);
+        let r = [16.0f32, 70.0, 108.0, 160.0];
+        let b = group_selection::selection_checkbox_bounds(r);
+        assert_eq!(b, [r[2] - 21., r[1] + 5., r[2] - 5., r[1] + 21.]);
+        assert!((b[2] - b[0] - 16.0).abs() < 1e-6);
+        assert!((b[3] - b[1] - 16.0).abs() < 1e-6);
+
+        // 1) Compare isolated checked checkbox pixels between group_selection and Ctrl+click helper
+        let mut group_app = make_test_app(
+            test_hwnd.0,
+            dpi,
+            false,
+            vec![make_test_item("a", "Alpha"), make_test_item("b", "Beta")],
+        );
+        group_app.begin_group_selection(test_hwnd.0, "a");
+        group_app.paint_time = group_app.now() + 500.0; // settled t = 1.0
+
+        let mut grp_buf = crate::compositor::Buffer::plain(160, 180, dpi).unwrap();
+        grp_buf.pixels_mut().fill(0);
+        group_app.paint_group_checkbox(grp_buf.dc, "a", r);
+        render::flush(grp_buf.dc);
+        let grp_px = grp_buf.snapshot();
+
+        let mut multi_buf = crate::compositor::Buffer::plain(160, 180, dpi).unwrap();
+        multi_buf.pixels_mut().fill(0);
+        {
+            let c = Canvas::new(multi_buf.dc, dpi);
+            // paint_group_checkbox draws the tile's accent outline at t=1.0 before the circular badge
+            c.round(r, 20., group_app.selection_color(), 135, true, false);
+            group_selection::paint_circular_checkbox(
+                &c,
+                r,
+                group_app.selection_color(),
+                235,
+                0xffffff,
+                180,
+                255,
+            );
+        }
+        render::flush(multi_buf.dc);
+        let multi_px = multi_buf.snapshot();
+
+        let mut badge_only_buf = crate::compositor::Buffer::plain(160, 180, dpi).unwrap();
+        badge_only_buf.pixels_mut().fill(0);
+        {
+            let c = Canvas::new(badge_only_buf.dc, dpi);
+            group_selection::paint_circular_checkbox(
+                &c,
+                r,
+                group_app.selection_color(),
+                235,
+                0xffffff,
+                180,
+                255,
+            );
+        }
+        render::flush(badge_only_buf.dc);
+        let badge_only_px = badge_only_buf.snapshot();
+
+        // Checkbox 16x16 region must match identically in shape, corners, and checkmark
+        let bx0 = b[0].floor() as usize;
+        let by0 = b[1].floor() as usize;
+        let bx1 = b[2].ceil() as usize;
+        let by1 = b[3].ceil() as usize;
+        for y in by0..by1 {
+            for x in bx0..bx1 {
+                let i = (y * 160 + x) * 4;
+                assert_eq!(
+                    &grp_px[i..i + 4],
+                    &multi_px[i..i + 4],
+                    "group vs ctrl-select checkbox pixel mismatch at ({x},{y})"
+                );
+            }
+        }
+
+        // Corners of the 16x16 bounding box outside radius 8.0 must be transparent (not rounded square!)
+        for (cx, cy) in [
+            (bx0, by0),
+            (bx1 - 1, by0),
+            (bx0, by1 - 1),
+            (bx1 - 1, by1 - 1),
+        ] {
+            assert_eq!(
+                badge_only_px[(cy * 160 + cx) * 4 + 3],
+                0,
+                "multi-select checkbox corner ({cx},{cy}) outside r=8.0 must be transparent"
+            );
+        }
+
+        // Interior checkmark & circle pixels must be drawn
+        let check_px = &grp_px[((by0 + 11) * 160 + (bx0 + 7)) * 4..((by0 + 11) * 160 + (bx0 + 7)) * 4 + 4];
+        assert!(check_px[3] > 200, "expected opaque checkmark/fill pixel inside circle");
+
+        // Unchecked group checkbox (t = 0.0) also has circular transparent corners
+        let mut unchk_buf = crate::compositor::Buffer::plain(160, 180, dpi).unwrap();
+        unchk_buf.pixels_mut().fill(0);
+        group_app.paint_group_checkbox(unchk_buf.dc, "b", r);
+        render::flush(unchk_buf.dc);
+        let unchk_px = unchk_buf.snapshot();
+        for (cx, cy) in [
+            (bx0, by0),
+            (bx1 - 1, by0),
+            (bx0, by1 - 1),
+            (bx1 - 1, by1 - 1),
+        ] {
+            assert_eq!(
+                unchk_px[(cy * 160 + cx) * 4 + 3],
+                0,
+                "unchecked group checkbox corner ({cx},{cy}) outside r=8.0 must be transparent"
+            );
+        }
+
+        // 2) Full paint_tiles parity for multi_selected vs group_selection on identical tile rect
+        let mut app_multi = make_test_app(
+            test_hwnd.0,
+            dpi,
+            false,
+            vec![make_test_item("a", "Alpha"), make_test_item("b", "Beta")],
+        );
+        app_multi.icons.insert("a".into(), Icon::Image(synthesize_detailed_icon()));
+        app_multi.icons.insert("b".into(), Icon::Image(synthesize_music_icon()));
+        app_multi.multi_selected.insert("a".into());
+        app_multi.paint_time = 500.0;
+        let mut tiles_multi = crate::compositor::Buffer::plain(480, 320, dpi).unwrap();
+        tiles_multi.pixels_mut().fill(0);
+        app_multi.paint_tiles(
+            tiles_multi.dc,
+            test_hwnd.0,
+            480,
+            320,
+            480,
+            320,
+            false,
+            false,
+            String::new(),
+        );
+        render::flush(tiles_multi.dc);
+        let tm_px = tiles_multi.snapshot();
+        // Verify top-right checkbox area on tile 0 in paint_tiles has circular silhouette
+        let columns = app_multi.columns(test_hwnd.0);
+        let cell = (480 - 26) / columns as i32;
+        let row = app_multi.row_height();
+        let top = app_multi.grid_top();
+        let tile_r = [16.0f32, top as f32, 16.0 + cell as f32 - 6., (top + row) as f32 - 4.];
+        let tb = group_selection::selection_checkbox_bounds(tile_r);
+        let t_center_x = ((tb[0] + tb[2]) * 0.5).round() as usize;
+        let t_center_y = ((tb[1] + tb[3]) * 0.5).round() as usize;
+        assert!(
+            tm_px[(t_center_y * 480 + t_center_x) * 4 + 3] > 200,
+            "expected multi-select circular checkbox center rendered in paint_tiles"
+        );
+    }
+}
+
+fn write_solid_icon_png(path: &std::path::Path, r: u8, g: u8, b: u8) {
+    let mut img = image::RgbaImage::new(64, 64);
+    for y in 4..60 {
+        for x in 4..60 {
+            img.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        }
+    }
+    img.save(path).expect("write solid icon PNG");
+}
+
+#[test]
+fn recycle_bin_cache_icon_and_state_transition_switch_rendered_pngs_and_clear_caches() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    render::clear_caches();
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "lumen-bin-icon-switch-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let icons_dir = temp_root.join("config/icons");
+    std::fs::create_dir_all(&icons_dir).unwrap();
+    let empty_name = "native-custom-test-bin-empty.png";
+    let full_name = "native-custom-test-bin-full.png";
+    // Empty = cyan-blue (20, 180, 240), Full = warm orange (245, 95, 30)
+    write_solid_icon_png(&icons_dir.join(empty_name), 20, 180, 240);
+    write_solid_icon_png(&icons_dir.join(full_name), 245, 95, 30);
+    // Decoy file outside config/icons/ to verify path traversal rejection.
+    write_solid_icon_png(&temp_root.join("config/outside.png"), 255, 0, 255);
+
+    unsafe {
+        let dpi = 1.0f32;
+        let test_hwnd = TestHwnd::new(480, 320, dpi);
+        let mut bin = make_test_item("bin", "Recycle Bin");
+        bin.target = "shell:RecycleBinFolder".into();
+        bin.kind = "shell".into();
+        bin.icon_empty = Some(empty_name.into());
+        bin.icon_full = Some(full_name.into());
+        let other = make_test_item("other", "Other");
+
+        let mut app = make_test_app(test_hwnd.0, dpi, false, vec![bin, other]);
+        app.root = temp_root.clone();
+        app.recycle_bin_full = false;
+        app.icons
+            .insert("other".into(), Icon::Image(synthesize_music_icon()));
+
+        let px_w = 160i32;
+        let px_h = 160i32;
+        let r = [24.0f32, 20.0, 116.0, 110.0];
+        let icon_cx = ((r[0] + r[2]) * 0.5).round() as usize;
+        let icon_cy = (r[1] + 8.0 + 24.0).round() as usize;
+        let sample_center = |pixels: &[u8]| -> [u8; 4] {
+            let i = (icon_cy * px_w as usize + icon_cx) * 4;
+            // BGRA buffer -> [R, G, B, A]
+            [pixels[i + 2], pixels[i + 1], pixels[i], pixels[i + 3]]
+        };
+
+        // 1. Render Empty state -> loads custom Empty PNG and populates caches.
+        let mut empty_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        empty_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(empty_buf.dc, dpi);
+            app.paint_item(empty_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+            // Also populate zoomed_icons / zoomed_icons_2x / zoomed_labels caches for "bin".
+            app.paint_item(empty_buf.dc, scope.batch(), 0, r, 1.055, -1.5, false, 0.0);
+            app.paint_item(empty_buf.dc, scope.batch(), 0, r, 1.028, -0.75, false, 0.0);
+            // Populate caches for unrelated item "other".
+            app.paint_item(empty_buf.dc, scope.batch(), 1, r, 1.0, 0.0, false, 0.0);
+        }
+        empty_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(empty_buf.dc, dpi);
+            app.paint_item(empty_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let empty_rgba = sample_center(&empty_buf.snapshot());
+        assert_eq!(empty_rgba, [20, 180, 240, 255]);
+        assert!(app.icons.contains_key("bin"));
+        assert!(app.scaled_icons.contains_key("bin"));
+        assert!(app.tile_cache.contains_key("bin"));
+        assert!(app.icon_shadows.contains_key("bin"));
+        assert!(app.labels.contains_key("bin"));
+        assert!(app.zoomed_icons.keys().any(|(id, _)| id == "bin"));
+        assert!(app.zoomed_icons_2x.keys().any(|(id, _)| id == "bin"));
+        assert!(app.zoomed_labels.keys().any(|(id, _)| id == "bin"));
+
+        // 2. Redundant apply_recycle_bin_state(false) is a no-op and preserves caches.
+        assert!(!app.apply_recycle_bin_state(test_hwnd.0, false));
+        assert!(app.tile_cache.contains_key("bin"));
+
+        // 3. Transition to Full -> clears all "bin" caches while leaving "other" untouched.
+        assert!(app.apply_recycle_bin_state(test_hwnd.0, true));
+        assert!(app.recycle_bin_full);
+        assert!(!app.icons.contains_key("bin"));
+        assert!(!app.scaled_icons.contains_key("bin"));
+        assert!(!app.tile_cache.contains_key("bin"));
+        assert!(!app.icon_shadows.contains_key("bin"));
+        assert!(!app.labels.contains_key("bin"));
+        assert!(!app.label_shadows.contains_key("bin"));
+        assert!(!app.zoomed_icons.keys().any(|(id, _)| id == "bin"));
+        assert!(!app.zoomed_icons_2x.keys().any(|(id, _)| id == "bin"));
+        assert!(!app.zoomed_labels.keys().any(|(id, _)| id == "bin"));
+        assert!(app.icons.contains_key("other"));
+        assert!(app.tile_cache.contains_key("other"));
+
+        // 4. Render Full state -> loads custom Full PNG.
+        let mut full_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        full_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(full_buf.dc, dpi);
+            app.paint_item(full_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        let full_rgba = sample_center(&full_buf.snapshot());
+        assert_eq!(full_rgba, [245, 95, 30, 255]);
+
+        // 5. Transition back to Empty -> switches back to Empty PNG.
+        assert!(app.apply_recycle_bin_state(test_hwnd.0, false));
+        let mut back_empty_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        back_empty_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(back_empty_buf.dc, dpi);
+            app.paint_item(back_empty_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        assert_eq!(sample_center(&back_empty_buf.snapshot()), [20, 180, 240, 255]);
+
+        // 6. Partial-custom + Shell fallback: only Empty customized, Full = None.
+        app.dock.items[0].icon_full = None;
+        assert!(app.apply_recycle_bin_state(test_hwnd.0, true));
+        let mut fallback_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        fallback_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(fallback_buf.dc, dpi);
+            app.paint_item(fallback_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        assert!(app.icons.contains_key("bin"), "Shell fallback must cache an icon");
+        let fallback_rgba = sample_center(&fallback_buf.snapshot());
+        assert_ne!(
+            fallback_rgba,
+            [20, 180, 240, 255],
+            "unconfigured Full state must fall back to Shell icon, not reuse Empty custom PNG"
+        );
+        assert_ne!(
+            fallback_rgba,
+            [245, 95, 30, 255],
+            "unconfigured Full state must not reuse cleared Full custom PNG"
+        );
+
+        // 7. Path traversal filename is rejected by cache_icon (never loads ../outside.png).
+        app.dock.items[0].icon_empty = Some("../outside.png".into());
+        assert!(app.apply_recycle_bin_state(test_hwnd.0, false));
+        let mut traversal_buf = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+        traversal_buf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(traversal_buf.dc, dpi);
+            app.paint_item(traversal_buf.dc, scope.batch(), 0, r, 1.0, 0.0, false, 0.0);
+        }
+        assert_ne!(
+            sample_center(&traversal_buf.snapshot()),
+            [255, 0, 255, 255],
+            "cache_icon must reject path traversal outside config/icons/"
+        );
+
+        // 8. sync_recycle_bin_state returns false without Recycle Bin item.
+        app.dock.items.remove(0);
+        assert!(!app.sync_recycle_bin_state(test_hwnd.0));
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

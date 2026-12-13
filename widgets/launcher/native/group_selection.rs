@@ -292,41 +292,67 @@ impl App {
         if t > 0.01 {
             c.round(r, 20., accent, (135. * t).round() as u8, true, false);
         }
-        let b = [r[2] - 24., r[1] + 5., r[2] - 6., r[1] + 23.];
-        c.round(
-            b,
-            6.,
-            if self.dock.light {
-                0xffffff
+        let base_fill = if self.dock.light {
+            0xffffff
+        } else {
+            rgb(31, 37, 47)
+        };
+        if t <= 0.01 {
+            paint_circular_checkbox(&c, r, base_fill, 235, self.search_ink, 150, 0);
+        } else {
+            let base_alpha = (235. * (1. - t)).round() as u8;
+            if base_alpha > 0 {
+                paint_circular_checkbox(&c, r, base_fill, base_alpha, 0, 0, 0);
+            }
+            let border = if t > 0.5 { 0xffffff } else { self.search_ink };
+            let border_alpha = if t > 0.5 {
+                (150. + 30. * t).round().min(180.) as u8
             } else {
-                rgb(31, 37, 47)
-            },
-            235,
-            false,
-            false,
-        );
-        if t > 0.01 {
-            c.round(b, 6., accent, (235. * t).round() as u8, false, false);
-        }
-        c.round(
-            b,
-            6.,
-            if t > 0.5 { 0xffffff } else { self.search_ink },
-            (150. - 40. * t).round() as u8,
-            true,
-            false,
-        );
-        if t > 0.01 {
-            c.line(
-                &[
-                    (b[0] + 4., b[1] + 9.),
-                    (b[0] + 8., b[1] + 13.),
-                    (b[0] + 14., b[1] + 5.),
-                ],
-                0xffffff,
+                (150. - 40. * t).round() as u8
+            };
+            paint_circular_checkbox(
+                &c,
+                r,
+                accent,
+                (235. * t).round() as u8,
+                border,
+                border_alpha,
                 (255. * t).round() as u8,
-                1.8,
             );
         }
+    }
+}
+
+pub(super) fn selection_checkbox_bounds(r: [f32; 4]) -> [f32; 4] {
+    [r[2] - 21., r[1] + 5., r[2] - 5., r[1] + 21.]
+}
+
+pub(super) fn paint_circular_checkbox(
+    c: &Canvas,
+    r: [f32; 4],
+    fill: u32,
+    fill_alpha: u8,
+    border: u32,
+    border_alpha: u8,
+    check_alpha: u8,
+) {
+    let b = selection_checkbox_bounds(r);
+    if fill_alpha > 0 {
+        c.round(b, 8., fill, fill_alpha, false, false);
+    }
+    if border_alpha > 0 {
+        c.round(b, 8., border, border_alpha, true, false);
+    }
+    if check_alpha > 0 {
+        c.line(
+            &[
+                (b[0] + 4., b[1] + 8.2),
+                (b[0] + 7., b[1] + 11.2),
+                (b[0] + 12., b[1] + 5.2),
+            ],
+            0xffffff,
+            check_alpha,
+            1.6,
+        );
     }
 }

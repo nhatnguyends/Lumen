@@ -18,6 +18,8 @@ mod interactions;
 mod popup;
 #[path = "settings.rs"]
 mod settings;
+#[path = "shell_ops.rs"]
+mod shell_ops;
 use interactions::{CARET_TIMER, LAUNCH_TIMER, MOTION_TIMER};
 
 #[derive(Clone, Copy)]
@@ -63,6 +65,7 @@ const STARTUP_WIDGET: u32 = WM_APP + 21;
 const DISPLAY_SYNC: u32 = WM_APP + 22;
 const FORWARD_TOGGLE: u32 = WM_APP + 24;
 const FORWARD_OPEN_SETTINGS: u32 = WM_APP + 25;
+const RECYCLE_BIN_NOTIFY: u32 = WM_APP + 26;
 const SEARCH_ID: usize = 100;
 const PIN_TIMER: usize = 1;
 const SMOKE_TIMER: usize = 2;
@@ -70,6 +73,8 @@ const UPDATE_CHECK_TIMER: usize = 6;
 const UPDATE_PROGRESS_TIMER: usize = 7;
 const TRAY_RETRY_TIMER: usize = 8;
 const WALLPAPER_DEBOUNCE_TIMER: usize = 9;
+pub(super) const CUT_FADE_TIMER: usize = 10;
+pub(super) const CUT_HOLD_MS: f64 = 5000.0;
 const CMD_ADD: u32 = 10;
 const CMD_PC: u32 = 11;
 const CMD_BIN: u32 = 12;
@@ -205,6 +210,9 @@ struct App {
     hwnd: HWND,
     settings: settings::State,
     popup: Option<popup::Popup>,
+    multi_selected: std::collections::HashSet<String>,
+    cut_ids: std::collections::HashSet<String>,
+    pub(super) cut_times: HashMap<String, f64>,
     group_selection: Option<group_selection::State>,
     clear_pressed: bool,
     catalog_rx: Option<std::sync::mpsc::Receiver<Vec<Item>>>,
@@ -238,6 +246,7 @@ struct App {
     labels: HashMap<String, (LabelKey, render::Image)>,
     tile_cache: HashMap<String, (TileKey, f32, render::Image)>,
     zoomed_icons: HashMap<(String, u32), (usize, u64, render::Image)>,
+    pub(super) zoomed_icons_2x: HashMap<(String, u32), (usize, u64, render::Image)>,
     zoomed_labels: HashMap<
         (String, i32),
         (
@@ -269,6 +278,8 @@ struct App {
     is_duplicate: bool,
     primary_hwnd: HWND,
     duplicate_docks: HashMap<String, SecondaryDock>,
+    recycle_bin_full: bool,
+    recycle_bin_watch: Option<shell_ops::RecycleBinWatch>,
     started: std::time::Instant,
     cpu_start: u64,
 }
@@ -912,7 +923,7 @@ impl App {
         }
         self.profile_counts[0] += 1;
         let mut legacy_icon = None;
-        if let Some(name) = &item.icon {
+        if let Some(name) = item.resolved_custom_icon(self.recycle_bin_full) {
             // Imported Electron cache names must remain inside config/icons.
             let path = std::path::Path::new(name);
             if path.components().count() == 1
@@ -1103,6 +1114,7 @@ impl App {
                 d.add_tile = None;
                 d.tile_cache.clear();
                 d.zoomed_icons.clear();
+                d.zoomed_icons_2x.clear();
                 d.zoomed_labels.clear();
                 d.bump_dock_revision();
                 d.layout_edit(d_hwnd);
@@ -1119,7 +1131,14 @@ impl App {
         loaded.position = self.dock.position;
         loaded.size = self.dock.size;
         let floating_changed = loaded.floating != self.dock.floating;
-        let old_pinned: HashMap<String, (String, Option<String>, Option<String>)> = self
+        type ItemSyncMeta = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let old_pinned: HashMap<String, ItemSyncMeta> = self
             .dock
             .items
             .iter()
@@ -1127,33 +1146,35 @@ impl App {
             .map(|i| {
                 (
                     i.id.clone(),
-                    (i.name.clone(), i.icon.clone(), i.icon_source.clone()),
+                    (
+                        i.name.clone(),
+                        i.icon.clone(),
+                        i.icon_source.clone(),
+                        i.icon_empty.clone(),
+                        i.icon_full.clone(),
+                    ),
                 )
             })
             .collect();
-        let new_pinned: HashMap<String, (String, Option<String>, Option<String>)> = loaded
+        let new_pinned: HashMap<String, ItemSyncMeta> = loaded
             .items
             .iter()
             .map(|i| {
                 (
                     i.id.clone(),
-                    (i.name.clone(), i.icon.clone(), i.icon_source.clone()),
+                    (
+                        i.name.clone(),
+                        i.icon.clone(),
+                        i.icon_source.clone(),
+                        i.icon_empty.clone(),
+                        i.icon_full.clone(),
+                    ),
                 )
             })
             .collect();
         for (id, meta) in &old_pinned {
             if new_pinned.get(id) != Some(meta) {
-                if let Some(Icon::Shell(handle)) = self.icons.remove(id) {
-                    if !handle.is_null() {
-                        DestroyIcon(handle);
-                    }
-                }
-                self.scaled_icons.remove(id);
-                self.icon_shadows.remove(id);
-                self.labels.remove(id);
-                self.label_shadows.remove(id);
-                self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
-                self.zoomed_labels.retain(|(item_id, _), _| item_id != id);
+                self.invalidate_item_caches(id);
             }
         }
         let catalog: Vec<Item> = self
@@ -1177,6 +1198,7 @@ impl App {
             self.desktop_watch = None;
         }
         self.dock = loaded;
+        self.prune_selection();
         if self.dock.theme == crate::accent::THEME {
             self.dock.light = crate::accent::light(self.accent_color);
         }
@@ -1275,6 +1297,7 @@ impl App {
                     self.glass.clone(),
                     self.dock.clone(),
                     self.accent_color,
+                    self.recycle_bin_full,
                     rect,
                     dst_dpi,
                     self.inspect,
@@ -1304,6 +1327,7 @@ impl App {
         glass: Rc<RefCell<Glass>>,
         dock: Dock,
         accent_color: u32,
+        recycle_bin_full: bool,
         rect: [i32; 4],
         dst_dpi: f32,
         inspect: bool,
@@ -1342,6 +1366,9 @@ impl App {
             hwnd: null_mut(),
             settings: settings::State::default(),
             popup: None,
+            multi_selected: std::collections::HashSet::new(),
+            cut_ids: std::collections::HashSet::new(),
+            cut_times: HashMap::new(),
             group_selection: None,
             clear_pressed: false,
             catalog_rx: None,
@@ -1365,6 +1392,8 @@ impl App {
             is_duplicate: true,
             primary_hwnd,
             duplicate_docks: HashMap::new(),
+            recycle_bin_full,
+            recycle_bin_watch: None,
             root: root.to_path_buf(),
             desktop_watch: None,
             dock,
@@ -1383,6 +1412,7 @@ impl App {
             labels: HashMap::new(),
             tile_cache: HashMap::new(),
             zoomed_icons: HashMap::new(),
+            zoomed_icons_2x: HashMap::new(),
             zoomed_labels: HashMap::new(),
             zoom_cache_seq: 0,
             add_tile: None,
@@ -1432,10 +1462,93 @@ impl App {
         state.borrow_mut().paint(hwnd);
         Ok(SecondaryDock { hwnd, state })
     }
-    unsafe fn open_item(&mut self, hwnd: HWND, index: usize) {
-        let Some(item) = self.dock.items.get(index) else {
-            return;
+    pub(super) fn invalidate_item_caches(&mut self, id: &str) {
+        if let Some(Icon::Shell(handle)) = self.icons.remove(id) {
+            if !handle.is_null() {
+                unsafe {
+                    DestroyIcon(handle);
+                }
+            }
+        }
+        self.scaled_icons.remove(id);
+        self.tile_cache.remove(id);
+        self.icon_shadows.remove(id);
+        self.labels.remove(id);
+        self.label_shadows.remove(id);
+        self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
+        self.zoomed_icons_2x.retain(|(item_id, _), _| item_id != id);
+        self.zoomed_labels.retain(|(item_id, _), _| item_id != id);
+    }
+    pub(super) unsafe fn apply_recycle_bin_state(&mut self, hwnd: HWND, full: bool) -> bool {
+        if self.recycle_bin_full == full {
+            return false;
+        }
+        self.recycle_bin_full = full;
+        let bin_ids: Vec<String> = self
+            .dock
+            .items
+            .iter()
+            .filter(|i| i.is_recycle_bin())
+            .map(|i| i.id.clone())
+            .collect();
+        for id in &bin_ids {
+            self.invalidate_item_caches(id);
+        }
+        if !hwnd.is_null() {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        if !self.is_duplicate {
+            for dup in self.duplicate_docks.values() {
+                if dup.hwnd.is_null() || IsWindow(dup.hwnd) == 0 {
+                    continue;
+                }
+                if let Ok(mut d) = dup.state.try_borrow_mut() {
+                    d.apply_recycle_bin_state(dup.hwnd, full);
+                }
+            }
+        }
+        true
+    }
+    pub(super) unsafe fn sync_recycle_bin_state(&mut self, hwnd: HWND) -> bool {
+        if !self.dock.items.iter().any(|i| i.is_recycle_bin()) {
+            return false;
+        }
+        let Some(full) = shell_ops::query_recycle_bin_full() else {
+            return false;
         };
+        self.apply_recycle_bin_state(hwnd, full)
+    }
+    pub(super) fn prune_selection(&mut self) {
+        let valid: std::collections::HashSet<&str> =
+            self.dock.items.iter().map(|i| i.id.as_str()).collect();
+        self.multi_selected.retain(|id| valid.contains(id.as_str()));
+        self.cut_ids.retain(|id| valid.contains(id.as_str()));
+        self.cut_times.retain(|id, _| self.cut_ids.contains(id));
+    }
+    fn clear_multi_selection(&mut self, hwnd: HWND) {
+        if !self.multi_selected.is_empty() {
+            self.multi_selected.clear();
+            unsafe {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+    unsafe fn ordered_multi_selected(&self, hwnd: HWND) -> Vec<String> {
+        let (visible, _) = self.cached_visible_and_layout(hwnd);
+        visible
+            .iter()
+            .filter_map(|&idx| {
+                let id = &self.dock.items[idx].id;
+                self.multi_selected.contains(id).then(|| id.clone())
+            })
+            .collect()
+    }
+    unsafe fn open_item_quiet(
+        &self,
+        hwnd: HWND,
+        index: usize,
+    ) -> Option<(String, Result<(), isize>)> {
+        let item = self.dock.items.get(index)?;
         let target = launch_target(item);
         let parameters = item.args.as_ref().map(wide);
         let cwd = item.cwd.as_ref().map(wide);
@@ -1449,10 +1562,64 @@ impl App {
             cwd.as_ref().map_or(null(), |s| s.as_ptr()),
             SW_SHOWNORMAL,
         ) as isize;
-        self.status = if result <= 32 {
-            format!("Could not open {} (Windows error {result})", item.name)
+        Some((
+            item.name.clone(),
+            if result <= 32 { Err(result) } else { Ok(()) },
+        ))
+    }
+    unsafe fn open_item(&mut self, hwnd: HWND, index: usize) {
+        let Some((name, result)) = self.open_item_quiet(hwnd, index) else {
+            return;
+        };
+        self.status = match result {
+            Ok(()) => format!("Opened {name}"),
+            Err(code) => format!("Could not open {name} (Windows error {code})"),
+        };
+        self.status_ticks = 0;
+        self.arm_motion(hwnd);
+        InvalidateRect(hwnd, null(), 0);
+    }
+    pub(super) unsafe fn open_many(&mut self, hwnd: HWND, ids: &[String]) {
+        let now = self.now();
+        let mut succeeded = 0usize;
+        let mut failed = 0usize;
+        let mut first_ok_name: Option<String> = None;
+        let mut first_err: Option<(String, isize)> = None;
+        for id in ids {
+            let Some(index) = self.dock.items.iter().position(|i| i.id == *id) else {
+                continue;
+            };
+            self.motion.launch(id.clone(), now);
+            if let Some((name, res)) = self.open_item_quiet(hwnd, index) {
+                match res {
+                    Ok(()) => {
+                        succeeded += 1;
+                        if first_ok_name.is_none() {
+                            first_ok_name = Some(name);
+                        }
+                    }
+                    Err(code) => {
+                        failed += 1;
+                        if first_err.is_none() {
+                            first_err = Some((name, code));
+                        }
+                    }
+                }
+            }
+        }
+        if succeeded + failed == 0 {
+            return;
+        }
+        self.motion.launch_finished(now);
+        self.status = if failed == 0 && succeeded == 1 {
+            format!("Opened {}", first_ok_name.unwrap_or_default())
+        } else if failed == 0 {
+            format!("Opened {succeeded} items")
+        } else if succeeded == 0 && failed == 1 {
+            let (name, code) = first_err.unwrap();
+            format!("Could not open {name} (Windows error {code})")
         } else {
-            format!("Opened {}", item.name)
+            format!("Opened {succeeded} item(s); {failed} failed")
         };
         self.status_ticks = 0;
         self.arm_motion(hwnd);
@@ -1576,27 +1743,57 @@ impl App {
             self.toggle_package(id);
         }
     }
-    unsafe fn context_menu(&mut self, hwnd: HWND, x: i32, y: i32, item: Option<usize>) {
+    unsafe fn open_context_menu_for_hit(
+        &mut self,
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        item: Option<usize>,
+        ctrl_held: bool,
+    ) {
         let Some(index) = item else {
             self.close_popup(hwnd);
             return;
         };
         let mut point = POINT { x, y };
         ScreenToClient(hwnd, &mut point);
-        if let Some(item) = self.dock.items.get(index) {
-            self.open_popup(
-                hwnd,
-                popup::Kind::Item(item.id.clone()),
-                [point.x as f32 / self.dpi, point.y as f32 / self.dpi],
-            );
-        } else {
+        let Some(id) = self.dock.items.get(index).map(|i| i.id.clone()) else {
             self.close_popup(hwnd);
-        }
+            return;
+        };
+        let target_ids = if self.multi_selected.contains(&id) {
+            let ordered = self.ordered_multi_selected(hwnd);
+            if ordered.is_empty() {
+                vec![id]
+            } else {
+                ordered
+            }
+        } else if ctrl_held && !self.multi_selected.is_empty() {
+            self.multi_selected.insert(id.clone());
+            let ordered = self.ordered_multi_selected(hwnd);
+            if ordered.is_empty() {
+                vec![id]
+            } else {
+                ordered
+            }
+        } else {
+            self.multi_selected.clear();
+            vec![id]
+        };
+        self.open_popup(
+            hwnd,
+            popup::Kind::Items(target_ids),
+            [point.x as f32 / self.dpi, point.y as f32 / self.dpi],
+        );
+    }
+    unsafe fn context_menu(&mut self, hwnd: HWND, x: i32, y: i32, item: Option<usize>) {
+        self.open_context_menu_for_hit(hwnd, x, y, item, false);
     }
     unsafe fn context_command(&mut self, hwnd: HWND, result: u32, item: Option<usize>) {
         match result as u32 {
             CMD_ADD => self.add_anything(hwnd),
             CMD_PC | CMD_BIN => {
+                let is_bin = result as u32 == CMD_BIN;
                 let (target, name) = if result as u32 == CMD_PC {
                     ("shell:MyComputerFolder", "This PC")
                 } else {
@@ -1607,6 +1804,9 @@ impl App {
                     i.name = name.into();
                     i.kind = "shell".into();
                     self.dock.apply_sort();
+                }
+                if is_bin {
+                    self.sync_recycle_bin_state(hwnd);
                 }
                 self.save();
             }
@@ -1625,9 +1825,16 @@ impl App {
             }
             CMD_REMOVE => {
                 if let Some(index) = item {
-                    self.dock.items.remove(index);
-                    self.selected = 0;
-                    self.save();
+                    if let Some(id) = self.dock.items.get(index).map(|i| i.id.clone()) {
+                        let set: std::collections::HashSet<String> =
+                            [id.clone()].into_iter().collect();
+                        if self.dock.remove_selection(&set) > 0 {
+                            self.invalidate_item_caches(&id);
+                            self.prune_selection();
+                            self.selected = 0;
+                            self.save();
+                        }
+                    }
                 }
             }
             CMD_LEFT => {
@@ -1650,18 +1857,10 @@ impl App {
             }
             CMD_REVEAL => {
                 if let Some(index) = item {
-                    let i = &self.dock.items[index];
-                    if std::path::Path::new(&i.target).exists() {
-                        ShellExecuteW(
-                            hwnd,
-                            wide("open").as_ptr(),
-                            wide("explorer.exe").as_ptr(),
-                            wide(format!("/select,\"{}\"", i.target)).as_ptr(),
-                            null(),
-                            SW_SHOWNORMAL,
-                        );
-                    } else {
-                        self.status = "This item has no local file to reveal".into();
+                    if let Some(i) = self.dock.items.get(index) {
+                        if shell_ops::reveal_item_location(hwnd, &i.target).is_err() {
+                            self.status = "This item has no local file to reveal".into();
+                        }
                     }
                 }
             }
@@ -1683,6 +1882,13 @@ impl App {
         }
         if key == 0x1b && self.tile_drag.is_some() {
             self.cancel_pointer(hwnd);
+            return;
+        }
+        if key == 0x1b && !self.multi_selected.is_empty() {
+            self.multi_selected.clear();
+            self.keyboard_selection = false;
+            self.arm_motion(hwnd);
+            InvalidateRect(hwnd, null(), 0);
             return;
         }
         self.keyboard_selection = true;
@@ -2789,6 +2995,10 @@ unsafe extern "system" fn search_proc(
         let pointer = GetWindowLongPtrW(parent as HWND, GWLP_USERDATA) as *const RefCell<App>;
         if !pointer.is_null() {
             if let Ok(mut app) = (*pointer).try_borrow_mut() {
+                if message == WM_LBUTTONDOWN && (wparam & 0x0008) == 0 && !app.multi_selected.is_empty() {
+                    app.multi_selected.clear();
+                    InvalidateRect(parent as HWND, null(), 0);
+                }
                 if app.popup.is_some() {
                     let (x, y) = xy(lparam);
                     let mut pt = POINT { x, y };
@@ -2945,6 +3155,7 @@ unsafe fn sync_display_change(hwnd: HWND, pointer: *const RefCell<App>) {
             app.scaled_icons.clear();
             app.icon_shadows.clear();
             app.zoomed_icons.clear();
+            app.zoomed_icons_2x.clear();
             app.zoomed_labels.clear();
             app.background_key.clear();
             app.bump_dock_revision();
@@ -3020,7 +3231,13 @@ unsafe extern "system" fn wndproc(
     if pointer.is_null() {
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
+    if message == RECYCLE_BIN_NOTIFY {
+        shell_ops::RecycleBinWatch::acknowledge(wparam, lparam);
+    }
     let Ok(mut app) = (*pointer).try_borrow_mut() else {
+        if message == RECYCLE_BIN_NOTIFY {
+            return 0;
+        }
         return DefWindowProcW(hwnd, message, wparam, lparam);
     };
     match message {
@@ -3035,6 +3252,11 @@ unsafe extern "system" fn wndproc(
                 app.display_sig = crate::geometry::display_topology_signature();
                 app.display_watcher = create_display_watcher(hwnd);
                 app.dpi = crate::geometry::window_dpi(hwnd);
+                if !app.smoke {
+                    app.recycle_bin_full = shell_ops::query_recycle_bin_full().unwrap_or(false);
+                    app.recycle_bin_watch =
+                        shell_ops::RecycleBinWatch::register(hwnd, RECYCLE_BIN_NOTIFY);
+                }
                 if std::env::args().any(|a| a == "--smoke-test") {
                     app.glass.borrow_mut().refresh();
                 } else {
@@ -3274,8 +3496,8 @@ unsafe extern "system" fn wndproc(
         WM_ERASEBKGND => 1,
         WM_CTLCOLOREDIT => {
             if let Some(popup) = app.popup.as_ref().filter(|p| p.edit == lparam as HWND) {
-                SetTextColor(wparam as HDC, rgb(232, 230, 240));
-                SetBkColor(wparam as HDC, rgb(28, 27, 39));
+                SetTextColor(wparam as HDC, rgb(241, 242, 248));
+                SetBkColor(wparam as HDC, rgb(30, 32, 36));
                 return popup.brush as isize;
             }
             SetTextColor(wparam as HDC, app.search_ink);
@@ -3563,6 +3785,7 @@ unsafe extern "system" fn wndproc(
             let mut text = vec![0u16; len + 1];
             GetWindowTextW(app.edit, text.as_mut_ptr(), text.len() as i32);
             app.query = String::from_utf16_lossy(&text[..len]).trim().to_owned();
+            app.multi_selected.clear();
             app.bump_dock_revision();
             app.layout_edit(hwnd);
             app.selected = 0;
@@ -3587,6 +3810,7 @@ unsafe extern "system" fn wndproc(
             let y = (y as f32 / app.dpi) as i32;
             let (width, _) = app.dimensions(hwnd);
             let p = [x as f32, y as f32];
+            let ctrl_held = (wparam & 0x0008) != 0;
             if app.popup_down(hwnd, p) {
                 return 0;
             }
@@ -3619,6 +3843,9 @@ unsafe extern "system" fn wndproc(
                 return 0;
             }
             if let Some(button) = app.toolbar_hit(width, p) {
+                if !ctrl_held {
+                    app.clear_multi_selection(hwnd);
+                }
                 SetFocus(hwnd);
                 app.toolbar_pressed = Some(button);
                 let count = app.toolbar_count();
@@ -3627,9 +3854,13 @@ unsafe extern "system" fn wndproc(
                 app.arm_motion(hwnd);
                 SetCapture(hwnd);
             } else if app.search_visible() && (14..60).contains(&y) {
+                if !ctrl_held {
+                    app.clear_multi_selection(hwnd);
+                }
                 SetFocus(app.edit);
             } else if let Some(pos) = app.hit(hwnd, x, y) {
                 if pos == app.cached_visible_and_layout(hwnd).0.len() {
+                    app.clear_multi_selection(hwnd);
                     SetFocus(hwnd);
                     app.add_pressed = true;
                     let now = app.now();
@@ -3638,7 +3869,9 @@ unsafe extern "system" fn wndproc(
                     SetCapture(hwnd);
                     return 0;
                 }
-                app.pointer_down(hwnd, pos, [x as f32, y as f32]);
+                app.pointer_down(hwnd, pos, [x as f32, y as f32], ctrl_held);
+            } else if !ctrl_held {
+                app.clear_multi_selection(hwnd);
             }
             0
         }
@@ -3759,28 +3992,58 @@ unsafe extern "system" fn wndproc(
             let item = app
                 .hit(hwnd, client_p[0] as i32, client_p[1] as i32)
                 .and_then(|pos| app.cached_visible_and_layout(hwnd).0.get(pos).copied());
+            let ctrl_held = (wparam & 0x0008) != 0 || GetKeyState(VK_CONTROL as i32) < 0;
             let mut screen = POINT { x, y };
             ClientToScreen(hwnd, &mut screen);
-            app.context_menu(hwnd, screen.x, screen.y, item);
+            app.open_context_menu_for_hit(hwnd, screen.x, screen.y, item, ctrl_held);
             0
         }
         WM_CONTEXTMENU => {
             if app.group_selection.is_some() {
                 return 0;
             }
-            let (mut x, mut y) = xy(lparam);
-            let item = if x == -1 && y == -1 {
+            let (x, y) = xy(lparam);
+            if x == -1 && y == -1 {
+                if !app.multi_selected.is_empty() {
+                    let ids = app.ordered_multi_selected(hwnd);
+                    if !ids.is_empty() {
+                        let first_id = &ids[0];
+                        let (visible, layout) = app.cached_visible_and_layout(hwnd);
+                        let columns = app.columns(hwnd);
+                        let cell = (app.dimensions(hwnd).0 - 26) / columns as i32;
+                        let anchor = visible
+                            .iter()
+                            .position(|&idx| app.dock.items[idx].id == *first_id)
+                            .map(|pos| {
+                                let (col, sr) = layout
+                                    .cells
+                                    .get(pos)
+                                    .copied()
+                                    .unwrap_or((pos % columns, pos / columns));
+                                [
+                                    (16 + col as i32 * cell + cell / 2) as f32,
+                                    ((app.grid_top() + sr as i32 * app.row_height()) as f32
+                                        - app.scroll.value(app.now())
+                                        + 24.)
+                                        .max(24.),
+                                ]
+                            })
+                            .unwrap_or([36., 150.]);
+                        app.open_popup(hwnd, popup::Kind::Items(ids), anchor);
+                        return 0;
+                    }
+                }
                 let mut point = POINT {
                     x: app.px(36),
                     y: app.px(150),
                 };
                 ClientToScreen(hwnd, &mut point);
-                x = point.x;
-                y = point.y;
-                app.cached_visible_and_layout(hwnd)
+                let item = app
+                    .cached_visible_and_layout(hwnd)
                     .0
                     .get(app.selected)
-                    .copied()
+                    .copied();
+                app.context_menu(hwnd, point.x, point.y, item);
             } else {
                 let mut point = POINT { x, y };
                 ScreenToClient(hwnd, &mut point);
@@ -3788,10 +4051,12 @@ unsafe extern "system" fn wndproc(
                 if app.popup.as_ref().is_some_and(|p| p.inside(client_p)) {
                     return 0;
                 }
-                app.hit(hwnd, client_p[0] as i32, client_p[1] as i32)
-                    .and_then(|pos| app.cached_visible_and_layout(hwnd).0.get(pos).copied())
-            };
-            app.context_menu(hwnd, x, y, item);
+                let item = app
+                    .hit(hwnd, client_p[0] as i32, client_p[1] as i32)
+                    .and_then(|pos| app.cached_visible_and_layout(hwnd).0.get(pos).copied());
+                let ctrl_held = GetKeyState(VK_CONTROL as i32) < 0;
+                app.open_context_menu_for_hit(hwnd, x, y, item, ctrl_held);
+            }
             0
         }
         WM_DROPFILES => {
@@ -3911,6 +4176,9 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_TIMER if wparam == PIN_TIMER => {
+            if !app.is_duplicate {
+                app.sync_recycle_bin_state(hwnd);
+            }
             app.sync_desktop_items(hwnd);
             let (update_actions, has_update, updating) = if let Some(host) = &mut app.general {
                 (host.poll_update(), host.has_update(), host.is_updating())
@@ -3951,6 +4219,7 @@ unsafe extern "system" fn wndproc(
                 app.dock.items.extend(items.into_iter().filter(|i| {
                     names.insert(i.name.to_lowercase()) && targets.insert(i.target.to_lowercase())
                 }));
+                app.prune_selection();
                 app.bump_dock_revision();
                 if !app.query.is_empty() {
                     app.arm_motion(hwnd);
@@ -4022,6 +4291,23 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_TIMER if wparam == CUT_FADE_TIMER => {
+            let now = app.now();
+            let rem_ms = app
+                .cut_times
+                .iter()
+                .filter(|(id, _)| app.cut_ids.contains(id.as_str()))
+                .map(|(_, &start)| start + CUT_HOLD_MS - now)
+                .fold(f64::INFINITY, f64::min);
+            if rem_ms.is_finite() && rem_ms > 0.0 {
+                SetTimer(hwnd, CUT_FADE_TIMER, (rem_ms.ceil() as u32).max(1), None);
+            } else {
+                KillTimer(hwnd, CUT_FADE_TIMER);
+                app.arm_motion(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_TIMER if wparam == SMOKE_TIMER => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             0
@@ -4084,12 +4370,13 @@ unsafe extern "system" fn wndproc(
         }
         WM_DESTROY => {
             if app.is_duplicate {
-                for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER] {
+                for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER, CUT_FADE_TIMER] {
                     KillTimer(hwnd, id);
                 }
                 return 0;
             }
             crate::multi_monitor::unregister_widget(hwnd);
+            app.recycle_bin_watch.take();
             if !app.display_watcher.is_null() && IsWindow(app.display_watcher) != 0 {
                 DestroyWindow(app.display_watcher);
                 app.display_watcher = null_mut();
@@ -4105,7 +4392,7 @@ unsafe extern "system" fn wndproc(
             KillTimer(hwnd, UPDATE_PROGRESS_TIMER);
             KillTimer(hwnd, TRAY_RETRY_TIMER);
             KillTimer(hwnd, WALLPAPER_DEBOUNCE_TIMER);
-            for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER] {
+            for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER, CUT_FADE_TIMER] {
                 KillTimer(hwnd, id);
             }
             request_quit();
@@ -4159,6 +4446,10 @@ unsafe extern "system" fn wndproc(
                 };
                 app.open_settings_on(hwnd, anchor);
             }
+            0
+        }
+        RECYCLE_BIN_NOTIFY => {
+            app.sync_recycle_bin_state(hwnd);
             0
         }
         _ => {
@@ -4382,6 +4673,9 @@ pub fn run() -> Result<(), String> {
             hwnd: null_mut(),
             settings: settings::State::default(),
             popup: None,
+            multi_selected: std::collections::HashSet::new(),
+            cut_ids: std::collections::HashSet::new(),
+            cut_times: HashMap::new(),
             group_selection: None,
             clear_pressed: false,
             catalog_rx: Some(crate::catalog::start()),
@@ -4405,6 +4699,8 @@ pub fn run() -> Result<(), String> {
             is_duplicate: false,
             primary_hwnd: null_mut(),
             duplicate_docks: HashMap::new(),
+            recycle_bin_full: false,
+            recycle_bin_watch: None,
             root,
             desktop_watch: None,
             dock,
@@ -4423,6 +4719,7 @@ pub fn run() -> Result<(), String> {
             labels: HashMap::new(),
             tile_cache: HashMap::new(),
             zoomed_icons: HashMap::new(),
+            zoomed_icons_2x: HashMap::new(),
             zoomed_labels: HashMap::new(),
             zoom_cache_seq: 0,
             add_tile: None,

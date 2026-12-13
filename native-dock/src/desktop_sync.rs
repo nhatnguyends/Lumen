@@ -93,14 +93,24 @@ impl Watch {
 fn reconcile(dock: &mut Dock, mut paths: Vec<PathBuf>) -> bool {
     paths.sort_by_key(|p| p.to_string_lossy().to_lowercase());
     let before = serde_json::to_string(&dock.items).unwrap_or_default();
+    let before_hidden = dock.hidden_desktop_targets.clone();
     let keys: std::collections::HashSet<_> = paths
         .iter()
         .map(|p| p.to_string_lossy().to_lowercase())
         .collect();
+    dock.hidden_desktop_targets
+        .retain(|t| keys.contains(&t.to_lowercase()));
     dock.items
         .retain(|i| !i.id.starts_with("desktop-sync:") || keys.contains(&i.target.to_lowercase()));
     for path in paths {
         let target = path.to_string_lossy().into_owned();
+        if dock
+            .hidden_desktop_targets
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&target))
+        {
+            continue;
+        }
         let id = format!("desktop-sync:{}", target.to_lowercase());
         if dock
             .items
@@ -119,6 +129,7 @@ fn reconcile(dock: &mut Dock, mut paths: Vec<PathBuf>) -> bool {
         }
     }
     before != serde_json::to_string(&dock.items).unwrap_or_default()
+        || before_hidden != dock.hidden_desktop_targets
 }
 #[cfg(test)]
 mod tests {
@@ -189,5 +200,38 @@ mod tests {
         assert!(!dock.items.iter().any(|i| i.target == "desktop.txt"));
         reconcile(&mut dock, vec![]);
         assert_eq!(dock.items.len(), 1);
+    }
+    #[test]
+    fn hidden_desktop_targets_stay_excluded_until_absent_from_desktop() {
+        let mut dock = Dock::default();
+        assert!(reconcile(
+            &mut dock,
+            vec!["C:\\Desktop\\Keep.txt".into(), "C:\\Desktop\\Skip.txt".into()]
+        ));
+        assert_eq!(dock.items.len(), 2);
+
+        let skip_id = dock.items[1].id.clone();
+        assert_eq!(dock.remove_selection(&[skip_id].into_iter().collect()), 1);
+        assert_eq!(dock.items.len(), 1);
+        assert_eq!(dock.hidden_desktop_targets, vec!["C:\\Desktop\\Skip.txt"]);
+
+        // Still on Desktop (even with different casing) -> remains hidden and returns false.
+        assert!(!reconcile(
+            &mut dock,
+            vec!["C:\\Desktop\\Keep.txt".into(), "c:\\desktop\\skip.txt".into()]
+        ));
+        assert_eq!(dock.items.len(), 1);
+        assert_eq!(dock.hidden_desktop_targets.len(), 1);
+
+        // Once removed from Desktop, reconcile prunes hidden_desktop_targets and returns true.
+        assert!(reconcile(&mut dock, vec!["C:\\Desktop\\Keep.txt".into()]));
+        assert!(dock.hidden_desktop_targets.is_empty());
+
+        // If recreated later on Desktop, it is synced again.
+        assert!(reconcile(
+            &mut dock,
+            vec!["C:\\Desktop\\Keep.txt".into(), "C:\\Desktop\\Skip.txt".into()]
+        ));
+        assert_eq!(dock.items.len(), 2);
     }
 }

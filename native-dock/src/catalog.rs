@@ -73,6 +73,8 @@ fn entry(name: String, target: String) -> Item {
             format!("shell:AppsFolder\\{target}")
         }),
         icon: None,
+        icon_empty: None,
+        icon_full: None,
         group: None,
         catalog: true,
     }

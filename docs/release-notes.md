@@ -1,8 +1,7 @@
-Lumen 0.2.3 hardens YouTube Music playback against ~1-minute player errors, adds forensic diagnostics, and introduces a zero-debugger Compatibility mode:
+Lumen 0.2.4 expands App Dock desktop/shell integration and updates project documentation:
 
-- **Clean CDP Session & Native Close Prompt Handling**: Removed injected `Page.addScriptToEvaluateOnNewDocument` scripts (eliminating JS prototype tampering) and handled `beforeunload` close dialogs natively via `Page.javascriptDialogOpening` / `Page.handleJavaScriptDialog`, added `Referrer-Policy: no-referrer` on the bootstrap server, and throttled `Network.getCookies` checks.
-- **Compatibility Mode (No-CDP / SMTC) & Auto-Fallback**: Added a **Compatibility mode (No-CDP / SMTC)** toggle in Music Settings and automatic fallback on mid-playback YouTube errors (~1:00) that opens YouTube Music cleanly in the user's normal browser profile without debugger attachment and switches controls/metadata to Windows SMTC.
-- **Visible Error Detection & Forensic Diagnostics**: Fixed multi-element visible error detection (`findVisibleError`) so hidden DOM nodes cannot mask active player errors, and logged sanitized player debug telemetry (`diag`) to `logs/lumen.log` when playback errors occur.
+- **App Dock Shell Actions & Multi-Selection**: Added native Windows Shell Cut/Copy/Delete (Recycle Bin), Reveal in Explorer, Item Properties, multi-selection group/ungroup/remove, Recycle Bin empty/full custom icon support, and persistent exclusion for hidden Desktop-synced items.
+- **README & Documentation Refresh**: Updated `README.md` with recent Music, Sticky Notes, App Dock, and 120Hz frame-recovery capabilities while preserving the project screenshots.
 
 Optional Python entry points remain available:
 
@@ -14,7 +13,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.3-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.4-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

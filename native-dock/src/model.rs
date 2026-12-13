@@ -20,10 +20,70 @@ pub struct Item {
     pub icon_source: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_empty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_full: Option<String>,
     #[serde(default)]
     pub group: Option<String>,
     #[serde(skip)]
     pub catalog: bool,
+}
+impl Item {
+    pub fn is_recycle_bin(&self) -> bool {
+        self.target.eq_ignore_ascii_case("shell:RecycleBinFolder")
+    }
+    pub fn has_custom_empty_icon(&self) -> bool {
+        if !self.is_recycle_bin() {
+            return false;
+        }
+        self.icon_empty
+            .as_deref()
+            .is_some_and(|n| n.starts_with("native-custom-"))
+            || (self.icon_empty.is_none()
+                && self.icon_full.is_none()
+                && self
+                    .icon
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("native-custom-")))
+    }
+    pub fn has_custom_full_icon(&self) -> bool {
+        if !self.is_recycle_bin() {
+            return false;
+        }
+        self.icon_full
+            .as_deref()
+            .is_some_and(|n| n.starts_with("native-custom-"))
+            || (self.icon_empty.is_none()
+                && self.icon_full.is_none()
+                && self
+                    .icon
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("native-custom-")))
+    }
+    pub fn has_custom_icon(&self) -> bool {
+        self.icon
+            .as_deref()
+            .is_some_and(|n| n.starts_with("native-custom-"))
+            || (self.is_recycle_bin()
+                && (self.has_custom_empty_icon() || self.has_custom_full_icon()))
+    }
+    pub fn resolved_custom_icon(&self, recycle_bin_full: bool) -> Option<&str> {
+        if self.is_recycle_bin() {
+            let state_icon = if recycle_bin_full {
+                self.icon_full.as_deref()
+            } else {
+                self.icon_empty.as_deref()
+            };
+            if let Some(name) = state_icon {
+                return Some(name);
+            }
+            if self.icon_empty.is_some() || self.icon_full.is_some() {
+                return None;
+            }
+        }
+        self.icon.as_deref()
+    }
 }
 fn pinned_items<S: serde::Serializer>(items: &[Item], serializer: S) -> Result<S::Ok, S::Error> {
     items
@@ -80,6 +140,8 @@ pub struct Dock {
     pub sort_order: SortOrder,
     #[serde(default = "default_pinned_widgets")]
     pub pinned_widgets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_desktop_targets: Vec<String>,
 }
 fn default_pinned_widgets() -> Vec<String> {
     vec!["calendar".into(), "notes".into(), "music".into()]
@@ -107,6 +169,7 @@ impl Default for Dock {
             sort_by: SortBy::Manual,
             sort_order: SortOrder::Ascending,
             pinned_widgets: default_pinned_widgets(),
+            hidden_desktop_targets: vec![],
         }
     }
 }
@@ -116,6 +179,48 @@ impl Dock {
             item.group = None;
         }
         self.clean_groups();
+    }
+    pub fn ungroup_selection(&mut self, ids: &std::collections::HashSet<String>) -> bool {
+        if ids.is_empty()
+            || !self
+                .items
+                .iter()
+                .any(|i| !i.catalog && ids.contains(&i.id) && i.group.is_some())
+        {
+            return false;
+        }
+        for item in &mut self.items {
+            if !item.catalog && ids.contains(&item.id) {
+                item.group = None;
+            }
+        }
+        self.clean_groups();
+        true
+    }
+    pub fn remove_selection(&mut self, ids: &std::collections::HashSet<String>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for item in &self.items {
+            if !item.catalog && ids.contains(&item.id) {
+                if item.id.starts_with("desktop-sync:")
+                    && !self
+                        .hidden_desktop_targets
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&item.target))
+                {
+                    self.hidden_desktop_targets.push(item.target.clone());
+                }
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.items
+                .retain(|item| item.catalog || !ids.contains(&item.id));
+            self.clean_groups();
+        }
+        removed
     }
     fn clean_groups(&mut self) {
         let mut counts = std::collections::HashMap::new();
@@ -297,6 +402,8 @@ impl Dock {
         Ok(dock)
     }
     pub fn add(&mut self, target: &str) -> bool {
+        self.hidden_desktop_targets
+            .retain(|t| !t.eq_ignore_ascii_case(target));
         if let Some(item) = self.items.iter_mut().find(|i| {
             i.target.eq_ignore_ascii_case(target) && i.args.as_deref().unwrap_or("").is_empty()
         }) {
@@ -331,6 +438,8 @@ impl Dock {
             cwd: None,
             icon_source: Some(target.into()),
             icon: None,
+            icon_empty: None,
+            icon_full: None,
             group: None,
             catalog: false,
         });
@@ -1104,6 +1213,232 @@ mod tests {
         assert!(drag_dock.commit_drag(&swapped, &ids[1], None));
         assert_eq!(drag_dock.sort_by, SortBy::Manual);
         assert_eq!(drag_dock.items[0].name, "Alpha");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn ungroup_selection_clears_selected_groups_and_dissolves_singletons() {
+        let mut dock = Dock::default();
+        for name in ["A", "B", "C", "D", "E"] {
+            dock.add(&format!("C:\\Apps\\{name}.exe"));
+        }
+        let ids: Vec<_> = dock.items.iter().map(|i| i.id.clone()).collect();
+        // Group g1: A, B (2 members -> removing A dissolves B)
+        dock.items[0].group = Some("g1".into());
+        dock.items[1].group = Some("g1".into());
+        // Group g2: C, D, E (3 members -> removing C leaves D, E grouped)
+        dock.items[2].group = Some("g2".into());
+        dock.items[3].group = Some("g2".into());
+        dock.items[4].group = Some("g2".into());
+
+        // Empty or ungrouped/catalog-only returns false.
+        assert!(!dock.ungroup_selection(&std::collections::HashSet::new()));
+        assert!(!dock.ungroup_selection(&["missing".into()].into_iter().collect()));
+        dock.items[0].catalog = true;
+        assert!(!dock.ungroup_selection(&[ids[0].clone()].into_iter().collect()));
+        dock.items[0].catalog = false;
+
+        let target_ids: std::collections::HashSet<String> =
+            [ids[0].clone(), ids[2].clone()].into_iter().collect();
+        assert!(dock.ungroup_selection(&target_ids));
+        assert!(dock.items[0].group.is_none());
+        assert!(dock.items[1].group.is_none()); // singleton dissolved by clean_groups()
+        assert!(dock.items[2].group.is_none());
+        assert_eq!(dock.items[3].group.as_deref(), Some("g2"));
+        assert_eq!(dock.items[4].group.as_deref(), Some("g2"));
+    }
+    #[test]
+    fn remove_selection_persists_desktop_exclusions_cleans_groups_and_unhides_on_add() {
+        let mut dock = Dock::default();
+        dock.add("C:\\Users\\Me\\Desktop\\Note.txt");
+        dock.items[0].id = "desktop-sync:c:\\users\\me\\desktop\\note.txt".into();
+        dock.add("C:\\Apps\\Pinned1.exe");
+        dock.add("C:\\Apps\\Pinned2.exe");
+        dock.add("C:\\Apps\\Catalog.exe");
+        dock.items[3].catalog = true;
+
+        dock.items[0].group = Some("grp".into());
+        dock.items[1].group = Some("grp".into());
+
+        let ids: Vec<_> = dock.items.iter().map(|i| i.id.clone()).collect();
+        let to_remove: std::collections::HashSet<String> =
+            [ids[0].clone(), ids[3].clone(), "missing".into()]
+                .into_iter()
+                .collect();
+        // Only the non-catalog desktop-sync item should be removed.
+        assert_eq!(dock.remove_selection(&to_remove), 1);
+        assert_eq!(dock.items.len(), 3);
+        assert_eq!(
+            dock.hidden_desktop_targets,
+            vec!["C:\\Users\\Me\\Desktop\\Note.txt"]
+        );
+        // Singleton group left on Pinned1.exe must be dissolved by clean_groups().
+        assert!(dock.items[0].group.is_none());
+        // Catalog item must not be removed by remove_selection.
+        assert!(dock.items.iter().any(|i| i.id == ids[3] && i.catalog));
+
+        // Manually re-adding with different casing unhides the target.
+        assert!(dock.add("c:\\users\\me\\desktop\\note.txt"));
+        assert!(dock.hidden_desktop_targets.is_empty());
+
+        // Removing again with case-variant duplicate target deduplicates.
+        dock.items.last_mut().unwrap().id = "desktop-sync:c:\\users\\me\\desktop\\note.txt".into();
+        let last_id = dock.items.last().unwrap().id.clone();
+        assert_eq!(
+            dock.remove_selection(&[last_id].into_iter().collect()),
+            1
+        );
+        assert_eq!(dock.hidden_desktop_targets.len(), 1);
+
+        // Serialization omits hidden_desktop_targets when empty and preserves when non-empty.
+        let json = serde_json::to_string(&dock).unwrap();
+        assert!(json.contains("hiddenDesktopTargets"));
+        let mut empty_dock = Dock::default();
+        assert!(!serde_json::to_string(&empty_dock)
+            .unwrap()
+            .contains("hiddenDesktopTargets"));
+        let parsed: Dock = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed.hidden_desktop_targets,
+            vec!["c:\\users\\me\\desktop\\note.txt"]
+        );
+        empty_dock.hidden_desktop_targets.clear();
+    }
+    #[test]
+    fn recycle_bin_custom_icons_serialize_backward_compatibly_and_resolve_by_state() {
+        let root = temp();
+        let legacy_json = br#"{
+            "version": 1,
+            "items": [
+                {
+                    "id": "bin-1",
+                    "name": "Recycle Bin",
+                    "target": "SHELL:RECYCLEBINFOLDER",
+                    "kind": "shell",
+                    "icon": "native-custom-legacy.png"
+                },
+                {
+                    "id": "app-1",
+                    "name": "Editor",
+                    "target": "C:\\Apps\\Editor.exe",
+                    "kind": "app",
+                    "icon": "native-custom-app.png"
+                }
+            ]
+        }"#;
+        fs::write(root.join("config/native-dock.json"), legacy_json).unwrap();
+        let dock = Dock::load(&root).unwrap();
+        assert_eq!(dock.items.len(), 2);
+        let mut bin = dock.items[0].clone();
+        let app = dock.items[1].clone();
+
+        // Backward compatibility: omitted iconEmpty/iconFull deserialize to None and re-serialize without them.
+        assert!(bin.icon_empty.is_none());
+        assert!(bin.icon_full.is_none());
+        let serialized_legacy = serde_json::to_string(&bin).unwrap();
+        assert!(!serialized_legacy.contains("iconEmpty"));
+        assert!(!serialized_legacy.contains("iconFull"));
+
+        // is_recycle_bin is case-insensitive and false for regular items.
+        assert!(bin.is_recycle_bin());
+        assert!(!app.is_recycle_bin());
+
+        // Non-Recycle-Bin item ignores dual-icon helpers and resolves its single icon in both states.
+        assert!(!app.has_custom_empty_icon());
+        assert!(!app.has_custom_full_icon());
+        assert!(app.has_custom_icon());
+        assert_eq!(app.resolved_custom_icon(false), Some("native-custom-app.png"));
+        assert_eq!(app.resolved_custom_icon(true), Some("native-custom-app.png"));
+
+        // Legacy single custom icon on Recycle Bin applies to both empty and full states.
+        assert!(bin.has_custom_empty_icon());
+        assert!(bin.has_custom_full_icon());
+        assert!(bin.has_custom_icon());
+        assert_eq!(bin.resolved_custom_icon(false), Some("native-custom-legacy.png"));
+        assert_eq!(bin.resolved_custom_icon(true), Some("native-custom-legacy.png"));
+
+        // Both empty and full custom icons set.
+        bin.icon = None;
+        bin.icon_empty = Some("native-custom-empty.png".into());
+        bin.icon_full = Some("native-custom-full.png".into());
+        assert!(bin.has_custom_empty_icon());
+        assert!(bin.has_custom_full_icon());
+        assert!(bin.has_custom_icon());
+        assert_eq!(bin.resolved_custom_icon(false), Some("native-custom-empty.png"));
+        assert_eq!(bin.resolved_custom_icon(true), Some("native-custom-full.png"));
+
+        // Roundtrip camelCase fields through Dock::save and Dock::load.
+        let mut save_dock = Dock::default();
+        save_dock.items = vec![bin.clone(), app.clone()];
+        save_dock.save(&root).unwrap();
+        let saved_text = fs::read_to_string(root.join("config/native-dock.json")).unwrap();
+        assert!(saved_text.contains("\"iconEmpty\": \"native-custom-empty.png\""));
+        assert!(saved_text.contains("\"iconFull\": \"native-custom-full.png\""));
+        let reloaded = Dock::load(&root).unwrap();
+        assert_eq!(
+            reloaded.items[0].icon_empty.as_deref(),
+            Some("native-custom-empty.png")
+        );
+        assert_eq!(
+            reloaded.items[0].icon_full.as_deref(),
+            Some("native-custom-full.png")
+        );
+
+        // Only empty custom icon set (even if stale legacy icon field is present): full falls back to None.
+        let mut only_empty = bin.clone();
+        only_empty.icon = Some("stale-hash.png".into());
+        only_empty.icon_empty = Some("native-custom-empty.png".into());
+        only_empty.icon_full = None;
+        assert!(only_empty.has_custom_empty_icon());
+        assert!(!only_empty.has_custom_full_icon());
+        assert!(only_empty.has_custom_icon());
+        assert_eq!(
+            only_empty.resolved_custom_icon(false),
+            Some("native-custom-empty.png")
+        );
+        assert_eq!(only_empty.resolved_custom_icon(true), None);
+
+        // Only full custom icon set: empty falls back to None.
+        let mut only_full = bin.clone();
+        only_full.icon = Some("stale-hash.png".into());
+        only_full.icon_empty = None;
+        only_full.icon_full = Some("native-custom-full.png".into());
+        assert!(!only_full.has_custom_empty_icon());
+        assert!(only_full.has_custom_full_icon());
+        assert!(only_full.has_custom_icon());
+        assert_eq!(only_full.resolved_custom_icon(false), None);
+        assert_eq!(
+            only_full.resolved_custom_icon(true),
+            Some("native-custom-full.png")
+        );
+
+        // Electron-imported hash fallback (non-native-custom): has_custom_* are false, resolved returns hash.
+        let mut electron_bin = bin.clone();
+        electron_bin.icon = Some("electron-hash-abc.png".into());
+        electron_bin.icon_empty = None;
+        electron_bin.icon_full = None;
+        assert!(!electron_bin.has_custom_empty_icon());
+        assert!(!electron_bin.has_custom_full_icon());
+        assert!(!electron_bin.has_custom_icon());
+        assert_eq!(
+            electron_bin.resolved_custom_icon(false),
+            Some("electron-hash-abc.png")
+        );
+        assert_eq!(
+            electron_bin.resolved_custom_icon(true),
+            Some("electron-hash-abc.png")
+        );
+
+        // Unconfigured Recycle Bin (all None).
+        let mut plain_bin = bin;
+        plain_bin.icon = None;
+        plain_bin.icon_empty = None;
+        plain_bin.icon_full = None;
+        assert!(!plain_bin.has_custom_empty_icon());
+        assert!(!plain_bin.has_custom_full_icon());
+        assert!(!plain_bin.has_custom_icon());
+        assert_eq!(plain_bin.resolved_custom_icon(false), None);
+        assert_eq!(plain_bin.resolved_custom_icon(true), None);
 
         fs::remove_dir_all(root).unwrap();
     }
