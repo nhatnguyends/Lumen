@@ -77,7 +77,6 @@ struct PopoutState {
     root: PathBuf,
     note: model::Note,
     dpi: f32,
-    initial_dpi: f32,
     font: HFONT,
     frame: Option<Buffer>,
     backdrop: Option<Buffer>,
@@ -297,7 +296,6 @@ pub(super) unsafe fn open(
         root: root.to_path_buf(),
         note,
         dpi: mon_dpi,
-        initial_dpi: mon_dpi,
         font: null_mut(),
         frame: None,
         backdrop: None,
@@ -410,7 +408,6 @@ pub(super) unsafe fn open(
         s.input_host = input_host;
         s.edit = edit;
         s.dpi = live_dpi;
-        s.initial_dpi = live_dpi;
         s.font = CreateFontW(
             -(BODY_SIZE * live_dpi).round() as i32,
             0,
@@ -445,6 +442,8 @@ pub(super) unsafe fn open(
             return Err("Cannot read floating note formatting".into());
         }
         editor::apply_edit_line_spacing(edit, live_dpi, LEADING, false);
+        let sys_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+        editor::set_edit_zoom(edit, live_dpi, sys_dpi);
         s.loading = false;
         s.layout_edit();
         s.shadow = WindowShadow::new(hwnd);
@@ -893,6 +892,102 @@ impl PopoutState {
         }
     }
 
+    unsafe fn recreate_edit_for_dpi(&mut self, new_dpi: f32) {
+        if self.input_host.is_null() {
+            return;
+        }
+        self.flush_edit();
+        let had_focus = !self.edit.is_null() && GetFocus() == self.edit;
+        let new_edit = CreateWindowExW(
+            0,
+            wide("RICHEDIT50W").as_ptr(),
+            wide("").as_ptr(),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | ES_AUTOVSCROLL as u32
+                | ES_MULTILINE as u32
+                | ES_WANTRETURN as u32,
+            0,
+            0,
+            100,
+            100,
+            self.input_host,
+            100usize as _,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if new_edit.is_null() {
+            let sys_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            editor::set_edit_zoom(self.edit, new_dpi, sys_dpi);
+            editor::apply_edit_line_spacing(self.edit, new_dpi, LEADING, true);
+            return;
+        }
+        SetWindowSubclass(new_edit, Some(popout_input_proc), 1, self.hwnd as usize);
+        let new_font = CreateFontW(
+            -(BODY_SIZE * new_dpi).round() as i32,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            ANTIALIASED_QUALITY as u32,
+            0,
+            wide("Segoe UI Variable Text").as_ptr(),
+        );
+        SendMessageW(new_edit, WM_SETFONT, new_font as usize, 1);
+        let left_margin = (2. * new_dpi).round().max(1.) as u16;
+        SendMessageW(new_edit, 0x00D3, 3, left_margin as isize);
+        SendMessageW(new_edit, WM_USER + 67, 0, rgb(36, 40, 46) as isize);
+        SendMessageW(new_edit, WM_USER + 69, 0, 1); // ENM_CHANGE
+        SendMessageW(
+            new_edit,
+            windows_sys::Win32::UI::Controls::EM_LIMITTEXT,
+            200_000,
+            0,
+        );
+        let was_loading = self.loading;
+        self.loading = true;
+        editor::set_edit_default_char_format(new_edit, BODY_SIZE, false);
+        let streamed = editor::stream_note_rtf(new_edit, &self.note);
+        if streamed {
+            editor::apply_edit_line_spacing(new_edit, new_dpi, LEADING, false);
+            let sys_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            editor::set_edit_zoom(new_edit, new_dpi, sys_dpi);
+        }
+        self.loading = was_loading;
+        if !streamed {
+            RemoveWindowSubclass(new_edit, Some(popout_input_proc), 1);
+            DestroyWindow(new_edit);
+            if !new_font.is_null() {
+                DeleteObject(new_font);
+            }
+            return;
+        }
+        let old_edit = self.edit;
+        let old_font = self.font;
+        self.edit = new_edit;
+        self.font = new_font;
+        if !old_edit.is_null() {
+            RemoveWindowSubclass(old_edit, Some(popout_input_proc), 1);
+            DestroyWindow(old_edit);
+        }
+        if !old_font.is_null() {
+            DeleteObject(old_font);
+        }
+        self.snapshot = None;
+        self.edit_bounds = [0; 4];
+        self.layout_edit();
+        if had_focus {
+            SetFocus(self.edit);
+        }
+    }
+
     unsafe fn layout_edit(&mut self) {
         if self.input_host.is_null() || self.edit.is_null() {
             return;
@@ -1279,6 +1374,14 @@ impl PopoutState {
         BeginPaint(self.hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(self.hwnd, &mut r);
+        let live_dpi = crate::geometry::window_dpi(self.hwnd);
+        if (live_dpi - self.dpi).abs() > 0.005 {
+            self.dpi = live_dpi;
+            self.backdrop_key.clear();
+            self.frame = None;
+            self.backdrop = None;
+            self.recreate_edit_for_dpi(live_dpi);
+        }
         let Some(mut frame) = self
             .frame
             .take()
@@ -1534,8 +1637,9 @@ impl PopoutState {
                 .as_ref()
                 .is_none_or(|(ink, sw, sh, _)| *ink != body_ink || *sw != tw_px || *sh != th_px)
             {
-                self.snapshot = editor::print_richedit_to_image(self.edit, tw_px, th_px, body_ink)
-                    .map(|img| (body_ink, tw_px, th_px, img));
+                self.snapshot =
+                    editor::print_richedit_to_image(self.edit, tw_px, th_px, self.dpi, body_ink)
+                        .map(|img| (body_ink, tw_px, th_px, img));
             }
             let c = Canvas::new(frame.dc, self.dpi);
             if let Some((_, _, _, image)) = &self.snapshot {
@@ -2208,12 +2312,24 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             drop(s);
             DefWindowProcW(hwnd, msg, w, l)
         }
+        WM_DISPLAYCHANGE => {
+            let live_dpi = crate::geometry::window_dpi(hwnd);
+            if (live_dpi - s.dpi).abs() > 0.005 {
+                s.dpi = live_dpi;
+                s.backdrop_key.clear();
+                s.frame = None;
+                s.backdrop = None;
+                s.recreate_edit_for_dpi(live_dpi);
+            }
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_DPICHANGED => {
             let new_dpi = ((w as u16) as f32 / 96.).max(1.);
             s.dpi = new_dpi;
             s.backdrop_key.clear();
-            editor::set_edit_zoom(s.edit, new_dpi, s.initial_dpi);
-            editor::apply_edit_line_spacing(s.edit, new_dpi, LEADING, true);
+            s.frame = None;
+            s.backdrop = None;
             s.snapshot = None;
             let r = crate::geometry::clamp_dpi_rect(
                 *(l as *const RECT),
@@ -2230,6 +2346,9 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+                s.recreate_edit_for_dpi(new_dpi);
+            }
             InvalidateRect(hwnd, null(), 0);
             0
         }

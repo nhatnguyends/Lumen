@@ -1,7 +1,8 @@
-Lumen 0.2.4 expands App Dock desktop/shell integration and updates project documentation:
+Lumen 0.2.5 fixes Sticky Notes multi-DPI font scaling, hit-testing, and Liquid Glass corner geometry across heterogeneous displays:
 
-- **App Dock Shell Actions & Multi-Selection**: Added native Windows Shell Cut/Copy/Delete (Recycle Bin), Reveal in Explorer, Item Properties, multi-selection group/ungroup/remove, Recycle Bin empty/full custom icon support, and persistent exclusion for hidden Desktop-synced items.
-- **README & Documentation Refresh**: Updated `README.md` with recent Music, Sticky Notes, App Dock, and 120Hz frame-recovery capabilities while preserving the project screenshots.
+- **Sticky Notes Uniform Multi-DPI Font & Caret Alignment**: Fixed `RichEditRasterizer`, inline `Editor`, and floating `Popout` RichEdit DPI scaling so idle cards, hover previews, active inline editing, caret positioning (`EM_POSFROMCHAR`), and mouse click hit-testing (`EM_CHARFROMPOS`) remain 1:1 consistent across portrait, low-res 100%, 150%, and 4K 200% displays.
+- **Sticky Notes Cross-DPI Lifecycle Recovery**: Recreates `RichEditRasterizer` and `Popout` RichEdit controls and refreshes cached cards/text automatically on `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, and monitor transitions.
+- **Liquid Glass Multi-DPI Corner Fix**: Updated `Glass::apply_liquid_glass_impl` to use the pane's actual `fusion::pane_dpi(hwnd)` instead of the primary display's `self.dpi`, eliminating corner gaps on secondary monitors with different DPI scaling (e.g., FHD 100%).
 
 Optional Python entry points remain available:
 
@@ -13,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.4-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.5-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

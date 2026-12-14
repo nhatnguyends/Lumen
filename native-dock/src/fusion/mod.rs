@@ -807,6 +807,14 @@ pub fn pane_radius(hwnd: HWND) -> Option<f32> {
         })
     })
 }
+pub fn pane_dpi(hwnd: HWND) -> Option<f32> {
+    MANAGER.with(|m| {
+        m.try_borrow().ok().and_then(|s| {
+            let p = &s.as_ref()?.members.get(&(hwnd as usize))?.pane;
+            Some(p.dpi.max(1.0))
+        })
+    })
+}
 
 pub fn frosted_wallpaper_active() -> bool {
     if !crate::glass::frosted_glass() {

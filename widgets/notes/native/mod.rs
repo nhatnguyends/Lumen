@@ -1785,7 +1785,7 @@ impl State {
             hasher.finish()
         );
         if cache.get(&note.id).is_none_or(|(k, _)| *k != text_key) {
-            if raster.is_none() {
+            if raster.as_ref().is_none_or(|r| !r.matches_dpi(dpi)) {
                 *raster = editor::RichEditRasterizer::new(hwnd).ok();
             }
             let r = raster.as_mut()?;
@@ -2013,6 +2013,21 @@ impl State {
         BeginPaint(self.hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(self.hwnd, &mut r);
+        let live_dpi = crate::geometry::window_dpi(self.hwnd);
+        if (live_dpi - self.dpi).abs() > 0.005 {
+            self.dpi = live_dpi;
+            self.finish_editor();
+            self.rich_raster = None;
+            self.text_cache.clear();
+            self.card_cache.clear();
+            self.background_key.clear();
+            self.header_base_key.clear();
+            self.frame = None;
+            self.background = None;
+            self.header_base = None;
+            self.list_base = None;
+            self.update_local_blur();
+        }
         crate::fusion::prepare(self.hwnd, 30.);
         let Some(mut frame) = self
             .frame
@@ -2686,7 +2701,10 @@ impl State {
                         backing.restore_glass_card(frame.dc, *rect, card_r);
                     }
                 }
-                let text_w = (right - (x + type_scale.left) - 16.).max(type_scale.body);
+                let cw_px = ((right - x) * self.dpi).round().max(1.) as u32;
+                let ch_px = ((bottom - y) * self.dpi).round().max(1.) as u32;
+                let card_size = [cw_px as f32 / self.dpi, ch_px as f32 / self.dpi];
+                let text_w = (card_size[0] - type_scale.left - 16.).max(type_scale.body);
                 let images_h = Self::cached_note_images_height(note, text_w, &self.image_cache);
                 let rich_text = if !has_editor && !note.body.trim().is_empty() {
                     Self::cached_rich_text(
@@ -2694,7 +2712,7 @@ impl State {
                         &mut self.rich_raster,
                         &mut self.text_cache,
                         note,
-                        [right - x, bottom - y],
+                        card_size,
                         images_h,
                         self.dpi,
                         &type_scale,
@@ -3381,11 +3399,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if let Ok(mut s) = (*ptr).try_borrow_mut() {
                 if pre_dpi_changed || (s.dpi - dpi).abs() > 0.005 || clamped {
                     s.dpi = dpi;
+                    s.finish_editor();
                     s.frame = None;
                     s.background = None;
                     s.header_base = None;
                     s.list_base = None;
                     s.background_key.clear();
+                    s.rich_raster = None;
+                    s.text_cache.clear();
+                    s.card_cache.clear();
                     s.update_local_blur();
                 }
                 if let Some(host) = &mut s.settings {
@@ -3398,6 +3420,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_DPICHANGED => {
             let new_dpi = ((w as u16) as f32 / 96.).max(1.);
             s.dpi = new_dpi;
+            s.finish_editor();
+            s.rich_raster = None;
+            s.text_cache.clear();
+            s.card_cache.clear();
             s.update_local_blur();
             s.background_key.clear();
             let r = crate::geometry::clamp_dpi_rect(

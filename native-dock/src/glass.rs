@@ -2315,6 +2315,9 @@ impl Glass {
                 ),
                 None => (None, None),
             };
+            let target_dpi = fusion_owner
+                .and_then(|(hwnd, _)| crate::fusion::pane_dpi(hwnd))
+                .unwrap_or(self.dpi);
             apply_liquid_glass_pixels(
                 dst_buf,
                 stride,
@@ -2324,7 +2327,7 @@ impl Glass {
                 sharp_input,
                 blur_placed,
                 amount,
-                self.dpi,
+                target_dpi,
                 self.blur,
                 true,
                 pane_radius,

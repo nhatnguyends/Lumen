@@ -24,7 +24,6 @@ struct State {
     query: String,
     font: HFONT,
     dpi: f32,
-    initial_dpi: f32,
     body_size: f32,
     leading: f32,
     pressed: Option<usize>,
@@ -198,9 +197,13 @@ pub(super) unsafe fn set_edit_default_char_format(edit: HWND, body_size: f32, cl
         SendMessageW(edit, WM_USER + 68, 4, &cf as *const _ as isize); // SCF_ALL
     }
 }
-pub(super) unsafe fn set_edit_zoom(edit: HWND, dpi: f32, initial_dpi: f32) {
-    let mut numerator = (dpi * 96.).round().max(1.) as usize;
-    let mut denominator = (initial_dpi * 96.).round().max(1.) as usize;
+pub(super) unsafe fn set_edit_zoom(edit: HWND, target_dpi: f32, source_dpi: f32) {
+    let mut numerator = (target_dpi * 96.).round().max(1.) as usize;
+    let mut denominator = (source_dpi * 96.).round().max(1.) as usize;
+    if numerator == denominator {
+        SendMessageW(edit, WM_USER + 225, 0, 0);
+        return;
+    }
     let (mut a, mut b) = (numerator, denominator);
     while b != 0 {
         let remainder = a % b;
@@ -245,15 +248,25 @@ pub(super) unsafe fn print_richedit_to_image(
     edit: HWND,
     width: i32,
     height: i32,
+    dpi: f32,
     ink: u32,
 ) -> Option<crate::render::Image> {
     if edit.is_null() || width <= 0 || height <= 0 {
         return None;
     }
+    let target_dpi = dpi.max(1.);
+    let mut zoomed_for_dc = false;
     let mut mattes = Vec::new();
     PRINTING.with(|p| p.set(true));
     for white in [false, true] {
         if let Some(buffer) = Buffer::plain(width, height, 1.) {
+            if !zoomed_for_dc {
+                // CreateCompatibleDC(null) inherits the primary display's LOGPIXELSY,
+                // so WM_PRINTCLIENT scales twips by that DC DPI rather than the card's monitor DPI.
+                let dc_dpi = (GetDeviceCaps(buffer.dc, LOGPIXELSY as i32) as f32 / 96.).max(1.);
+                set_edit_zoom(edit, target_dpi, dc_dpi);
+                zoomed_for_dc = true;
+            }
             PatBlt(
                 buffer.dc,
                 0,
@@ -293,10 +306,11 @@ pub(super) unsafe fn print_richedit_to_image(
     crate::render::Image::from_rgba(width as u32, height as u32, pixels)
 }
 pub(super) struct RichEditRasterizer {
+    board: HWND,
     host: HWND,
     edit: HWND,
     font: HFONT,
-    initial_dpi: f32,
+    created_dpi: f32,
     size: [i32; 2],
 }
 impl RichEditRasterizer {
@@ -366,12 +380,16 @@ impl RichEditRasterizer {
             0,
         );
         Ok(Self {
+            board,
             host,
             edit,
             font,
-            initial_dpi,
+            created_dpi: initial_dpi,
             size: [100, 100],
         })
+    }
+    pub(super) fn matches_dpi(&self, dpi: f32) -> bool {
+        (self.created_dpi - dpi.max(1.)).abs() < 0.005
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn render(
@@ -384,14 +402,24 @@ impl RichEditRasterizer {
         leading: f32,
         ink: u32,
     ) -> Option<crate::render::Image> {
-        if width_px <= 0 || height_px <= 0 || self.edit.is_null() {
+        if width_px <= 0 || height_px <= 0 {
+            return None;
+        }
+        let board_dpi = if self.board.is_null() {
+            dpi.max(1.)
+        } else {
+            (GetDpiForWindow(self.board) as f32 / 96.).max(1.)
+        };
+        if !self.matches_dpi(dpi) || !self.matches_dpi(board_dpi) {
+            *self = Self::new(self.board).ok()?;
+        }
+        if self.edit.is_null() {
             return None;
         }
         if self.size != [width_px, height_px] {
             MoveWindow(self.edit, 0, 0, width_px, height_px, 0);
             self.size = [width_px, height_px];
         }
-        set_edit_zoom(self.edit, dpi, self.initial_dpi);
         SetWindowTextW(self.edit, wide("").as_ptr());
         set_edit_default_char_format(self.edit, body_size, true);
         let mut pf: ParaFormat = zeroed();
@@ -404,7 +432,7 @@ impl RichEditRasterizer {
         }
         apply_edit_line_spacing(self.edit, dpi, leading, false);
         SendMessageW(self.edit, 0x0115, 6, 0); // WM_VSCROLL, SB_TOP
-        print_richedit_to_image(self.edit, width_px, height_px, ink)
+        print_richedit_to_image(self.edit, width_px, height_px, dpi, ink)
     }
 }
 impl Drop for RichEditRasterizer {
@@ -439,8 +467,7 @@ impl Editor {
             note,
             query,
             font: null_mut(),
-            dpi: GetDpiForWindow(board) as f32 / 96.,
-            initial_dpi: GetDpiForWindow(board) as f32 / 96.,
+            dpi: (GetDpiForWindow(board) as f32 / 96.).max(1.),
             body_size: 14.,
             leading: 20.,
             pressed: None,
@@ -543,6 +570,8 @@ impl Editor {
             } else {
                 SetWindowTextW(edit, wide(&s.query).as_ptr());
             }
+            let sys_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            set_edit_zoom(edit, s.dpi, sys_dpi);
             s.changed = false;
             s.loading = false;
         }
@@ -617,7 +646,8 @@ impl Editor {
             if scale_changed {
                 s.apply_line_spacing();
             }
-            set_edit_zoom(s.edit, dpi, s.initial_dpi);
+            let sys_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            set_edit_zoom(s.edit, dpi, sys_dpi);
             let old_size = [s.rect[2] - s.rect[0], s.rect[3] - s.rect[1]];
             if old_size != size || scale_changed || s.text_rect != desired_text_rect {
                 s.snapshot = None;
@@ -667,7 +697,7 @@ impl Editor {
             return;
         }
         if s.snapshot.as_ref().is_none_or(|(old, _)| *old != ink) {
-            s.snapshot = print_richedit_to_image(s.edit, width, height, ink)
+            s.snapshot = print_richedit_to_image(s.edit, width, height, d, ink)
                 .map(|image| (ink, image));
         }
         let c = Canvas::new(dc, d);
@@ -793,7 +823,7 @@ pub(super) unsafe fn draw_richedit_caret(
         let mut pt = POINT { x: 0, y: 0 };
         SendMessageW(
             edit,
-            WM_USER + 214,
+            0x00D6, // EM_POSFROMCHAR
             &mut pt as *mut _ as usize,
             sel_end as isize,
         );
@@ -1862,6 +1892,349 @@ mod tests {
             drop(editor);
             drop(host);
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn richedit_rasterizer_scales_proportionally_across_dpis() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "lumen-rich-dpi-{}-{}",
+                std::process::id(),
+                model::now()
+            ));
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let host = Host::create(&root, glass, true, true).unwrap();
+            let board = host.state.borrow().hwnd;
+            let mut b = model::Board::default();
+            b.create().unwrap();
+            let mut note = b.notes.remove(0);
+            note.body = "Hg0".into();
+            note.rtf = None;
+            let metrics = typography::Metrics::for_theme("lumen");
+            let ink = rgb(245, 242, 233);
+            let system_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            let board_dpi = (GetDpiForWindow(board) as f32 / 96.).max(1.);
+            let mut raster = RichEditRasterizer::new(board).unwrap();
+
+            unsafe fn ink_glyph_height(img: &crate::render::Image) -> u32 {
+                let [w, h] = img.pixel_size();
+                let buf = Buffer::plain(w as i32, h as i32, 1.).unwrap();
+                PatBlt(buf.dc, 0, 0, w as i32, h as i32, BLACKNESS);
+                {
+                    let c = Canvas::new(buf.dc, 1.);
+                    c.image(img, [0., 0., w as f32, h as f32]);
+                }
+                let pixels = buf.snapshot();
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = ((y * w + x) * 4) as usize;
+                        if pixels[i] > 8 || pixels[i + 1] > 8 || pixels[i + 2] > 8 {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                assert!(min_y <= max_y, "expected non-empty rendered glyph pixels");
+                max_y - min_y + 1
+            }
+
+            let mut heights = [0u32; 3];
+            for (idx, dpi) in [1.0f32, 1.5f32, 2.0f32].into_iter().enumerate() {
+                let width = (180. * dpi).round() as i32;
+                let height = (60. * dpi).round() as i32;
+                let img = raster
+                    .render(&note, width, height, dpi, metrics.body, metrics.leading, ink)
+                    .unwrap();
+                heights[idx] = ink_glyph_height(&img);
+            }
+            let [h_100, h_150, h_200] = heights;
+            println!(
+                "system_dpi={system_dpi} board_dpi={board_dpi} h_100={h_100} h_150={h_150} h_200={h_200}"
+            );
+            assert!(
+                (7..=16).contains(&h_100),
+                "h_100={h_100} outside 7..=16 px (system_dpi={system_dpi}, board_dpi={board_dpi})"
+            );
+            let ratio_150 = h_150 as f32 / h_100 as f32;
+            assert!(
+                (1.25..=1.75).contains(&ratio_150),
+                "h_150/h_100={ratio_150} outside 1.25..=1.75 (h_100={h_100}, h_150={h_150})"
+            );
+            let ratio_200 = h_200 as f32 / h_100 as f32;
+            assert!(
+                (1.7..=2.3).contains(&ratio_200),
+                "h_200/h_100={ratio_200} outside 1.7..=2.3 (h_100={h_100}, h_200={h_200})"
+            );
+
+            drop(raster);
+            drop(host);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn per_monitor_v2_all_states_match_font_size() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "lumen-rich-mon-{}-{}",
+                std::process::id(),
+                model::now()
+            ));
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let host = Host::create(&root, glass, true, true).unwrap();
+            let board = host.state.borrow().hwnd;
+            let metrics = typography::Metrics::for_theme("lumen");
+            let ink = rgb(245, 242, 233);
+            let system_dpi = (GetDpiForSystem() as f32 / 96.).max(1.);
+            let mut note = model::Note {
+                id: "diag-1".into(),
+                body: "https://dienmaycholon.com/ghe/ghe-xep-van-phong-chiko-eco021dgl-xam\nrieng: https://dienmaycholon.com/ghe/ghe-xep-thu-gian-akira-ecoc016c-xam".into(),
+                rtf: Some(r#"{\rtf1\ansi\ansicpg1252\deff0\nouicompat{\fonttbl{\f0\fnil Segoe UI Variable Text;}{\f1\fnil\fcharset0 Segoe UI Variable Text;}}\viewkind4\uc1 \pard {\pntext\f0 0)\tab}{\*\pn\pnlvlbody\pnf0\pnindent0\pnstart0\pndec{\pntxta)}}\sl-300\slmult0\f0\fs21\lang1033 https://dienmaycholon.com/ghe/ghe-xep-van-phong-chiko-eco021dgl-xam\par {\pntext\f0 1)\tab}\f1 rieng: https://dienmaycholon.com/ghe/ghe-xep-thu-gian-akira-ecoc016c-xam\par}"#.into()),
+                color: "slate".into(),
+                pinned: false,
+                images: vec![],
+                created_at: 0,
+                updated_at: 0,
+                popout: None,
+            };
+
+            unsafe fn blit_pixels(img: &crate::render::Image) -> Vec<u8> {
+                let [w, h] = img.pixel_size();
+                let buf = Buffer::plain(w as i32, h as i32, 1.).unwrap();
+                PatBlt(buf.dc, 0, 0, w as i32, h as i32, BLACKNESS);
+                {
+                    let c = Canvas::new(buf.dc, 1.);
+                    c.image(img, [0., 0., w as f32, h as f32]);
+                }
+                buf.snapshot()
+            }
+
+            unsafe fn first_line_height(pixels: &[u8], w: u32, h: u32, dpi: f32) -> u32 {
+                let max_row = ((19. * dpi).round() as u32).min(h);
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for y in 0..max_row {
+                    for x in 0..w {
+                        let i = ((y * w + x) * 4) as usize;
+                        if pixels[i] > 12 || pixels[i + 1] > 12 || pixels[i + 2] > 12 {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                if min_y <= max_y {
+                    max_y - min_y + 1
+                } else {
+                    0
+                }
+            }
+
+            unsafe fn frame_text_height(
+                frame: &Buffer,
+                card_rect: [f32; 4],
+                tr: [f32; 4],
+                dpi: f32,
+            ) -> u32 {
+                let fx0 = ((card_rect[0] + tr[0]) * dpi).round().max(0.) as u32;
+                let fy0 = ((card_rect[1] + tr[1] - 1.) * dpi).round().max(0.) as u32;
+                let fx1 = ((card_rect[0] + tr[2]) * dpi).round().min(frame.width as f32) as u32;
+                let fy1 = (fy0 + (19. * dpi).round() as u32).min(frame.height as u32);
+                let pixels = frame.snapshot();
+                let mut min_y = u32::MAX;
+                let mut max_y = 0u32;
+                for y in fy0..fy1 {
+                    for x in fx0..fx1 {
+                        let i = ((y * frame.width as u32 + x) * 4) as usize;
+                        // Card ink is bright white (~245); slate card background is darker (~100..150).
+                        if pixels[i] > 205 && pixels[i + 1] > 205 && pixels[i + 2] > 205 {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+                if min_y <= max_y {
+                    max_y - min_y + 1
+                } else {
+                    0
+                }
+            }
+
+            let mut failures = Vec::new();
+            let mut pos15_by_mon = [0i32; 2];
+            let mut dpi_by_mon = [1.0f32; 2];
+            for (mon_idx, (label, wx, wy)) in [("mon_192", -3600, 200), ("mon_144", 200, 200)].into_iter().enumerate() {
+                SetWindowPos(
+                    board,
+                    null_mut(),
+                    wx,
+                    wy,
+                    642,
+                    868,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let dpi = (GetDpiForWindow(board) as f32 / 96.).max(1.);
+                dpi_by_mon[mon_idx] = dpi;
+                let card_w = (642. / dpi) - 24.;
+                let rect = [12., 60., 12. + card_w, 60. + 220.];
+                let tr = metrics.text_rect([rect[2] - rect[0], rect[3] - rect[1]]);
+                let width = ((tr[2] - tr[0]) * dpi).round() as i32;
+                let height = ((tr[3] - tr[1]) * dpi).round() as i32;
+
+                let ref_buf = Buffer::plain(width, height, dpi).unwrap();
+                PatBlt(ref_buf.dc, 0, 0, width, height, BLACKNESS);
+                {
+                    let c = Canvas::new(ref_buf.dc, dpi);
+                    c.text("0) https://", [0., 0., tr[2] - tr[0], metrics.leading], metrics.body, false, ink, 0);
+                }
+                let ref_px = ref_buf.snapshot();
+                let ref_h = first_line_height(&ref_px, width as u32, height as u32, dpi);
+
+                let mut raster = RichEditRasterizer::new(board).unwrap();
+                let img1 = raster
+                    .render(&note, width, height, dpi, metrics.body, metrics.leading, ink)
+                    .unwrap();
+                let img2 = raster
+                    .render(&note, width, height, dpi, metrics.body, metrics.leading, ink)
+                    .unwrap();
+                let r1_px = blit_pixels(&img1);
+                let r2_px = blit_pixels(&img2);
+                let raster1_h = first_line_height(&r1_px, width as u32, height as u32, dpi);
+                let raster2_h = first_line_height(&r2_px, width as u32, height as u32, dpi);
+
+                let events = Rc::new(RefCell::new(vec![]));
+                let editor = Editor::create(
+                    board,
+                    root.clone(),
+                    events,
+                    Some(note.clone()),
+                    String::new(),
+                    false,
+                )
+                .unwrap();
+                editor.place(rect, [0., 868. / dpi], dpi, metrics, 0.);
+                let draw_buf = Buffer::plain((642. / dpi * dpi).round() as i32, (868. / dpi * dpi).round() as i32, dpi).unwrap();
+                editor.draw(draw_buf.dc, ink);
+                let ed_px = {
+                    let s = editor.state.borrow();
+                    let (_, ref img) = s.snapshot.as_ref().unwrap();
+                    blit_pixels(img)
+                };
+                let (pos15_x, hit_char) = {
+                    let s = editor.state.borrow();
+                    let mut pt = POINT { x: 0, y: 0 };
+                    SendMessageW(s.edit, 0x00D6, &mut pt as *mut _ as usize, 15);
+                    let hit = SendMessageW(s.edit, 0x00D7, 0, &pt as *const _ as isize) as i32;
+                    (pt.x, hit)
+                };
+                pos15_by_mon[mon_idx] = pos15_x;
+                let editor_h = first_line_height(&ed_px, width as u32, height as u32, dpi);
+                drop(editor);
+
+                let (idle_h, hover_h, card_cached, text_cached_idle, text_cached_hover) = {
+                    let mut s = host.state.borrow_mut();
+                    s.dpi = dpi;
+                    s.board.notes = vec![note.clone()];
+                    s.board.design = "lumen".into();
+                    s.board.opacity = 100.;
+                    s.hover = None;
+                    s.pressed = None;
+                    s.editor = None;
+                    s.rich_raster = None;
+                    s.text_cache.clear();
+                    s.card_cache.clear();
+                    s.layout_cache = None;
+                    s.background_key.clear();
+                    s.header_base_key.clear();
+                    s.paint();
+                    let card_rect = s
+                        .layout()
+                        .into_iter()
+                        .find(|(id, _)| *id == note.id)
+                        .map(|(_, r)| r)
+                        .unwrap();
+                    let card_tr = s
+                        .type_scale()
+                        .text_rect([card_rect[2] - card_rect[0], card_rect[3] - card_rect[1]]);
+                    let idle_h = frame_text_height(s.frame.as_ref().unwrap(), card_rect, card_tr, dpi);
+                    let card_cached = s.card_cache.contains_key(&note.id);
+                    let text_cached_idle = s.text_cache.contains_key(&note.id);
+
+                    s.hover = Some(Action::Card(note.id.clone()));
+                    s.sync_hover();
+                    s.paint();
+                    let hover_h = frame_text_height(s.frame.as_ref().unwrap(), card_rect, card_tr, dpi);
+                    let text_cached_hover = s.text_cache.contains_key(&note.id);
+                    (idle_h, hover_h, card_cached, text_cached_idle, text_cached_hover)
+                };
+
+                let r1_eq_r2 = r1_px == r2_px;
+                let r1_eq_ed = r1_px == ed_px;
+                println!(
+                    "{label}: dpi={dpi} system_dpi={system_dpi} ref_h={ref_h} r1={raster1_h} r2={raster2_h} ed={editor_h} idle_h={idle_h} hover_h={hover_h} pos15_x={pos15_x} hit_char={hit_char} cached=({card_cached},{text_cached_idle},{text_cached_hover}) r1==r2:{r1_eq_r2} r1==ed:{r1_eq_ed}"
+                );
+                if !r1_eq_r2
+                    || !r1_eq_ed
+                    || idle_h != hover_h
+                    || hit_char != 15
+                    || (raster1_h as f32 - ref_h as f32).abs() > 4.0
+                {
+                    failures.push(format!(
+                        "{label}: dpi={dpi} ref_h={ref_h} r1={raster1_h} r2={raster2_h} ed={editor_h} idle_h={idle_h} hover_h={hover_h} pos15_x={pos15_x} hit_char={hit_char} r1==r2:{r1_eq_r2} r1==ed:{r1_eq_ed}"
+                    ));
+                }
+                drop(raster);
+            }
+            let pos_ratio = pos15_by_mon[0] as f32 / pos15_by_mon[1].max(1) as f32;
+            let expected_ratio = dpi_by_mon[0] / dpi_by_mon[1].max(1.0);
+            println!("pos15_ratio_192_144={pos_ratio} expected={expected_ratio} ({}/{})", pos15_by_mon[0], pos15_by_mon[1]);
+            if (pos_ratio - expected_ratio).abs() > 0.15 {
+                failures.push(format!(
+                    "pos15_ratio_192_144={pos_ratio} expected ~{expected_ratio} ({}/{})",
+                    pos15_by_mon[0], pos15_by_mon[1]
+                ));
+            }
+
+            // Also simulate moving board from mon_144 -> mon_192 without manual cache clears.
+            SetWindowPos(board, null_mut(), 200, 200, 642, 868, SWP_NOZORDER | SWP_NOACTIVATE);
+            let mut moved_raster = RichEditRasterizer::new(board).unwrap();
+            SetWindowPos(board, null_mut(), -3600, 200, 642, 868, SWP_NOZORDER | SWP_NOACTIVATE);
+            let moved_dpi = (GetDpiForWindow(board) as f32 / 96.).max(1.);
+            let moved_tr = metrics.text_rect([300., 220.]);
+            let mw = ((moved_tr[2] - moved_tr[0]) * moved_dpi).round() as i32;
+            let mh = ((moved_tr[3] - moved_tr[1]) * moved_dpi).round() as i32;
+            let moved_img = moved_raster
+                .render(&note, mw, mh, moved_dpi, metrics.body, metrics.leading, ink)
+                .unwrap();
+            let moved_px = blit_pixels(&moved_img);
+            let moved_r1 = first_line_height(&moved_px, mw as u32, mh as u32, moved_dpi);
+            let moved_ed = {
+                let events = Rc::new(RefCell::new(vec![]));
+                let ed = Editor::create(board, root.clone(), events, Some(note.clone()), String::new(), false).unwrap();
+                ed.place([12., 60., 312., 280.], [0., 400.], moved_dpi, metrics, 0.);
+                let db = Buffer::plain(642, 868, moved_dpi).unwrap();
+                ed.draw(db.dc, ink);
+                let px = blit_pixels(&ed.state.borrow().snapshot.as_ref().unwrap().1);
+                first_line_height(&px, mw as u32, mh as u32, moved_dpi)
+            };
+            println!("moved_144_to_192: moved_dpi={moved_dpi} moved_r1={moved_r1} moved_ed={moved_ed}");
+            if moved_r1 != moved_ed {
+                failures.push(format!(
+                    "moved_144_to_192: moved_dpi={moved_dpi} moved_r1={moved_r1} moved_ed={moved_ed}"
+                ));
+            }
+            drop(moved_raster);
+            let _ = &mut note;
+            drop(host);
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(failures.is_empty(), "mismatches: {failures:?}");
         }
     }
 }
