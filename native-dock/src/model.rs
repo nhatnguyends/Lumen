@@ -832,16 +832,35 @@ pub fn wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
-pub fn root() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if parent.join("lumen-portable.json").is_file() { return parent.into(); }
+pub(crate) fn resolve_root_from(exe: Option<&Path>, manifest_dir: Option<&Path>) -> PathBuf {
+    let exe_parent = exe.and_then(Path::parent);
+    if let Some(p) = exe_parent {
+        if p.join("lumen-portable.json").is_file() || p.join("widgets/launcher/widget.json").is_file()
+        {
+            return p.to_path_buf();
+        }
+        for dir in p.ancestors().skip(1) {
+            if dir.join("widgets/launcher/widget.json").is_file()
+                && (dir.join("native-dock/Cargo.toml").is_file()
+                    || dir.join("lumen-portable.json").is_file())
+            {
+                return dir.to_path_buf();
+            }
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .into()
+    if let Some(dir) = manifest_dir.and_then(Path::parent) {
+        if dir.join("widgets/launcher/widget.json").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    exe_parent
+        .or_else(|| manifest_dir.and_then(Path::parent))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+pub fn root() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    resolve_root_from(exe.as_deref(), Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
 }
 
 #[cfg(test)]
@@ -1441,5 +1460,69 @@ mod tests {
         assert_eq!(plain_bin.resolved_custom_icon(true), None);
 
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn root_resolution_prefers_nested_portable_over_parent_workspace() {
+        let ws = temp();
+        fs::create_dir_all(ws.join("native-dock")).unwrap();
+        fs::write(ws.join("native-dock/Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(ws.join("widgets/launcher")).unwrap();
+        fs::write(ws.join("widgets/launcher/widget.json"), "{}").unwrap();
+
+        let portable = ws.join(".scratch/Lumen portable");
+        fs::create_dir_all(portable.join("widgets/launcher")).unwrap();
+        fs::write(portable.join("lumen-portable.json"), "{}").unwrap();
+        fs::write(portable.join("widgets/launcher/widget.json"), "{}").unwrap();
+        let exe = portable.join("Lumen.exe");
+        fs::write(&exe, b"exe").unwrap();
+
+        assert_eq!(
+            resolve_root_from(Some(&exe), Some(&ws.join("native-dock"))),
+            portable
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+    #[test]
+    fn root_resolution_walks_workspace_ancestors_even_with_stale_ci_manifest_dir() {
+        let ws = temp();
+        fs::create_dir_all(ws.join("native-dock/target/release")).unwrap();
+        fs::create_dir_all(ws.join("native-dock/target/debug/deps")).unwrap();
+        fs::write(ws.join("native-dock/Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(ws.join("widgets/launcher")).unwrap();
+        fs::write(ws.join("widgets/launcher/widget.json"), "{}").unwrap();
+
+        let release_exe = ws.join("native-dock/target/release/lumen.exe");
+        let debug_test_exe = ws.join("native-dock/target/debug/deps/lumen-123.exe");
+        fs::write(&release_exe, b"exe").unwrap();
+        fs::write(&debug_test_exe, b"exe").unwrap();
+        let stale_ci_manifest = Path::new(r"D:\a\Lumen\Lumen\native-dock");
+
+        assert_eq!(
+            resolve_root_from(Some(&release_exe), Some(stale_ci_manifest)),
+            ws
+        );
+        assert_eq!(
+            resolve_root_from(Some(&debug_test_exe), Some(stale_ci_manifest)),
+            ws
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+    #[test]
+    fn root_resolution_rejects_invalid_compile_time_fallback_without_widgets() {
+        let base = temp();
+        let exe_dir = base.join("standalone");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("lumen.exe");
+        fs::write(&exe, b"exe").unwrap();
+
+        let stale_ci_parent = base.join("ci-missing-widgets");
+        let stale_ci_manifest = stale_ci_parent.join("native-dock");
+        fs::create_dir_all(&stale_ci_manifest).unwrap();
+
+        assert_eq!(
+            resolve_root_from(Some(&exe), Some(&stale_ci_manifest)),
+            exe_dir
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 }

@@ -38,6 +38,9 @@ fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 pub fn portable(root: &Path) -> bool {
     root.join(MARKER).is_file()
 }
+fn is_source_checkout(root: &Path) -> bool {
+    root.join("native-dock/Cargo.toml").is_file()
+}
 fn version(s: &str) -> Result<[u64; 3]> {
     let parts: Vec<_> = s.strip_prefix('v').unwrap_or(s).split('.').collect();
     if parts.len() != 3 {
@@ -470,6 +473,12 @@ pub fn stage_with_progress(
     release: &Release,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
+    if is_source_checkout(root) {
+        return Err(
+            "In-app portable updates are disabled in a source checkout; rebuild with Cargo instead."
+                .into(),
+        );
+    }
     let existing = if portable(root) {
         Some(read_manifest(&root.join(MARKER))?)
     } else {
@@ -619,6 +628,12 @@ fn restore(root: &Path) -> Result<()> {
     Ok(())
 }
 pub fn apply(root: &Path) -> Result<()> {
+    if is_source_checkout(root) {
+        return Err(
+            "In-app portable updates are disabled in a source checkout; rebuild with Cargo instead."
+                .into(),
+        );
+    }
     let base = updates(root);
     no_links(&base)?;
     if base.join("journal.json").exists() {
@@ -778,6 +793,7 @@ pub fn dispatch() -> bool {
                 return Err("Unexpected updater location".into());
             }
             no_links(&root)?;
+            crate::logger::init(&root);
             let pid: u32 = args
                 .get(3)
                 .and_then(|s| s.to_str())
@@ -836,6 +852,7 @@ pub fn dispatch() -> bool {
             }
             let applied = apply(&root);
             if let Err(e) = &applied {
+                crate::logger::error("update", e);
                 fs::write(updates(&root).join("last-error.txt"), e).map_err(err)?;
                 if !updates(&root).join("journal.json").exists() && pending(&root) {
                     fs::rename(
@@ -855,13 +872,11 @@ pub fn dispatch() -> bool {
                 }
             }
             if !updates(&root).join("journal.json").exists() {
-                let launch = if root.join("Lumen.exe").is_file() {
-                    root.join("Lumen.exe")
-                } else {
-                    args.get(4)
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| root.join("Lumen.exe"))
-                };
+                let launch = args
+                    .get(4)
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| root.join("Lumen.exe"));
                 Command::new(launch)
                     .current_dir(&root)
                     .spawn()
@@ -1104,6 +1119,30 @@ mod tests {
             b"binary-0.1.0"
         );
         assert!(!pending(&crash.0));
+    }
+    #[test]
+    fn refuses_stage_and_apply_in_source_checkout() {
+        let temp = Temp::new();
+        prepare(&temp.0);
+        fs::create_dir_all(temp.0.join("native-dock")).unwrap();
+        fs::write(temp.0.join("native-dock/Cargo.toml"), "[package]\n").unwrap();
+
+        let release = Release {
+            version: "0.2.0".into(),
+            url: "https://github.com/nhatnguyends/Lumen/releases/download/v0.2.0/Lumen-0.2.0-windows-x86_64.zip".into(),
+            digest: hash(b"zip"),
+            size: 3,
+        };
+        let stage_err = stage(&temp.0, &release).unwrap_err();
+        assert!(stage_err.contains("source checkout"));
+
+        let apply_err = apply(&temp.0).unwrap_err();
+        assert!(apply_err.contains("source checkout"));
+        assert!(pending(&temp.0));
+        assert_eq!(
+            fs::read(temp.0.join("Lumen.exe")).unwrap(),
+            b"binary-0.1.0"
+        );
     }
     #[test]
     #[ignore = "Read-only diagnostic of the official public GitHub release feed"]

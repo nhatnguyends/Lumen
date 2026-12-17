@@ -353,6 +353,7 @@ impl App {
             ) {
                 Ok(mut host) => {
                     host.set_packages(self.packages.manifests().to_vec());
+                    host.set_discovery_error(self.packages.discovery_error());
                     self.general = Some(host);
                 }
                 Err(error) => {
@@ -4639,6 +4640,7 @@ pub fn run() -> Result<(), String> {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
         let dpi = GetDpiForSystem() as f32 / 96.0;
         if let Err(error) = crate::general::load_preferences(&root) {
+            crate::logger::warn("app", format!("failed to load preferences: {error}"));
             eprintln!("native-general: {error}");
         }
         let mut app = Box::new(RefCell::new(App {

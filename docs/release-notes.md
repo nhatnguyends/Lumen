@@ -1,8 +1,8 @@
-Lumen 0.2.5 fixes Sticky Notes multi-DPI font scaling, hit-testing, and Liquid Glass corner geometry across heterogeneous displays:
+Lumen 0.2.6 fixes portable/CI root resolution, guards source checkouts against self-update overwrites, and improves widget discovery diagnostics:
 
-- **Sticky Notes Uniform Multi-DPI Font & Caret Alignment**: Fixed `RichEditRasterizer`, inline `Editor`, and floating `Popout` RichEdit DPI scaling so idle cards, hover previews, active inline editing, caret positioning (`EM_POSFROMCHAR`), and mouse click hit-testing (`EM_CHARFROMPOS`) remain 1:1 consistent across portrait, low-res 100%, 150%, and 4K 200% displays.
-- **Sticky Notes Cross-DPI Lifecycle Recovery**: Recreates `RichEditRasterizer` and `Popout` RichEdit controls and refreshes cached cards/text automatically on `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, and monitor transitions.
-- **Liquid Glass Multi-DPI Corner Fix**: Updated `Glass::apply_liquid_glass_impl` to use the pane's actual `fusion::pane_dpi(hwnd)` instead of the primary display's `self.dpi`, eliminating corner gaps on secondary monitors with different DPI scaling (e.g., FHD 100%).
+- **Portable & CI Build Root Resolution**: Fixed `model::root()` so portable/CI-built `Lumen.exe` binaries resolve the active directory containing `lumen-portable.json` or `widgets/launcher/widget.json` from `exe.parent()` and ancestor directories instead of falling back to a stale compile-time `CARGO_MANIFEST_DIR` (preventing missing widgets and App Dock pinned apps after updates/reboots).
+- **Source-Checkout Updater Guard**: Blocked and hid in-app self-update staging/apply inside source checkouts (`native-dock/Cargo.toml` present) so dev builds are never overwritten by portable release binaries, and improved `update::dispatch` logging and relaunch handling.
+- **Widget Discovery & Startup Hardening**: Added `discovery_error` logging and an inline Lumen Settings notice when `widgets/` is missing or empty, and removed retired startup script gates around Windows startup registration.
 
 Optional Python entry points remain available:
 
@@ -14,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.5-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.6-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

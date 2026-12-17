@@ -117,7 +117,7 @@ impl Config {
 pub fn load_preferences(root: &Path) -> Result<(), String> {
     crate::displays::configure(root);
     let config = Config::load(root)?;
-    if crate::update::portable(root) && !std::env::args().any(|arg| arg == "--smoke-test") {
+    if !std::env::args().any(|arg| arg == "--smoke-test") {
         let use_task = config.fast_startup || crate::startup::has_fast_startup_task();
         crate::startup::set_enabled(root, config.start_with_windows && !use_task)?;
     }
@@ -136,6 +136,7 @@ pub struct Host {
     visibility: Vec<(String, bool)>,
     pinned: Vec<String>,
     displays: Vec<crate::displays::DisplayInfo>,
+    discovery_error: String,
     error: String,
     smoke: bool,
     update_rx: Option<std::sync::mpsc::Receiver<UpdateMessage>>,
@@ -169,6 +170,7 @@ impl Host {
             visibility: vec![],
             pinned: vec![],
             displays,
+            discovery_error: String::new(),
             error: String::new(),
             smoke,
             update_rx: None,
@@ -182,6 +184,13 @@ impl Host {
     }
     fn rows(&self) -> Vec<Row> {
         let mut rows = vec![Row::section("Widgets")];
+        if self.packages.is_empty() {
+            rows.push(Row::note(if self.discovery_error.is_empty() {
+                "No widgets discovered."
+            } else {
+                self.discovery_error.as_str()
+            }));
+        }
         for (i, widget) in self.packages.iter().enumerate() {
             rows.push(Row::Widget {
                 id: 1000 + i as u32 * 3,
@@ -287,24 +296,27 @@ impl Host {
                 self.config.low_power,
             ),
         ]);
+        let source_checkout = self.root.join("native-dock/Cargo.toml").is_file();
         const UPDATE_ACCENT: u32 = 0xe5881e;
         rows.push(Row::section("Updates"));
         if self.update_rx.is_none() {
             rows.push(Row::button(7, "Check for updates"));
             if let Some(release) = &self.update_candidate {
                 if !crate::update::pending(&self.root) {
-                    rows.push(Row::accent_button(
-                        8,
-                        format!("Update Now · v{}", release.version),
-                        UPDATE_ACCENT,
-                    ));
+                    if !source_checkout {
+                        rows.push(Row::accent_button(
+                            8,
+                            format!("Update Now · v{}", release.version),
+                            UPDATE_ACCENT,
+                        ));
+                    }
                     rows.push(Row::button(
                         14,
                         format!("Download v{} Package", release.version),
                     ));
                 }
             }
-            if crate::update::pending(&self.root) {
+            if !source_checkout && crate::update::pending(&self.root) {
                 rows.push(Row::accent_button(
                     9,
                     "Restart and Apply Update",
@@ -312,6 +324,11 @@ impl Host {
                 ));
             }
             rows.push(Row::button(10, "Open GitHub Releases"));
+        }
+        if source_checkout {
+            rows.push(Row::note(
+                "In-app portable updates are disabled in a source checkout; rebuild with Cargo.",
+            ));
         }
         if let Some(progress) = self.update_progress {
             let label = if self.update_status.is_empty() {
@@ -373,6 +390,14 @@ impl Host {
         self.packages = packages;
         self.update_rows();
     }
+    pub fn set_discovery_error(&mut self, error: Option<&str>) {
+        let next = error.unwrap_or("");
+        if self.discovery_error == next {
+            return;
+        }
+        self.discovery_error = next.into();
+        self.update_rows();
+    }
     pub fn set_visibility(&mut self, visibility: Vec<(String, bool)>) {
         if self.visibility == visibility {
             return;
@@ -419,59 +444,46 @@ impl Host {
                     }
                 }
                 (6, Value::Bool(v)) => {
-                    if crate::update::portable(&self.root) {
-                        if v {
-                            if self.config.fast_startup {
-                                self.config.start_with_windows = true;
-                                dirty = true;
-                                self.error.clear();
-                            } else {
-                                match crate::startup::set_enabled(&self.root, true) {
-                                    Ok(()) => {
-                                        self.config.start_with_windows = true;
-                                        dirty = true;
-                                        self.error.clear();
-                                    }
-                                    Err(error) => self.error = error,
-                                }
-                            }
+                    if self.smoke {
+                        if !v {
+                            self.config.fast_startup = false;
+                        }
+                        self.config.start_with_windows = v;
+                        dirty = true;
+                        self.error.clear();
+                        continue;
+                    }
+                    if v {
+                        if self.config.fast_startup {
+                            self.config.start_with_windows = true;
+                            dirty = true;
+                            self.error.clear();
                         } else {
-                            let task_res = if self.config.fast_startup {
-                                crate::startup::set_fast_startup_elevated(false)
-                            } else {
-                                Ok(())
-                            };
-                            match task_res.and_then(|()| crate::startup::set_enabled(&self.root, false))
-                            {
+                            match crate::startup::set_enabled(&self.root, true) {
                                 Ok(()) => {
-                                    self.config.fast_startup = false;
-                                    self.config.start_with_windows = false;
+                                    self.config.start_with_windows = true;
                                     dirty = true;
                                     self.error.clear();
                                 }
                                 Err(error) => self.error = error,
                             }
                         }
-                        continue;
-                    }
-                    use std::os::windows::process::CommandExt;
-                    let python =
-                        std::env::var_os("LUMEN_PYTHON").unwrap_or_else(|| "python".into());
-                    match std::process::Command::new(python)
-                        .arg(self.root.join("startup_windows.py"))
-                        .arg(if v { "--enable" } else { "--disable" })
-                        .creation_flags(0x08000000)
-                        .output()
-                    {
-                        Ok(out) if out.status.success() => {
-                            self.config.start_with_windows = v;
-                            dirty = true;
-                            self.error.clear();
+                    } else {
+                        let task_res = if self.config.fast_startup {
+                            crate::startup::set_fast_startup_elevated(false)
+                        } else {
+                            Ok(())
+                        };
+                        match task_res.and_then(|()| crate::startup::set_enabled(&self.root, false))
+                        {
+                            Ok(()) => {
+                                self.config.fast_startup = false;
+                                self.config.start_with_windows = false;
+                                dirty = true;
+                                self.error.clear();
+                            }
+                            Err(error) => self.error = error,
                         }
-                        Ok(out) => {
-                            self.error = String::from_utf8_lossy(&out.stderr).trim().to_string()
-                        }
-                        Err(e) => self.error = e.to_string(),
                     }
                 }
                 (3, Value::Bool(v)) => {
@@ -504,12 +516,21 @@ impl Host {
                     dirty = true;
                 }
                 (15, Value::Bool(v)) => {
+                    if self.smoke {
+                        self.config.fast_startup = v;
+                        if v {
+                            self.config.start_with_windows = true;
+                        }
+                        dirty = true;
+                        self.error.clear();
+                        continue;
+                    }
                     match crate::startup::set_fast_startup_elevated(v) {
                         Ok(()) => {
                             self.config.fast_startup = v;
                             if v {
                                 self.config.start_with_windows = true;
-                            } else if crate::update::portable(&self.root) {
+                            } else {
                                 let _ = crate::startup::set_enabled(
                                     &self.root,
                                     self.config.start_with_windows,
@@ -811,6 +832,48 @@ mod tests {
             assert!(host.poll_update().is_empty());
             assert_eq!(host.update_status, "offline");
             assert!(has(&host.rows(), 7));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn discovery_error_and_source_checkout_guard_render_expected_rows() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = crate::render::Runtime::start().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("lumen-general-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("native-dock")).unwrap();
+        std::fs::write(root.join("native-dock/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::create_dir_all(root.join("config/updates")).unwrap();
+        std::fs::write(root.join("config/updates/pending.json"), "{}").unwrap();
+        unsafe {
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let mut host = Host::create(std::ptr::null_mut(), &root, glass, true).unwrap();
+            assert!(host
+                .rows()
+                .iter()
+                .any(|row| matches!(row, Row::Note(text) if text == "No widgets discovered.")));
+            host.set_discovery_error(Some("Cannot read widgets directory"));
+            assert!(host.rows().iter().any(
+                |row| matches!(row, Row::Note(text) if text == "Cannot read widgets directory")
+            ));
+            host.update_candidate = Some(crate::update::Release {
+                version: "0.2.5".into(),
+                url: String::new(),
+                digest: String::new(),
+                size: 0,
+            });
+            let rows = host.rows();
+            let has = |wanted| rows.iter().any(|row| matches!(row, Row::Button { id, .. } if *id == wanted));
+            assert!(has(7));
+            assert!(!has(8));
+            assert!(!has(9));
+            assert!(has(10));
+            assert!(rows.iter().any(|row| matches!(
+                row,
+                Row::Note(text) if text == "In-app portable updates are disabled in a source checkout; rebuild with Cargo."
+            )));
+            host.hide();
         }
         std::fs::remove_dir_all(root).unwrap();
     }

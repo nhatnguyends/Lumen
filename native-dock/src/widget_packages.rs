@@ -80,6 +80,7 @@ pub struct Registry {
     duplicates: HashMap<(String, String), Box<dyn WidgetHost>>,
     enabled: HashMap<String, bool>,
     visibility_error: Option<String>,
+    discovery_error: Option<String>,
     show_messages: HashMap<u32, String>,
 }
 impl Registry {
@@ -87,29 +88,53 @@ impl Registry {
         let definitions: Vec<NativeDefinition> =
             include!(concat!(env!("OUT_DIR"), "/widget_definitions.rs"));
         let definitions: HashMap<_, _> = definitions.into_iter().map(|d| (d.id, d)).collect();
+        let widgets_dir = root.join("widgets");
         let mut manifests = vec![];
-        if let Ok(dirs) = std::fs::read_dir(root.join("widgets")) {
-            for dir in dirs.flatten() {
-                let path = dir.path().join("widget.json");
-                if !path.is_file() {
-                    continue;
+        let mut discovery_error = None;
+        match std::fs::read_dir(&widgets_dir) {
+            Ok(dirs) => {
+                for dir in dirs.flatten() {
+                    let path = dir.path().join("widget.json");
+                    if !path.is_file() {
+                        continue;
+                    }
+                    match Manifest::read(&path) {
+                        Ok(m)
+                            if m.runtime == "native"
+                                && (m.id == "launcher"
+                                    || definitions.contains_key(m.id.as_str())) =>
+                        {
+                            manifests.push(m)
+                        }
+                        Ok(m) => {
+                            crate::logger::warn(
+                                "widgets",
+                                format!("{} needs a source rebuild", m.id),
+                            );
+                            eprintln!("widget-package {} needs a source rebuild", m.id);
+                        }
+                        Err(e) => {
+                            crate::logger::error("widgets", &e);
+                            eprintln!("widget-package: {e}");
+                        }
+                    }
                 }
-                match Manifest::read(&path) {
-                    Ok(m)
-                        if m.runtime == "native"
-                            && (m.id == "launcher" || definitions.contains_key(m.id.as_str())) =>
-                    {
-                        manifests.push(m)
-                    }
-                    Ok(m) => {
-                        crate::logger::warn("widgets", format!("{} needs a source rebuild", m.id));
-                        eprintln!("widget-package {} needs a source rebuild", m.id);
-                    }
-                    Err(e) => {
-                        crate::logger::error("widgets", &e);
-                        eprintln!("widget-package: {e}");
-                    }
+                if manifests.is_empty() {
+                    let msg = format!(
+                        "No valid native widget packages found in {}",
+                        widgets_dir.display()
+                    );
+                    crate::logger::error("widgets", &msg);
+                    discovery_error = Some(msg);
                 }
+            }
+            Err(e) => {
+                let msg = format!(
+                    "Cannot read widgets directory ({}): {e}",
+                    widgets_dir.display()
+                );
+                crate::logger::error("widgets", &msg);
+                discovery_error = Some(msg);
             }
         }
         manifests.sort_by(|a, b| a.order.cmp(&b.order).then(a.id.cmp(&b.id)));
@@ -143,11 +168,15 @@ impl Registry {
             duplicates: HashMap::new(),
             enabled,
             visibility_error,
+            discovery_error,
             show_messages,
         }
     }
     pub fn manifests(&self) -> &[Manifest] {
         &self.manifests
+    }
+    pub fn discovery_error(&self) -> Option<&str> {
+        self.discovery_error.as_deref()
     }
     pub fn message_package(&self, message: u32) -> Option<&str> {
         self.show_messages.get(&message).map(String::as_str)
@@ -461,6 +490,19 @@ mod tests {
         let mut registry = Registry::discover(&root);
         registry.remember("clock", true, false);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{broken");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn reports_discovery_error_when_widgets_directory_is_missing() {
+        let root =
+            std::env::temp_dir().join(format!("lumen-missing-widgets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let registry = Registry::discover(&root);
+        assert!(registry.manifests().is_empty());
+        assert!(registry
+            .discovery_error()
+            .is_some_and(|err| err.contains("Cannot read widgets directory")));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
