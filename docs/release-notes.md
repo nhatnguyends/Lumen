@@ -1,8 +1,8 @@
-Lumen 0.2.6 fixes portable/CI root resolution, guards source checkouts against self-update overwrites, and improves widget discovery diagnostics:
+Lumen 0.2.7 upgrades the App Dock pointer interaction with a smoothly gliding hover highlight, immediate icon glide zoom and luminous glow, and an edgeless click/launch state:
 
-- **Portable & CI Build Root Resolution**: Fixed `model::root()` so portable/CI-built `Lumen.exe` binaries resolve the active directory containing `lumen-portable.json` or `widgets/launcher/widget.json` from `exe.parent()` and ancestor directories instead of falling back to a stale compile-time `CARGO_MANIFEST_DIR` (preventing missing widgets and App Dock pinned apps after updates/reboots).
-- **Source-Checkout Updater Guard**: Blocked and hid in-app self-update staging/apply inside source checkouts (`native-dock/Cargo.toml` present) so dev builds are never overwritten by portable release binaries, and improved `update::dispatch` logging and relaunch handling.
-- **Widget Discovery & Startup Hardening**: Added `discovery_error` logging and an inline Lumen Settings notice when `widgets/` is missing or empty, and removed retired startup script gates around Windows startup registration.
+- **Smooth Gliding App Dock Hover Highlight**: Single wallpaper-derived glass highlight that glides smoothly between tiles (200 ms ease-out, 95% glide squeeze, 105 ms ease-out-quart arrival zoom-in), persists across gaps/headers, fades smoothly on entry/exit, works at 0% dock opacity and strong tints, and fades cleanly at scroll edges with zero per-frame GDI+ allocations.
+- **Immediate Icon Glide Zoom & Luminous Glow**: Icons zoom smoothly as the pointer glides across tiles (105 ms ease-out-cubic in, 220 ms smoothstep out) accompanied by a cached hue-preserving luminous icon glow that fades in and out with icon zoom.
+- **Edgeless Button-Sized Click & Launch State**: Replaced the inner hard-edged click/launch/popup border overlay with a soft, edgeless accent tint and radial glow matched to the hover highlight button bounds.
 
 Optional Python entry points remain available:
 
@@ -14,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.6-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.7-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

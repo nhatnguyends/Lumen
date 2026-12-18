@@ -727,6 +727,158 @@ impl Image {
         }
         Some((pad, Self::from_rgba(width, height, pixels)?))
     }
+    pub fn icon_glow(&self) -> Option<(u32, Self)> {
+        let source = self._pixels.as_ref()?;
+        let base = self.width.max(self.height) as f32;
+        let sigma = (base * 0.14).max(1.5);
+        let pad = (sigma * 2.1).ceil() as u32 + 1;
+        let width = self.width + pad * 2;
+        let height = self.height + pad * 2;
+        let w = width as usize;
+        let h = height as usize;
+        let mut buf = vec![[0.0f32; 4]; w * h];
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let si = ((y * self.width + x) * 4) as usize;
+                let a = source[si + 3];
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let bf = (source[si] as f32 / a as f32).min(1.0);
+                let gf = (source[si + 1] as f32 / a as f32).min(1.0);
+                let rf = (source[si + 2] as f32 / a as f32).min(1.0);
+                let l = 0.2126 * rf + 0.7152 * gf + 0.0722 * bf;
+                let r1 = (l + (rf - l) * 1.40).clamp(0.0, 1.0);
+                let g1 = (l + (gf - l) * 1.40).clamp(0.0, 1.0);
+                let b1 = (l + (bf - l) * 1.40).clamp(0.0, 1.0);
+                let max_c = r1.max(g1).max(b1);
+                let (r2, g2, b2) = if max_c < 0.08 {
+                    (0.78, 0.84, 0.94)
+                } else {
+                    let (rs, gs, bs) = if max_c < 0.55 {
+                        let k = 0.55 / max_c;
+                        (r1 * k, g1 * k, b1 * k)
+                    } else {
+                        (r1, g1, b1)
+                    };
+                    (
+                        rs + (1.0 - rs) * 0.12,
+                        gs + (1.0 - gs) * 0.12,
+                        bs + (1.0 - bs) * 0.12,
+                    )
+                };
+                let di = (y + pad) as usize * w + (x + pad) as usize;
+                buf[di] = [r2 * af, g2 * af, b2 * af, af];
+            }
+        }
+        let box_r = (((12.0 * sigma * sigma / 3.0 + 1.0).sqrt() - 1.0) * 0.5)
+            .round()
+            .max(1.0) as isize;
+        let inv_win = 1.0 / (2 * box_r + 1) as f32;
+        let mut tmp = vec![[0.0f32; 4]; w * h];
+        for _ in 0..3 {
+            for y in 0..h {
+                let row = y * w;
+                let mut sum = [0.0f32; 4];
+                let init_end = (box_r as usize).min(w - 1);
+                for x in 0..=init_end {
+                    let p = buf[row + x];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    sum[3] += p[3];
+                }
+                for x in 0..w {
+                    tmp[row + x] = [
+                        sum[0] * inv_win,
+                        sum[1] * inv_win,
+                        sum[2] * inv_win,
+                        sum[3] * inv_win,
+                    ];
+                    let add_x = x as isize + box_r + 1;
+                    if add_x >= 0 && (add_x as usize) < w {
+                        let p = buf[row + add_x as usize];
+                        sum[0] += p[0];
+                        sum[1] += p[1];
+                        sum[2] += p[2];
+                        sum[3] += p[3];
+                    }
+                    let sub_x = x as isize - box_r;
+                    if sub_x >= 0 && (sub_x as usize) < w {
+                        let p = buf[row + sub_x as usize];
+                        sum[0] -= p[0];
+                        sum[1] -= p[1];
+                        sum[2] -= p[2];
+                        sum[3] -= p[3];
+                    }
+                }
+            }
+            for x in 0..w {
+                let mut sum = [0.0f32; 4];
+                let init_end = (box_r as usize).min(h - 1);
+                for y in 0..=init_end {
+                    let p = tmp[y * w + x];
+                    sum[0] += p[0];
+                    sum[1] += p[1];
+                    sum[2] += p[2];
+                    sum[3] += p[3];
+                }
+                for y in 0..h {
+                    buf[y * w + x] = [
+                        sum[0] * inv_win,
+                        sum[1] * inv_win,
+                        sum[2] * inv_win,
+                        sum[3] * inv_win,
+                    ];
+                    let add_y = y as isize + box_r + 1;
+                    if add_y >= 0 && (add_y as usize) < h {
+                        let p = tmp[add_y as usize * w + x];
+                        sum[0] += p[0];
+                        sum[1] += p[1];
+                        sum[2] += p[2];
+                        sum[3] += p[3];
+                    }
+                    let sub_y = y as isize - box_r;
+                    if sub_y >= 0 && (sub_y as usize) < h {
+                        let p = tmp[sub_y as usize * w + x];
+                        sum[0] -= p[0];
+                        sum[1] -= p[1];
+                        sum[2] -= p[2];
+                        sum[3] -= p[3];
+                    }
+                }
+            }
+        }
+        let mut pixels = vec![0u8; w * h * 4];
+        let taper_band = (pad as f32 * 0.45).max(2.0);
+        for (i, p) in buf.iter().enumerate() {
+            let a = p[3];
+            if a <= 0.0005 {
+                continue;
+            }
+            let x = i % w;
+            let y = i / w;
+            let edge_dist = (x.min(w - 1 - x)).min(y.min(h - 1 - y)) as f32;
+            let u = (edge_dist / taper_band).clamp(0.0, 1.0);
+            let edge_taper = u * u * (3.0 - 2.0 * u);
+            let out_a = ((1.0 - (-a * 1.95).exp()) * 0.85 * edge_taper).clamp(0.0, 0.85);
+            if out_a < 0.008 {
+                continue;
+            }
+            let cr = (p[0] / a).clamp(0.0, 1.0);
+            let cg = (p[1] / a).clamp(0.0, 1.0);
+            let cb = (p[2] / a).clamp(0.0, 1.0);
+            let a_u8 = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            let a_f = a_u8 as f32;
+            let oi = i * 4;
+            pixels[oi] = (cb * a_f).round().clamp(0.0, a_f) as u8;
+            pixels[oi + 1] = (cg * a_f).round().clamp(0.0, a_f) as u8;
+            pixels[oi + 2] = (cr * a_f).round().clamp(0.0, a_f) as u8;
+            pixels[oi + 3] = a_u8;
+        }
+        Some((pad, Self::from_bgra(width, height, pixels)?))
+    }
     pub fn resized(&self, size: u32) -> Option<Self> {
         if size == 0 {
             return None;

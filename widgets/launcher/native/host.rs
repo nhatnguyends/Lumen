@@ -242,6 +242,7 @@ struct App {
     icons: HashMap<String, Icon>,
     scaled_icons: HashMap<String, ((usize, u32), render::Image)>,
     icon_shadows: HashMap<String, (u32, render::Image)>,
+    pub(super) icon_glows: HashMap<String, (u32, render::Image)>,
     label_shadows: HashMap<String, (u32, render::Image)>,
     labels: HashMap<String, (LabelKey, render::Image)>,
     tile_cache: HashMap<String, (TileKey, f32, render::Image)>,
@@ -307,6 +308,48 @@ impl Drop for App {
     }
 }
 impl App {
+    pub(super) unsafe fn highlight_sprite(
+        &mut self,
+        settled_w: f32,
+        settled_h: f32,
+        radius: f32,
+        bright: bool,
+    ) -> Option<(f32, &render::Image)> {
+        let dpi = self.dpi;
+        let w_px = render::stable_dim_px(settled_w, dpi).max(1) as u32;
+        let h_px = render::stable_dim_px(settled_h, dpi).max(1) as u32;
+        let radius_q = (radius * dpi * 16.0).round() as u32;
+        let dpi_bits = dpi.to_bits();
+        let pad = (15.0 * dpi).ceil() as u32;
+        let p_dip = pad as f32 / dpi;
+
+        use std::io::Write;
+        let mut key_buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut key_buf[..]);
+        let _ = write!(cur, "hl:{w_px}:{h_px}:{radius_q}:{dpi_bits}:{bright}");
+        let len = cur.position() as usize;
+        let key_str = std::str::from_utf8(&key_buf[..len]).unwrap_or("");
+
+        if self.overlay.as_ref().is_none_or(|(k, _)| k != key_str) {
+            let width = w_px + pad * 2;
+            let height = h_px + pad * 2;
+            let sprite = Canvas::render_sprite(width, height, dpi, |c| {
+                c.hover_surface(
+                    [
+                        p_dip,
+                        p_dip,
+                        p_dip + w_px as f32 / dpi,
+                        p_dip + h_px as f32 / dpi,
+                    ],
+                    radius,
+                    1.0,
+                    bright,
+                );
+            })?;
+            self.overlay = Some((key_str.to_owned(), sprite));
+        }
+        self.overlay.as_ref().map(|(_, img)| (p_dip, img))
+    }
     unsafe fn widget_visibility(&self) -> Vec<(String, bool)> {
         self.packages
             .ids()
@@ -444,6 +487,7 @@ impl App {
             Hide(id) => {
                 if id == "launcher" {
                     self.cancel_pointer(self.hwnd);
+                    self.motion.dock_highlight_hide();
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.window_shadow.take();
                     self.frame = None;
@@ -571,6 +615,9 @@ impl App {
     }
     unsafe fn start_resize(&mut self, hwnd: HWND, edge: u32, lparam: LPARAM) {
         self.cancel_pointer(hwnd);
+        if hwnd == self.hwnd {
+            self.motion.dock_highlight_hide();
+        }
         let mut bounds: RECT = zeroed();
         GetWindowRect(hwnd, &mut bounds);
         self.resize_drag = Some(ResizeDrag {
@@ -1409,6 +1456,7 @@ impl App {
             icons: HashMap::new(),
             scaled_icons: HashMap::new(),
             icon_shadows: HashMap::new(),
+            icon_glows: HashMap::new(),
             label_shadows: HashMap::new(),
             labels: HashMap::new(),
             tile_cache: HashMap::new(),
@@ -1474,6 +1522,7 @@ impl App {
         self.scaled_icons.remove(id);
         self.tile_cache.remove(id);
         self.icon_shadows.remove(id);
+        self.icon_glows.remove(id);
         self.labels.remove(id);
         self.label_shadows.remove(id);
         self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
@@ -2544,9 +2593,9 @@ impl App {
         let clip = SaveDC(dc);
         IntersectClipRect(
             dc,
-            self.px(14),
+            self.px(6),
             self.px(self.grid_top() - 14),
-            self.px(w - 14),
+            self.px(w - 6),
             self.px(h - 14),
         );
         self.paint_tiles(
@@ -2564,7 +2613,15 @@ impl App {
         let tiles_ms = frame_started.elapsed().as_secs_f64() * 1000.;
         RestoreDC(dc, clip);
         if let Some(base) = base.as_ref().filter(|_| self.scroll.max > 0.) {
-            frame.fade_list(base, (self.grid_top() - 14) as f32, (h - 14) as f32);
+            frame.fade_list_strips(
+                base,
+                (self.grid_top() - 14) as f32,
+                (h - 14) as f32,
+                6.0,
+                w as f32 - 6.0,
+                1.0,
+                1.0,
+            );
         }
         self.list_base = base;
         self.paint_floating(dc, hwnd, w);
@@ -2952,7 +3009,25 @@ fn xy(lparam: LPARAM) -> (i32, i32) {
 unsafe fn round_window(hwnd: HWND, _scale: f32, _radius: i32) {
     SetWindowRgn(hwnd, null_mut(), 0);
 }
-thread_local! {static SEARCH_PALETTE:std::cell::Cell<Option<(HWND,HWND,HBRUSH,u32)>>=const{std::cell::Cell::new(None)};}
+thread_local! {
+    static SEARCH_PALETTE: std::cell::Cell<Option<(HWND, HWND, HBRUSH, u32)>> =
+        const { std::cell::Cell::new(None) };
+    static NC_MOUSE_TRACKED: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+fn is_nc_mouse_tracked(hwnd: HWND) -> bool {
+    NC_MOUSE_TRACKED.with(|set| set.borrow().contains(&(hwnd as usize)))
+}
+fn set_nc_mouse_tracked(hwnd: HWND, tracked: bool) {
+    NC_MOUSE_TRACKED.with(|set| {
+        let mut set = set.borrow_mut();
+        if tracked {
+            set.insert(hwnd as usize);
+        } else {
+            set.remove(&(hwnd as usize));
+        }
+    });
+}
 // This subclass paints only our own search control's empty-state hint. It is
 // local to this Edit HWND, with no keyboard hooks or global input observation.
 unsafe extern "system" fn search_proc(
@@ -3155,6 +3230,7 @@ unsafe fn sync_display_change(hwnd: HWND, pointer: *const RefCell<App>) {
             app.label_shadows.clear();
             app.scaled_icons.clear();
             app.icon_shadows.clear();
+            app.icon_glows.clear();
             app.zoomed_icons.clear();
             app.zoomed_icons_2x.clear();
             app.zoomed_labels.clear();
@@ -3662,10 +3738,19 @@ unsafe extern "system" fn wndproc(
             if let Some(selection) = &mut app.group_selection {
                 selection.pressed = None;
             }
+            let focused_own_child = message == WM_KILLFOCUS
+                && wparam != 0
+                && ((!app.edit.is_null() && wparam as HWND == app.edit)
+                    || app
+                        .popup
+                        .as_ref()
+                        .is_some_and(|p| !p.edit.is_null() && p.edit == wparam as HWND));
             if !app.popup.as_ref().is_some_and(|p| p.edit == wparam as HWND) {
                 app.close_popup(hwnd);
             }
-            app.cancel_pointer(hwnd);
+            if !focused_own_child {
+                app.cancel_pointer(hwnd);
+            }
             if message == WM_CANCELMODE {
                 ReleaseCapture();
             }
@@ -3792,9 +3877,7 @@ unsafe extern "system" fn wndproc(
             app.selected = 0;
             app.scroll.snap(0.);
             let now = app.now();
-            let p = app.pointer;
-            app.motion.hover(None, p, now);
-            app.hover = None;
+            app.sync_or_exit_highlight_after_filter(hwnd, now);
             app.arm_motion(hwnd);
             if !app.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
@@ -3865,6 +3948,12 @@ unsafe extern "system" fn wndproc(
                     SetFocus(hwnd);
                     app.add_pressed = true;
                     let now = app.now();
+                    if app.motion.dock_highlight_active_target_id() != Some("__add") {
+                        let center = app.tile_content_center(hwnd, pos, "__add", now);
+                        let suppress = app.scroll.moving(now);
+                        app.motion
+                            .dock_highlight_to("__add", center, suppress, now);
+                    }
                     app.motion.press(Some("__add".into()), now);
                     app.arm_motion(hwnd);
                     SetCapture(hwnd);
@@ -3884,6 +3973,16 @@ unsafe extern "system" fn wndproc(
             let (x, y) = xy(lparam);
             let dpi = app.dpi;
             app.widget_hover(hwnd, true);
+            if !app.mouse_tracked {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tracking);
+                app.mouse_tracked = true;
+            }
             if app.popup_move(hwnd, [x as f32 / dpi, y as f32 / dpi]) {
                 return 0;
             }
@@ -3900,25 +3999,48 @@ unsafe extern "system" fn wndproc(
             } else {
                 app.pointer_move(hwnd, [x as f32 / dpi, y as f32 / dpi]);
             }
-            if !app.mouse_tracked {
+            0
+        }
+        WM_NCMOUSEMOVE => {
+            let (sx, sy) = xy(lparam);
+            let mut pt = POINT { x: sx, y: sy };
+            ScreenToClient(hwnd, &mut pt);
+            let p = [pt.x as f32 / app.dpi, pt.y as f32 / app.dpi];
+            let (w, h) = app.dimensions(hwnd);
+            let inside =
+                crate::compositor::distance(p[0], p[1], w as f32, h as f32, 34., 4.) <= 0.;
+            app.widget_hover(hwnd, inside);
+            if inside
+                && app.resize_drag.is_none()
+                && app.tile_drag.is_none()
+                && app.bar_drag.is_none()
+                && app.popup.is_none()
+            {
+                app.hover_tile(hwnd, p);
+            }
+            if inside && !is_nc_mouse_tracked(hwnd) {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
                     hwndTrack: hwnd,
                     dwHoverTime: 0,
                 };
-                TrackMouseEvent(&mut tracking);
-                app.mouse_tracked = true;
+                if TrackMouseEvent(&mut tracking) != 0 {
+                    set_nc_mouse_tracked(hwnd, true);
+                }
             }
+            drop(app);
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_NCMOUSELEAVE => {
+            set_nc_mouse_tracked(hwnd, false);
+            app.check_widget_pointer(hwnd);
             0
         }
         WM_MOUSELEAVE => {
             app.mouse_tracked = false;
-            app.check_widget_pointer(hwnd);
             app.popup_leave(hwnd);
-            if app.tile_drag.is_none() {
-                app.hover_tile(hwnd, [-1000., -1000.]);
-            }
+            app.check_widget_pointer(hwnd);
             0
         }
         popup::POPUP_KEY => {
@@ -4401,6 +4523,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_NCDESTROY => {
+            set_nc_mouse_tracked(hwnd, false);
             crate::gpu::remove_surface(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -4717,6 +4840,7 @@ pub fn run() -> Result<(), String> {
             icons: HashMap::new(),
             scaled_icons: HashMap::new(),
             icon_shadows: HashMap::new(),
+            icon_glows: HashMap::new(),
             label_shadows: HashMap::new(),
             labels: HashMap::new(),
             tile_cache: HashMap::new(),

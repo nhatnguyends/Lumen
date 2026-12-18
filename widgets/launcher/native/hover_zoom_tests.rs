@@ -125,6 +125,7 @@ pub(super) fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>)
         icons: HashMap::new(),
         scaled_icons: HashMap::new(),
         icon_shadows: HashMap::new(),
+        icon_glows: HashMap::new(),
         label_shadows: HashMap::new(),
         labels: HashMap::new(),
         tile_cache: HashMap::new(),
@@ -2902,4 +2903,1698 @@ fn recycle_bin_cache_icon_and_state_transition_switch_rendered_pngs_and_clear_ca
     }
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+struct M4GlobalReset {
+    liquid: bool,
+    frosted: bool,
+    low_power: bool,
+}
+
+impl M4GlobalReset {
+    fn enter(liquid: bool, frosted: bool, low_power: bool) -> Self {
+        let prev = Self {
+            liquid: crate::glass::liquid_glass(),
+            frosted: crate::glass::frosted_glass(),
+            low_power: crate::motion::low_power(),
+        };
+        crate::glass::set_liquid_glass(liquid);
+        crate::glass::set_frosted_glass(frosted);
+        crate::motion::set_low_power(low_power);
+        prev
+    }
+}
+
+impl Drop for M4GlobalReset {
+    fn drop(&mut self) {
+        crate::glass::set_liquid_glass(self.liquid);
+        crate::glass::set_frosted_glass(self.frosted);
+        crate::motion::set_low_power(self.low_power);
+    }
+}
+
+struct LayeredHwnd(HWND);
+
+impl LayeredHwnd {
+    unsafe fn new(x: i32, y: i32, width_dip: i32, height_dip: i32, dpi: f32) -> Self {
+        let px_w = (width_dip as f32 * dpi).ceil() as i32;
+        let px_h = (height_dip as f32 * dpi).ceil() as i32;
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wide("STATIC").as_ptr(),
+            wide("Lumen M4 hover highlight test").as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            px_w,
+            px_h,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!hwnd.is_null(), "failed to create layered test HWND");
+        Self(hwnd)
+    }
+}
+
+impl Drop for LayeredHwnd {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() && IsWindow(self.0) != 0 {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                DestroyWindow(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn attach_child_edit(app: &mut App, hwnd: HWND) -> HWND {
+    let edit = CreateWindowExW(
+        0,
+        wide("EDIT").as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD,
+        58,
+        26,
+        160,
+        23,
+        hwnd,
+        SEARCH_ID as HMENU,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    assert!(!edit.is_null(), "failed to create child EDIT");
+    app.edit = edit;
+    edit
+}
+
+unsafe fn expected_tile_bounds(app: &App, hwnd: HWND, pos: usize, scroll: f32) -> [f32; 4] {
+    let (w, _) = app.dimensions(hwnd);
+    let columns = app.columns(hwnd);
+    let cell = (w - 26) / columns as i32;
+    let row = app.row_height();
+    let top = app.grid_top();
+    let (_, grid_layout) = app.cached_visible_and_layout(hwnd);
+    let (col, sr) = grid_layout
+        .cells
+        .get(pos)
+        .copied()
+        .unwrap_or((pos % columns, pos / columns));
+    let x = (16 + col as i32 * cell) as f32;
+    let y = (top + sr as i32 * row) as f32 - scroll;
+    [x, y, x + cell as f32 - 6.0, y + row as f32 - 4.0]
+}
+
+fn fixed_highlight_dims(tile_w: f32, tile_h: f32, icon_size: i32) -> (f32, f32, f32) {
+    let sw = (tile_w + 12.0).max(icon_size as f32 * 1.25 + 16.0);
+    let sh = tile_h + (icon_size as f32 * 0.25).max(12.0) + 2.0;
+    let sr = 20.0_f32.min(sw.min(sh) * 0.5);
+    (sw, sh, sr)
+}
+
+unsafe fn paint_highlight_test_frame(
+    app: &mut App,
+    hwnd: HWND,
+    w: i32,
+    h: i32,
+    bg_color_bgr: u32,
+) -> Vec<u8> {
+    let dpi = app.dpi;
+    let px_w = (w as f32 * dpi).ceil() as i32;
+    let px_h = (h as f32 * dpi).ceil() as i32;
+    let mut bg = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+    let brush = CreateSolidBrush(bg_color_bgr);
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: px_w,
+        bottom: px_h,
+    };
+    FillRect(bg.dc, &full, brush);
+    DeleteObject(brush);
+    for p in bg.pixels_mut().chunks_exact_mut(4) {
+        p[3] = 255;
+    }
+    app.background = Some(bg);
+    let mut frame = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+    frame.copy_from(app.background.as_ref().unwrap().dc);
+    if app.dock.opacity < 100.0 {
+        frame.background_alpha((app.dock.opacity * 2.55).round() as u8);
+    }
+    let clip = SaveDC(frame.dc);
+    IntersectClipRect(
+        frame.dc,
+        (6.0 * dpi).round() as i32,
+        ((app.grid_top() - 14) as f32 * dpi).round() as i32,
+        ((w - 6) as f32 * dpi).round() as i32,
+        ((h - 14) as f32 * dpi).round() as i32,
+    );
+    app.paint_tiles(frame.dc, hwnd, w, h, px_w, px_h, false, false, String::new());
+    render::flush(frame.dc);
+    RestoreDC(frame.dc, clip);
+    frame.snapshot()
+}
+
+fn write_patterned_wallpaper_png(path: &std::path::Path, w: u32, h: u32) {
+    let img = image::RgbaImage::from_fn(w, h, |x, y| {
+        let u = x as f32 / w.max(1) as f32;
+        let v = y as f32 / h.max(1) as f32;
+        let stripe = (((x / 32) + (y / 32)) % 2) as f32;
+        let r = (30.0 + 180.0 * u + 35.0 * stripe).clamp(0.0, 255.0) as u8;
+        let g = (48.0 + 140.0 * v + 25.0 * (1.0 - stripe)).clamp(0.0, 255.0) as u8;
+        let b = (90.0 + 150.0 * (1.0 - u) * (1.0 - v)).clamp(0.0, 255.0) as u8;
+        image::Rgba([r, g, b, 255])
+    });
+    img.save(path).expect("write patterned wallpaper PNG");
+}
+
+#[test]
+fn single_highlight_tracks_hovered_tile_bounds_across_scroll_dpi_and_columns() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    for dpi in [1.0f32, 1.25, 1.75, 2.0] {
+        unsafe {
+            let (w, h) = (560, 340);
+            let test_hwnd = TestHwnd::new(w, h, dpi);
+            let items: Vec<Item> = (0..18)
+                .map(|i| make_test_item(&format!("t{i}"), &format!("Tile {i}")))
+                .collect();
+            let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+            app.dock.columns = 5;
+            for i in 0..18 {
+                app.icons
+                    .insert(format!("t{i}"), Icon::Image(synthesize_detailed_icon()));
+            }
+            app.paint_time = 0.0;
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            assert!(app.scroll.max > 0.0, "dpi={dpi}: expected scrollable grid");
+
+            // Hover tile 6 (row 1, col 1 at 5 columns) with non-zero scroll offset.
+            let scroll_y = 46.5f32;
+            app.scroll.snap(scroll_y);
+            let r_tile6 = expected_tile_bounds(&app, test_hwnd.0, 6, scroll_y);
+            let ptr = [
+                (r_tile6[0] + r_tile6[2]) * 0.5,
+                (r_tile6[1] + r_tile6[3]) * 0.5,
+            ];
+            app.hover_tile(test_hwnd.0, ptr);
+            assert_eq!(app.motion.dock_highlight_active_target_id(), Some("t6"));
+            let content_c6 = [ptr[0], ptr[1] + scroll_y];
+
+            // Settle highlight at t = now + 500ms and render both hovered & unhovered frames.
+            let settled_t = app.now() + 500.0;
+            app.motion.dock_highlight_to("t6", content_c6, false, settled_t - 500.0);
+            app.motion.tick(settled_t);
+            let sample = app.motion.dock_highlight_sample(settled_t);
+            assert_eq!(sample.phase, crate::motion::HighlightPhase::Settled);
+            assert!((sample.center[0] - content_c6[0]).abs() < 0.05);
+            assert!((sample.center[1] - content_c6[1]).abs() < 0.05);
+
+            app.paint_time = settled_t;
+            let with_hl = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            app.motion.dock_highlight_hide();
+            let without_hl = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+
+            // Verify highlight difference is confined strictly to the single hovered tile's rect!
+            let px_w = (w as f32 * dpi).ceil() as usize;
+            let px_h = (h as f32 * dpi).ceil() as usize;
+            let (sw, sh, _) = fixed_highlight_dims(
+                r_tile6[2] - r_tile6[0],
+                r_tile6[3] - r_tile6[1],
+                app.dock.icon_size,
+            );
+            let box_w = sw.max(r_tile6[2] - r_tile6[0] + 12.0);
+            let box_h = sh.max(r_tile6[3] - r_tile6[1] + 14.0);
+            let screen_cy = content_c6[1] - scroll_y;
+            let pad_dip = 18.0;
+            let x0 = ((content_c6[0] - box_w * 0.5 - pad_dip) * dpi).floor().max(0.0) as usize;
+            let x1 = ((content_c6[0] + box_w * 0.5 + pad_dip) * dpi).ceil().min(px_w as f32) as usize;
+            let y0 = ((screen_cy - box_h * 0.5 - pad_dip) * dpi).floor().max(0.0) as usize;
+            let y1 = ((screen_cy + box_h * 0.5 + pad_dip) * dpi).ceil().min(px_h as f32) as usize;
+            let mut inside_diff = 0usize;
+            let mut outside_diff = 0usize;
+            for y in 0..px_h {
+                for x in 0..px_w {
+                    let i = (y * px_w + x) * 4;
+                    let d = with_hl[i].abs_diff(without_hl[i]) as u32
+                        + with_hl[i + 1].abs_diff(without_hl[i + 1]) as u32
+                        + with_hl[i + 2].abs_diff(without_hl[i + 2]) as u32;
+                    if d > 2 {
+                        if x >= x0 && x <= x1 && y >= y0 && y <= y1 {
+                            inside_diff += 1;
+                        } else {
+                            outside_diff += 1;
+                        }
+                    }
+                }
+            }
+            assert!(inside_diff > 40, "dpi={dpi}: expected visible single highlight around t6");
+            assert_eq!(
+                outside_diff, 0,
+                "dpi={dpi}: found {outside_diff} changed pixels outside single hovered tile highlight"
+            );
+
+            // Layout/column change: change columns 5 -> 3; first paint starts 260 ms FLIP, second paint after FLIP settles verifies re-centering.
+            app.motion.dock_highlight_to("t6", content_c6, false, settled_t - 500.0);
+            app.motion.tick(settled_t);
+            app.dock.columns = 3;
+            app.bump_dock_revision();
+            app.paint_time = settled_t;
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let settle_layout_t = settled_t + 300.0;
+            app.paint_time = settle_layout_t;
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let new_r6 = expected_tile_bounds(&app, test_hwnd.0, 6, scroll_y);
+            let new_c6 = [
+                (new_r6[0] + new_r6[2]) * 0.5,
+                (new_r6[1] + new_r6[3]) * 0.5 + scroll_y,
+            ];
+            let synced = app.motion.dock_highlight_sample(settle_layout_t);
+            assert_eq!(synced.target_id.as_deref(), Some("t6"));
+            assert!(
+                (synced.center[0] - new_c6[0]).abs() < 0.1
+                    && (synced.center[1] - new_c6[1]).abs() < 0.1,
+                "dpi={dpi}: highlight failed to recenter on column change: {:?} vs {:?}",
+                synced.center,
+                new_c6
+            );
+        }
+    }
+}
+
+#[test]
+fn highlight_entry_gap_header_coalescing_exit_and_reentry_continuity() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+
+    unsafe {
+        let dpi = 1.25f32;
+        let (w, h) = (560, 360);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("a", "Alpha"),
+            make_test_item("b", "Beta"),
+        ];
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+
+        // Pre-populate tile bounds and move pointer onto tile A.
+        let r_a = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let r_b = expected_tile_bounds(&app, test_hwnd.0, 1, 0.0);
+        let p_a1 = [(r_a[0] + r_a[2]) * 0.5, (r_a[1] + r_a[3]) * 0.5];
+        let p_a2 = [p_a1[0] + 6.0, p_a1[1] - 4.0];
+        let p_b = [(r_b[0] + r_b[2]) * 0.5, (r_b[1] + r_b[3]) * 0.5];
+        // Unoccupied column slot gap on row 0 (col 4) and header band inside dock.
+        let p_gap1 = [w as f32 - 36.0, p_a1[1]];
+        let p_gap2 = [w as f32 - 42.0, p_a1[1] + 5.0];
+        let p_header = [w as f32 * 0.45, 36.0];
+        let p_caption = [w as f32 * 0.45, 8.0];
+
+        app.hover_tile(test_hwnd.0, p_a1);
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("a"));
+        assert_eq!(app.hover, Some(0));
+
+        // Force highlight into Settled state and clear timers/invalidation to test coalescing cleanly.
+        let settle_t = app.now() + 500.0;
+        app.motion.dock_highlight_to("a", p_a1, false, settle_t - 500.0);
+        app.motion.tick(settle_t);
+        assert_eq!(
+            app.motion.dock_highlight_sample(settle_t).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+        KillTimer(test_hwnd.0, interactions::MOTION_TIMER);
+        app.motion.timer_running = false;
+        app.motion.clock = None;
+
+        // 1) Moving pointer inside the same tile A coalesces: no retarget, no timer arm/redraw.
+        app.hover_tile(test_hwnd.0, p_a2);
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("a"));
+        assert!(!app.motion.timer_running, "same-tile hover must not arm motion timer");
+        assert!(app.motion.clock.is_none(), "same-tile hover must not start FrameClock");
+
+        // 2) Crossing unoccupied gap / dock header / HTCAPTION strip retains active target at full opacity.
+        for &p in &[p_gap1, p_gap2, p_header, p_caption] {
+            app.hover_tile(test_hwnd.0, p);
+            assert_eq!(app.hover, None);
+            assert_eq!(
+                app.motion.dock_highlight_active_target_id(),
+                Some("a"),
+                "highlight must stay on last tile over gap/header {p:?}"
+            );
+            let s = app.motion.dock_highlight_sample(settle_t);
+            assert!((s.opacity - 1.0).abs() < 1e-5);
+            assert!(!app.motion.timer_running, "gap/header hover must coalesce");
+            assert!(app.motion.clock.is_none());
+        }
+
+        // 3) Returning across gap onto the same tile A (A -> gap -> A) produces zero redundant retarget/redraw.
+        app.hover_tile(test_hwnd.0, p_a1);
+        assert_eq!(app.hover, Some(0));
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("a"));
+        assert!(!app.motion.timer_running, "A -> gap -> A must coalesce");
+        assert!(app.motion.clock.is_none());
+
+        // 4) Moving to tile B retargets cleanly, keeps full opacity 1.0, and arms motion/redraw.
+        app.hover_tile(test_hwnd.0, p_b);
+        assert_eq!(app.hover, Some(1));
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("b"));
+        assert!(app.motion.timer_running);
+        assert!(app.motion.clock.is_some());
+        let between = app.motion.dock_highlight_sample(app.now() + 20.0);
+        assert!((between.opacity - 1.0).abs() < 1e-5);
+
+        // 5) Leaving dock rounded bounds exits highlight in place, and mid-exit re-entry continues smoothly.
+        app.hover_tile(test_hwnd.0, [1.0, 1.0]); // outside 34-DIP rounded corner
+        assert_eq!(app.motion.dock_highlight_active_target_id(), None);
+
+        // Deterministic state-machine check for entry -> exit -> mid-exit re-entry (same & different tile).
+        let mut m = crate::motion::Motion::default();
+        m.dock_highlight_to("a", p_a1, false, 0.0);
+        let e_mid = m.dock_highlight_sample(52.5);
+        assert_eq!(e_mid.phase, crate::motion::HighlightPhase::Entering);
+        assert!((e_mid.opacity - 0.9375).abs() < 1e-4);
+        assert!((e_mid.squeeze - 0.996875).abs() < 1e-4);
+        m.tick(105.0);
+
+        m.dock_highlight_exit(200.0);
+        let ex_mid = m.dock_highlight_sample(270.0);
+        assert_eq!(ex_mid.phase, crate::motion::HighlightPhase::Exiting);
+        assert_eq!(ex_mid.center, p_a1);
+        assert!((ex_mid.opacity - 0.5).abs() < 1e-4);
+        assert!((ex_mid.squeeze - 0.975).abs() < 1e-4);
+
+        // Same-tile re-entry preserves current opacity/squeeze/expand.
+        m.dock_highlight_to("a", p_a1, false, 270.0);
+        let re_same = m.dock_highlight_sample(270.0);
+        assert!((re_same.opacity - ex_mid.opacity).abs() < 1e-4);
+        assert!((re_same.squeeze - ex_mid.squeeze).abs() < 1e-4);
+        assert!((re_same.expand - ex_mid.expand).abs() < 1e-4);
+        assert_eq!(m.dock_highlight_sample(375.0).phase, crate::motion::HighlightPhase::Settled);
+
+        // Different-tile re-entry glides from frozen position while continuing opacity -> 1.0.
+        m.dock_highlight_exit(400.0);
+        let ex2 = m.dock_highlight_sample(470.0);
+        m.dock_highlight_to("b", p_b, false, 470.0);
+        let re_diff = m.dock_highlight_sample(470.0);
+        assert_eq!(re_diff.phase, crate::motion::HighlightPhase::Gliding);
+        assert_eq!(re_diff.center, ex2.center);
+        assert!((re_diff.opacity - ex2.opacity).abs() < 1e-4);
+        assert_eq!(m.dock_highlight_sample(775.0).phase, crate::motion::HighlightPhase::Settled);
+
+        // Full exit reaches Hidden at +140ms; tile zoom shrink finishes at +220ms.
+        m.dock_highlight_exit(800.0);
+        assert!(m.tick(939.0));
+        assert_eq!(m.dock_highlight_sample(940.0).phase, crate::motion::HighlightPhase::Hidden);
+        assert!(!m.tick(1020.0));
+    }
+}
+
+#[test]
+fn nonclient_focus_search_filter_add_group_and_distinct_keyboard_focus() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 360);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("alpha", "Alpha"),
+            make_test_item("beta", "Beta"),
+            make_test_item("gamma", "Gamma"),
+        ];
+        let cell = Box::new(RefCell::new(make_test_app(test_hwnd.0, dpi, false, items)));
+        let edit_hwnd = {
+            let mut app = cell.borrow_mut();
+            for id in ["alpha", "beta", "gamma"] {
+                app.icons
+                    .insert(id.into(), Icon::Image(synthesize_detailed_icon()));
+            }
+            attach_child_edit(&mut app, test_hwnd.0)
+        };
+        SetWindowLongPtrW(
+            test_hwnd.0,
+            GWLP_USERDATA,
+            (&*cell as *const RefCell<App>) as isize,
+        );
+
+        let r0 = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 0, 0.0);
+        let r1 = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 1, 0.0);
+        let r_add = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 3, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let c1 = [(r1[0] + r1[2]) * 0.5, (r1[1] + r1[3]) * 0.5];
+        let c_add = [(r_add[0] + r_add[2]) * 0.5, (r_add[1] + r_add[3]) * 0.5];
+
+        // 1) WM_KILLFOCUS to app.edit preserves highlight; external WM_KILLFOCUS exits.
+        cell.borrow_mut().hover_tile(test_hwnd.0, c0);
+        assert_eq!(cell.borrow().motion.dock_highlight_active_target_id(), Some("alpha"));
+        wndproc(test_hwnd.0, WM_KILLFOCUS, edit_hwnd as usize, 0);
+        assert_eq!(
+            cell.borrow().motion.dock_highlight_active_target_id(),
+            Some("alpha"),
+            "WM_KILLFOCUS to own search edit must preserve highlight"
+        );
+        wndproc(test_hwnd.0, WM_KILLFOCUS, 0, 0);
+        assert_eq!(
+            cell.borrow().motion.dock_highlight_active_target_id(),
+            None,
+            "external WM_KILLFOCUS must exit highlight"
+        );
+
+        // 2) WM_NCMOUSEMOVE in header keeps highlight; WM_NCMOUSELEAVE exits when cursor is outside.
+        cell.borrow_mut().hover_tile(test_hwnd.0, c0);
+        assert_eq!(cell.borrow().motion.dock_highlight_active_target_id(), Some("alpha"));
+        let mut wr: RECT = zeroed();
+        GetWindowRect(test_hwnd.0, &mut wr);
+        let nc_pt = ((wr.top + 8) << 16) | ((wr.left + 120) & 0xffff);
+        wndproc(test_hwnd.0, WM_NCMOUSEMOVE, HTCAPTION as usize, nc_pt as isize);
+        assert_eq!(cell.borrow().motion.dock_highlight_active_target_id(), Some("alpha"));
+        wndproc(test_hwnd.0, WM_NCMOUSELEAVE, 0, 0);
+        assert_eq!(
+            cell.borrow().motion.dock_highlight_active_target_id(),
+            None,
+            "WM_NCMOUSELEAVE with cursor outside TestHwnd must exit highlight"
+        );
+
+        // 3) EN_CHANGE filtering keeps highlight when target remains visible and exits when filtered out.
+        cell.borrow_mut().hover_tile(test_hwnd.0, c1);
+        assert_eq!(cell.borrow().motion.dock_highlight_active_target_id(), Some("beta"));
+        SetWindowTextW(edit_hwnd, wide("be").as_ptr());
+        wndproc(
+            test_hwnd.0,
+            WM_COMMAND,
+            ((EN_CHANGE as usize) << 16) | SEARCH_ID,
+            edit_hwnd as isize,
+        );
+        assert_eq!(
+            cell.borrow().motion.dock_highlight_active_target_id(),
+            Some("beta"),
+            "EN_CHANGE keeping 'beta' visible must retain highlight"
+        );
+        SetWindowTextW(edit_hwnd, wide("zzz").as_ptr());
+        wndproc(
+            test_hwnd.0,
+            WM_COMMAND,
+            ((EN_CHANGE as usize) << 16) | SEARCH_ID,
+            edit_hwnd as isize,
+        );
+        assert_eq!(
+            cell.borrow().motion.dock_highlight_active_target_id(),
+            None,
+            "EN_CHANGE filtering out 'beta' must exit highlight"
+        );
+        SetWindowTextW(edit_hwnd, wide("").as_ptr());
+        wndproc(
+            test_hwnd.0,
+            WM_COMMAND,
+            ((EN_CHANGE as usize) << 16) | SEARCH_ID,
+            edit_hwnd as isize,
+        );
+
+        // 4) "__add" tile uses the single gliding highlight.
+        {
+            let mut app = cell.borrow_mut();
+            app.hover_tile(test_hwnd.0, c_add);
+            assert_eq!(app.motion.dock_highlight_active_target_id(), Some("__add"));
+            let t = app.now() + 500.0;
+            app.motion.dock_highlight_to("__add", c_add, false, t - 500.0);
+            app.motion.tick(t);
+            app.paint_time = t;
+            let with_hl = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            app.motion.dock_highlight_hide();
+            let without_hl = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let changed = with_hl
+                .chunks_exact(4)
+                .zip(without_hl.chunks_exact(4))
+                .filter(|(a, b)| {
+                    a[0].abs_diff(b[0]) as u32
+                        + a[1].abs_diff(b[1]) as u32
+                        + a[2].abs_diff(b[2]) as u32
+                        > 4
+                })
+                .count();
+            assert!(changed > 50, "single highlight must render on __add tile");
+        }
+
+        // 5) group_selection suppresses 1.25x icon expand while keeping checkboxes crisp.
+        {
+            let mut app = cell.borrow_mut();
+            app.begin_group_selection(test_hwnd.0, "alpha");
+            let gs_t = app.now() + 500.0;
+            app.motion.dock_highlight_to("beta", c1, false, gs_t - 500.0);
+            app.motion.tick(gs_t);
+            app.paint_time = gs_t;
+            // Clear zoomed caches so we verify paint_tiles did NOT render zoomed icon during group_selection.
+            app.zoomed_icons.clear();
+            app.zoomed_icons_2x.clear();
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            assert!(
+                app.zoomed_icons.is_empty() && app.zoomed_icons_2x.is_empty(),
+                "group_selection must suppress 1.25x icon expand"
+            );
+            app.finish_group_selection(test_hwnd.0, false);
+        }
+
+        // 6) Click, Ctrl+select, context menu, drag-and-drop, and visually distinct keyboard_selection.
+        {
+            let mut app = cell.borrow_mut();
+            // Keyboard focus on tile 1 (Beta) while pointer highlight is on tile 0 (Alpha).
+            app.key(test_hwnd.0, 0x27); // Right arrow -> selected = 1, keyboard_selection = true
+            assert!(app.keyboard_selection);
+            assert_eq!(app.selected, 1);
+            app.hover_tile(test_hwnd.0, c0);
+            assert_eq!(app.motion.dock_highlight_active_target_id(), Some("alpha"));
+            let t = app.now() + 500.0;
+            app.motion.dock_highlight_to("alpha", c0, false, t - 500.0);
+            app.motion.tick(t);
+            app.paint_time = t;
+            let kb_and_hover =
+                paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            app.keyboard_selection = false;
+            let hover_only =
+                paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let kb_diff = kb_and_hover
+                .chunks_exact(4)
+                .zip(hover_only.chunks_exact(4))
+                .filter(|(a, b)| {
+                    a[0].abs_diff(b[0]) as u32
+                        + a[1].abs_diff(b[1]) as u32
+                        + a[2].abs_diff(b[2]) as u32
+                        > 4
+                })
+                .count();
+            assert!(
+                kb_diff > 20,
+                "keyboard_selection must render a distinct focus ring on tile 1"
+            );
+            assert_eq!(
+                app.motion.dock_highlight_active_target_id(),
+                Some("alpha"),
+                "keyboard_selection must not steal pointer hover highlight"
+            );
+
+            // Drag activation exits highlight; pointer_up commits reorder and resumes hover_tile.
+            app.pointer_down(test_hwnd.0, 0, c0, false);
+            assert!(app.tile_drag.is_some());
+            app.pointer_move(test_hwnd.0, [c1[0] + 10.0, c1[1]]);
+            assert!(app.tile_drag.as_ref().is_some_and(|d| d.active));
+            assert_eq!(app.motion.dock_highlight_active_target_id(), None);
+            app.pointer_up(test_hwnd.0);
+            assert!(app.tile_drag.is_none());
+            assert_eq!(app.dock.items[0].id, "beta");
+
+            // Context menu opens for hit tile; click launches when not dragged.
+            app.open_context_menu_for_hit(test_hwnd.0, 60, 110, Some(0), false);
+            assert!(app.popup.as_ref().is_some_and(|p| p.targets_item("beta")));
+            app.close_popup(test_hwnd.0);
+            app.suppress_click_until = 0.0;
+            app.pointer_down(test_hwnd.0, 0, c0, false);
+            app.pointer_up(test_hwnd.0);
+            assert_eq!(app.pending_launch.as_deref(), Some("beta"));
+            app.pending_launch = None;
+        }
+
+        SetWindowLongPtrW(test_hwnd.0, GWLP_USERDATA, 0);
+    }
+}
+
+#[test]
+fn glide_hermite_curve_squeeze_zero_dwell_expand_and_fixed_highlight_size() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    // 1) Pure state-machine timing: 200 ms Hermite (~2% @ 17 ms, ~16% @ 50 ms), ~90% squeeze, 0 dwell -> 105 ms expand.
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [100.0, 100.0], false, 0.0);
+    m.tick(105.0);
+    m.dock_highlight_to("b", [200.0, 100.0], false, 200.0);
+
+    let s17 = m.dock_highlight_sample(217.0);
+    let frac17 = (s17.center[0] - 100.0) / 100.0;
+    assert!(
+        (0.225..=0.245).contains(&frac17),
+        "expected ~23.4% ease-out at 17 ms, got {frac17:.5}"
+    );
+    let s50 = m.dock_highlight_sample(250.0);
+    let frac50 = (s50.center[0] - 100.0) / 100.0;
+    assert!(
+        (0.570..=0.585).contains(&frac50),
+        "expected ~57.8% ease-out at 50 ms, got {frac50:.5}"
+    );
+    let s90 = m.dock_highlight_sample(290.0);
+    assert!((s90.squeeze - 0.95).abs() < 1e-4, "expected ~0.95 squeeze, got {}", s90.squeeze);
+    assert!(s90.expand.abs() < 1e-5);
+
+    let s200 = m.dock_highlight_sample(400.0);
+    assert_eq!(s200.phase, crate::motion::HighlightPhase::Expanding);
+    assert!((s200.center[0] - 200.0).abs() < 1e-4);
+    assert!(s200.velocity[0].abs() < 1e-5);
+    assert!(s200.expand.abs() < 1e-5);
+
+    let s252 = m.dock_highlight_sample(452.5);
+    assert!((s252.expand - 0.9375).abs() < 1e-4);
+
+    let s305 = m.dock_highlight_sample(505.0);
+    assert_eq!(s305.phase, crate::motion::HighlightPhase::Settled);
+    assert!((s305.squeeze - 1.0).abs() < 1e-5);
+    assert!((s305.expand - 1.0).abs() < 1e-5);
+
+    // 2) Fixed settled highlight size independent of label length across grid sizes.
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (480, 320);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("short", "X"),
+            make_test_item("long", "Extremely Long Application Name That Truncates"),
+        ];
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.icons.insert("short".into(), Icon::Image(synthesize_detailed_icon()));
+        app.icons.insert("long".into(), Icon::Image(synthesize_detailed_icon()));
+
+        let bbox_of_highlight = |app: &mut App, pos: usize, id: &str| -> (usize, usize) {
+            app.motion.dock_highlight_hide();
+            let base_px = paint_highlight_test_frame(app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let r = expected_tile_bounds(app, test_hwnd.0, pos, 0.0);
+            let c = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
+            app.motion.dock_highlight_to(id, c, false, -500.0);
+            app.motion.tick(0.0);
+            app.paint_time = 0.0;
+            let hl_px = paint_highlight_test_frame(app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let i = (y * w as usize + x) * 4;
+                    let diff = hl_px[i].abs_diff(base_px[i]) as u32
+                        + hl_px[i + 1].abs_diff(base_px[i + 1]) as u32
+                        + hl_px[i + 2].abs_diff(base_px[i + 2]) as u32;
+                    if diff > 6 {
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                }
+            }
+            (x1 - x0 + 1, y1 - y0 + 1)
+        };
+
+        let (sw, sh) = bbox_of_highlight(&mut app, 0, "short");
+        let (lw, lh) = bbox_of_highlight(&mut app, 1, "long");
+        assert_eq!(
+            (sw, sh),
+            (lw, lh),
+            "settled highlight dimensions must be identical regardless of label length: ({sw},{sh}) vs ({lw},{lh})"
+        );
+    }
+}
+
+#[test]
+fn same_direction_retarget_regression_continuity_no_overshoot_and_flyby() {
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [80.0, 120.0], false, 0.0);
+    m.tick(105.0);
+
+    // Begin glide A -> B [240, 120] at t=200.
+    m.dock_highlight_to("b", [240.0, 120.0], false, 200.0);
+    let eps = 0.001;
+    let t_ret = 275.0;
+    let before = m.dock_highlight_sample(t_ret - eps);
+    assert!(before.velocity[0] > 0.3, "expected positive forward velocity before retarget");
+
+    // Same-direction retarget to C [560, 120].
+    m.dock_highlight_to("c", [560.0, 120.0], false, t_ret);
+    let after = m.dock_highlight_sample(t_ret + eps);
+    assert!(
+        (after.center[0] - before.center[0]).abs() < 0.01,
+        "position discontinuity on retarget: {} -> {}",
+        before.center[0],
+        after.center[0]
+    );
+    assert!(
+        (after.velocity[0] - before.velocity[0]).abs() < 0.01,
+        "forward velocity discontinuity on retarget: {} -> {}",
+        before.velocity[0],
+        after.velocity[0]
+    );
+    assert!(after.squeeze <= 0.955);
+    assert!((after.opacity - 1.0).abs() < 1e-5);
+
+    // Fly-by retargets keep squeeze ~0.95 and full opacity 1.0.
+    for (idx, (id, x)) in [("d", 680.0f32), ("e", 820.0)].into_iter().enumerate() {
+        let t = 320.0 + idx as f64 * 45.0;
+        m.dock_highlight_to(id, [x, 120.0], false, t);
+        let s = m.dock_highlight_sample(t + 1.0);
+        assert_eq!(s.phase, crate::motion::HighlightPhase::Gliding);
+        assert!((s.squeeze - 0.95).abs() < 1e-3, "flyby {id} squeeze={}", s.squeeze);
+        assert!((s.opacity - 1.0).abs() < 1e-5);
+    }
+
+    // Exact settlement at destination E [820, 120].
+    let end = m.dock_highlight_sample(365.0 + 305.0);
+    assert_eq!(end.phase, crate::motion::HighlightPhase::Settled);
+    assert!((end.center[0] - 820.0).abs() < 1e-4);
+    assert!((end.center[1] - 120.0).abs() < 1e-4);
+
+    // Short-hop same-direction retarget: velocity clamping keeps highlight strictly within [cur, dest].
+    let mut short = crate::motion::Motion::default();
+    short.dock_highlight_to("a", [0.0, 100.0], false, 0.0);
+    short.tick(105.0);
+    short.dock_highlight_to("far", [480.0, 100.0], false, 200.0);
+    let mid = short.dock_highlight_sample(290.0);
+    let dest_x = mid.center[0] + 12.0;
+    short.dock_highlight_to("hop", [dest_x, 100.0], false, 290.0);
+    let post = short.dock_highlight_sample(290.0 + eps);
+    let max_v = 3.0 * 12.0 / 200.0;
+    assert!(post.velocity[0] <= max_v + 1e-3);
+    for step in 0..=200 {
+        let s = short.dock_highlight_sample(290.0 + step as f64);
+        assert!(
+            s.center[0] >= mid.center[0] - 1e-3 && s.center[0] <= dest_x + 1e-3,
+            "short-hop overshoot at step={step}: {} not in [{}..{}]",
+            s.center[0],
+            mid.center[0],
+            dest_x
+        );
+    }
+    assert!((short.dock_highlight_sample(490.0).center[0] - dest_x).abs() < 1e-4);
+}
+
+#[test]
+fn all_seven_hover_scenarios_and_multi_tile_shrink_continuity() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+
+    // Scenarios 1-6 on Motion state machine.
+    // 1) Slow movement between adjacent icons (settles cleanly on each).
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    assert_eq!(m.dock_highlight_sample(105.0).phase, crate::motion::HighlightPhase::Settled);
+    m.dock_highlight_to("b", [156.0, 100.0], false, 200.0);
+    assert_eq!(m.dock_highlight_sample(400.0).phase, crate::motion::HighlightPhase::Expanding);
+    assert_eq!(m.dock_highlight_sample(505.0).phase, crate::motion::HighlightPhase::Settled);
+
+    // 2) Fast movement across several icons (A -> B -> C -> D -> E).
+    for (id, x, t) in [
+        ("c", 252.0f32, 600.0),
+        ("d", 348.0, 625.0),
+        ("e", 444.0, 650.0),
+    ] {
+        m.dock_highlight_to(id, [x, 100.0], false, t);
+        let s = m.dock_highlight_sample(t + 1.0);
+        assert_eq!(s.phase, crate::motion::HighlightPhase::Gliding);
+        assert!((s.opacity - 1.0).abs() < 1e-5);
+        assert!(s.squeeze < 1.0, "expected squeeze below 1.0 on glide start, got {}", s.squeeze);
+    }
+    assert!((m.dock_highlight_sample(735.0).squeeze - 0.95).abs() < 1e-4);
+    assert_eq!(m.dock_highlight_sample(955.0).phase, crate::motion::HighlightPhase::Settled);
+    assert!((m.dock_highlight_sample(955.0).center[0] - 444.0).abs() < 1e-4);
+
+    // 3) Rapid reversals + multi-tile A -> B -> C and A -> B -> A shrink continuity.
+    m.dock_highlight_to("d", [348.0, 100.0], false, 1000.0);
+    let mid_rev = m.dock_highlight_sample(1080.0);
+    assert!(mid_rev.velocity[0] < -0.5);
+    m.dock_highlight_to("e", [444.0, 100.0], false, 1080.0);
+    let post_rev = m.dock_highlight_sample(1080.0);
+    assert!(post_rev.velocity[0].abs() < 1e-5, "reversal must reset axis velocity to 0");
+    assert_eq!(m.dock_highlight_sample(1385.0).phase, crate::motion::HighlightPhase::Settled);
+
+    // Multi-tile A -> B -> C shrinking: A shrinks cleanly over [200, 305], then B (at 0.9375 expand) shrinks over [452.5, 557.5].
+    let mut shrink_m = crate::motion::Motion::default();
+    shrink_m.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    shrink_m.tick(105.0);
+    shrink_m.dock_highlight_to("b", [156.0, 100.0], false, 200.0);
+    assert!(shrink_m.dock_highlight_shrinking_expand("a", 250.0) > 0.4);
+    shrink_m.tick(452.5);
+    shrink_m.dock_highlight_to("c", [252.0, 100.0], false, 452.5);
+    assert!((shrink_m.dock_highlight_shrinking_expand("b", 452.5) - 0.9375).abs() < 1e-4);
+
+    // Simultaneous multi-tile shrinking during rapid Entering hops (A -> B -> C within 105 ms).
+    let mut sim_shrink = crate::motion::Motion::default();
+    sim_shrink.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    sim_shrink.dock_highlight_to("b", [156.0, 100.0], false, 60.0);
+    assert!(sim_shrink.dock_highlight_shrinking_expand("a", 80.0) > 0.4);
+    let mut fast_aba = crate::motion::Motion::default();
+    fast_aba.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    fast_aba.tick(105.0);
+    fast_aba.dock_highlight_to("b", [156.0, 100.0], false, 200.0);
+    fast_aba.tick(450.0);
+    fast_aba.dock_highlight_to("c", [252.0, 100.0], false, 450.0);
+    assert!(fast_aba.dock_highlight_shrinking_expand("b", 450.0) > 0.4);
+
+    // A -> B -> A within 105 ms: A continues shrinking until highlight lands back on A, then expands without snap.
+    let mut aba = crate::motion::Motion::default();
+    aba.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    aba.tick(105.0);
+    aba.dock_highlight_to("b", [156.0, 100.0], false, 200.0);
+    let a_40 = aba.dock_highlight_shrinking_expand("a", 240.0);
+    assert!(a_40 > 0.5 && a_40 < 0.8);
+    aba.dock_highlight_to("a", [60.0, 100.0], false, 240.0);
+    assert!((aba.dock_highlight_shrinking_expand("a", 240.0) - a_40).abs() < 1e-4);
+
+    // 4) Crossing gaps / header & 5) Leaving mid-glide & 6) Re-entering during fade-out.
+    let mut mid_leave = crate::motion::Motion::default();
+    mid_leave.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    mid_leave.tick(105.0);
+    mid_leave.dock_highlight_to("b", [260.0, 100.0], false, 200.0);
+    let at_80 = mid_leave.dock_highlight_sample(280.0);
+    assert!(at_80.center[0] > 60.0 && at_80.center[0] < 260.0);
+    mid_leave.dock_highlight_exit(280.0);
+    let ex = mid_leave.dock_highlight_sample(350.0);
+    assert_eq!(ex.phase, crate::motion::HighlightPhase::Exiting);
+    assert_eq!(ex.center, at_80.center, "leaving mid-glide must freeze at mid-glide center");
+    assert!((ex.opacity - 0.5).abs() < 1e-4);
+    mid_leave.dock_highlight_to("b", [260.0, 100.0], false, 350.0);
+    let re = mid_leave.dock_highlight_sample(350.0);
+    assert_eq!(re.phase, crate::motion::HighlightPhase::Gliding);
+    assert!((re.opacity - 0.5).abs() < 1e-4);
+
+    // 7) Scrolling under a stationary pointer via App::motion_tick:
+    // suppress_expand holds squeeze=0.95 / expand=0 while scrolling, then expands immediately with zero dwell delay when scroll settles.
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 320);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items: Vec<Item> = (0..25)
+            .map(|i| make_test_item(&format!("s{i}"), &format!("Scroll {i}")))
+            .collect();
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+        assert!(app.scroll.max > 80.0);
+
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        // Aim pointer near the bottom of row 0 col 0 (content_y ~ grid_top + 75) so a 95-DIP scroll
+        // crosses into row 1 within 40 ms and stays inside row 1 while the 200 ms glide finishes.
+        let ptr = [(r0[0] + r0[2]) * 0.5, r0[1] + 75.0];
+
+        // Start scroll under stationary pointer.
+        let t0 = app.now();
+        app.scroll.by(95.0, t0);
+        assert!(app.scroll.moving(t0));
+        app.hover_tile(test_hwnd.0, ptr);
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("s0"));
+
+        // Advance 40 ms into the scroll so row 1 passes under the stationary pointer -> Gliding while suppressed.
+        app.started = app.started - std::time::Duration::from_millis(40);
+        app.motion_tick(test_hwnd.0);
+        assert_ne!(app.motion.dock_highlight_active_target_id(), Some("s0"));
+        // Advance another 210 ms (total 250 ms): 200 ms glide has arrived while SmoothScroll is still moving.
+        app.started = app.started - std::time::Duration::from_millis(210);
+        assert!(app.scroll.moving(app.now()));
+        app.motion_tick(test_hwnd.0);
+        let moving_sample = app.motion.dock_highlight_sample(app.now());
+        assert!(
+            moving_sample.expand.abs() < 1e-4,
+            "passing tiles during active scroll must suppress expansion (got expand={})",
+            moving_sample.expand
+        );
+        assert!(
+            (moving_sample.squeeze - 0.95).abs() < 1e-3,
+            "highlight must stay squeezed ~0.95 while scrolling (got squeeze={})",
+            moving_sample.squeeze
+        );
+
+        // Once scroll finishes, motion_tick flips suppress_expand=false and starts Expanding immediately.
+        let settled_scroll_val = app.scroll.target();
+        app.scroll.snap(settled_scroll_val);
+        app.scroll.to(settled_scroll_val, app.now() - 1000.0);
+        assert!(!app.scroll.moving(app.now()));
+        app.motion_tick(test_hwnd.0);
+        let t_post = app.now();
+        let post_scroll = app.motion.dock_highlight_sample(t_post + 30.0);
+        assert!(
+            matches!(
+                post_scroll.phase,
+                crate::motion::HighlightPhase::Expanding | crate::motion::HighlightPhase::Entering
+            ),
+            "expected immediate expansion when scroll stops, got {:?}",
+            post_scroll.phase
+        );
+        assert!(
+            post_scroll.expand > 0.05,
+            "expansion must begin with zero dwell delay when scroll stops"
+        );
+    }
+}
+
+#[test]
+fn tinted_and_zero_opacity_dock_highlight_glass_foreground_and_scroll_edge_fades() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(true, true, false);
+    let _capture = crate::compositor::test_capture::start();
+    render::clear_caches();
+
+    let dir = std::env::temp_dir().join(format!("lumen-m4-glass-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wall_path = dir.join("wall.png");
+    write_patterned_wallpaper_png(&wall_path, 640, 480);
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (540, 320);
+        let test_hwnd = LayeredHwnd::new(40, 40, w, h, dpi);
+        let mut items = vec![
+            make_test_item("calc", "Calculator"),
+            make_test_item("trunc", "Very Long Application Name That Truncates"),
+        ];
+        items[0].group = Some("grp1".into());
+        items[1].group = Some("grp1".into());
+        for i in 2..20 {
+            items.push(make_test_item(&format!("extra{i}"), &format!("App {i}")));
+        }
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.glass = Rc::new(RefCell::new(Glass::fixture_multi_monitor(
+            vec![([0, 0, 1920, 1080], Some(wall_path))],
+            10,
+            false,
+            0,
+            10.0,
+            dpi,
+        )));
+        for item in &app.dock.items {
+            app.icons
+                .insert(item.id.clone(), Icon::Image(synthesize_detailed_icon()));
+        }
+
+        // 1) Strongly tinted dock (orange custom tint) at 100% opacity.
+        app.dock.theme = "custom:#FF6A1A".into();
+        app.dock.tint = 85.0;
+        app.dock.opacity = 100.0;
+        app.dock.columns = 5;
+
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        app.motion.dock_highlight_to("calc", c0, false, -500.0);
+        app.motion.tick(app.now());
+        app.paint(test_hwnd.0);
+        let tinted_cap = crate::compositor::test_capture::get(test_hwnd.0)
+            .expect("captured tinted paint");
+        let tpx = &tinted_cap.bgra;
+        let bg = app.background.as_ref().expect("background must be cached").snapshot();
+
+        // Check highlight card area inside tile 0 inherits orange-tinted wallpaper glass (R > B).
+        let (sw0, _, _) = fixed_highlight_dims(r0[2] - r0[0], r0[3] - r0[1], app.dock.icon_size);
+        let hl_sample_x = (c0[0] - sw0 * 0.5 + 8.0) as usize;
+        let hl_sample_y = c0[1] as usize;
+        let hi = (hl_sample_y * w as usize + hl_sample_x) * 4;
+        assert!(
+            tpx[hi + 2] > tpx[hi] + 25,
+            "orange-tinted highlight must preserve warm orange tint (BGRA={:?})",
+            &tpx[hi..hi + 4]
+        );
+        // Background buffer itself is opaque (alpha=255) and carries wallpaper+tint.
+        assert_eq!(bg[hi + 3], 255);
+
+        // 2) Zero background opacity (opacity = 0.0): dock chrome transparent, highlight stays visible & styled!
+        app.dock.opacity = 0.0;
+        app.list_base_key.clear();
+        app.groups_base_key.clear();
+        app.paint(test_hwnd.0);
+        let zero_cap = crate::compositor::test_capture::get(test_hwnd.0)
+            .expect("captured zero-opacity paint");
+        let zpx = &zero_cap.bgra;
+        // Empty margin outside search bar / groups / highlight / tiles keeps hit-test alpha<=1 (transparent).
+        let empty_i = ((h as usize - 24) * w as usize + (w as usize - 24)) * 4;
+        assert!(
+            zpx[empty_i + 3] <= 1,
+            "zero-opacity dock background margin must be transparent (alpha<=1), got {}",
+            zpx[empty_i + 3]
+        );
+        // Inside the settled highlight card (not covered by icon/label), alpha is 255 and orange-tinted!
+        assert_eq!(
+            zpx[hi + 3],
+            255,
+            "highlight must remain opaque/visible at zero widget opacity"
+        );
+        assert!(
+            zpx[hi + 2] > zpx[hi] + 25,
+            "zero-opacity highlight must still inherit orange-tinted wallpaper glass (BGRA={:?})",
+            &zpx[hi..hi + 4]
+        );
+
+        // 3) Mid-exit / mid-entry opacity (0.5) on an ungrouped tile at zero widget opacity blends cleanly (~50% alpha).
+        app.dock.opacity = 0.0;
+        let r2 = expected_tile_bounds(&app, test_hwnd.0, 2, 0.0);
+        let c2 = [(r2[0] + r2[2]) * 0.5, (r2[1] + r2[3]) * 0.5];
+        app.motion.dock_highlight_to("extra2", c2, false, -500.0);
+        app.motion.tick(0.0);
+        app.motion.dock_highlight_exit(0.0);
+        app.paint_time = 70.0; // exact midpoint of 140 ms exit -> opacity = 0.5
+        let mid_exit_frame = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(25, 30, 40));
+        let (sw2, _, _) = fixed_highlight_dims(r2[2] - r2[0], r2[3] - r2[1], app.dock.icon_size);
+        let mid_x = (c2[0] - sw2 * 0.5 + 8.0) as usize;
+        let mid_y = c2[1] as usize;
+        let mid_a = mid_exit_frame[(mid_y * w as usize + mid_x) * 4 + 3];
+        assert!(
+            (95..=170).contains(&mid_a),
+            "expected ~50% highlight alpha at zero widget opacity mid-exit, got {mid_a}"
+        );
+
+        // 4) Foreground sharp ~1.25x icon + ~1.055x label + preserved ellipsis inside fixed 15%-reduced highlight.
+        let r1 = expected_tile_bounds(&app, test_hwnd.0, 1, 0.0);
+        let tile_w = r1[2] - r1[0];
+        let tile_h = r1[3] - r1[1];
+        let (settled_w, settled_h, _) = fixed_highlight_dims(tile_w, tile_h, app.dock.icon_size);
+        assert!(settled_w >= app.dock.icon_size as f32 * 1.25 + 10.0);
+        assert!(settled_h >= app.dock.icon_size as f32 * 1.25 + 20.0);
+
+        // Verify truncated label preserves exact rest text (ellipsis) and 1.25x icon is cached & sharp.
+        let fitted = Canvas::fit_label(
+            "Very Long Application Name That Truncates",
+            tile_w - 6.0,
+            20.0,
+            11.0,
+            dpi,
+        );
+        assert!(fitted.ends_with("..."));
+        let rest_px = (app.dock.icon_size as f32 * dpi).round() as u32;
+        let zoomed_125_px = App::same_parity_px(rest_px, app.dock.icon_size as f32 * 1.25 * dpi);
+        let c1 = [(r1[0] + r1[2]) * 0.5, (r1[1] + r1[3]) * 0.5];
+        app.motion.dock_highlight_to("trunc", c1, false, -500.0);
+        app.motion.tick(app.now());
+        app.paint(test_hwnd.0);
+        assert!(
+            app.zoomed_icons.contains_key(&("trunc".into(), zoomed_125_px)),
+            "expected ~1.25x ({zoomed_125_px}px) source-resized icon cached"
+        );
+        let fs_1055 = (11.0f32 * 1.055 * 32.0).round() as i32;
+        assert!(
+            app.zoomed_labels.contains_key(&("trunc".into(), fs_1055)),
+            "expected ~1.055x label cached"
+        );
+
+        // 5) Scroll edge fades: top 14 DIP strip & bottom 26 DIP strip blend smoothly toward original glass/header.
+        app.dock.opacity = 100.0;
+        app.scroll.snap(20.0); // row 0 highlight top enters top 14 DIP fade strip [grid_top - 14, grid_top]
+        app.motion.dock_highlight_to("calc", c0, false, -500.0);
+        app.motion.tick(app.now());
+        app.paint(test_hwnd.0);
+        let scroll_cap = crate::compositor::test_capture::get(test_hwnd.0)
+            .expect("captured scrolled paint");
+        let spx = &scroll_cap.bgra;
+        let list_base_px = app.list_base.as_ref().expect("list_base cached").snapshot();
+        // Header above grid_top - 14 matches list_base untouched.
+        let hdr_y = (app.grid_top() - 18).max(2) as usize;
+        let hdr_i = (hdr_y * w as usize + (w as usize / 2)) * 4;
+        assert_eq!(&spx[hdr_i..hdr_i + 3], &list_base_px[hdr_i..hdr_i + 3]);
+        // At exact top boundary (grid_top - 14), alpha_top = 0 so row fades cleanly into list_base.
+        let top_edge_y = (app.grid_top() - 14) as usize;
+        let top_edge_i = (top_edge_y * w as usize + c0[0] as usize) * 4;
+        let diff_at_top = spx[top_edge_i].abs_diff(list_base_px[top_edge_i])
+            + spx[top_edge_i + 1].abs_diff(list_base_px[top_edge_i + 1])
+            + spx[top_edge_i + 2].abs_diff(list_base_px[top_edge_i + 2]);
+        assert!(
+            diff_at_top <= 4,
+            "top fade boundary must blend smoothly into original glass (diff={diff_at_top})"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn warm_hover_highlight_frames_create_zero_gdi_graphics_and_stop_scheduling() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(true, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.75f32;
+        let (w, h) = (560, 360);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items: Vec<Item> = (0..12)
+            .map(|i| make_test_item(&format!("w{i}"), &format!("Warm {i}")))
+            .collect();
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        for i in 0..12 {
+            app.icons
+                .insert(format!("w{i}"), Icon::Image(synthesize_detailed_icon()));
+        }
+        // Warm rest caches & highlight_sprite & target zoomed sprites.
+        app.paint_time = 0.0;
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let r1 = expected_tile_bounds(&app, test_hwnd.0, 1, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let c1 = [(r1[0] + r1[2]) * 0.5, (r1[1] + r1[3]) * 0.5];
+
+        // Warm tile 1 and tile 0 zoomed icons (2x mid-zoom and 1x settled) + label + highlight sprite.
+        app.motion.dock_highlight_to("w1", c1, false, 0.0);
+        app.paint_time = 50.0; // warm 2x icon & label for w1
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+        app.motion.tick(250.0);
+        app.paint_time = 250.0; // warm 1x settled icon for w1
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+        app.motion.dock_highlight_to("w0", c0, false, 300.0);
+        app.paint_time = 350.0; // warm 2x icon & label for w0 during immediate glide zoom
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+        app.motion.tick(650.0);
+        app.paint_time = 650.0; // warm 1x settled icon for w0
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+
+        // Now glide w0 -> w1 and check zero GDI+ creation across warm glide, expand, and settled scroll.
+        app.motion.dock_highlight_to("w1", c1, false, 700.0);
+        for t in [740.0, 800.0, 860.0, 920.0, 960.0, 1020.0] {
+            app.paint_time = t;
+            let _ = render::take_cost();
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+            let cost = render::take_cost();
+            assert_eq!(cost[0], 0, "warm frame t={t} created GDI+ graphics: {}ns", cost[0]);
+            assert_eq!(cost[1], 0, "warm frame t={t} dropped GDI+ graphics: {}ns", cost[1]);
+        }
+
+        // Verify motion_tick stops scheduling once settled.
+        app.motion.dock_highlight_to("w1", c1, false, -500.0);
+        app.arm_motion(test_hwnd.0);
+        assert!(app.motion.timer_running);
+        app.motion_tick(test_hwnd.0);
+        assert!(
+            !app.motion.timer_running && app.motion.clock.is_none(),
+            "motion_tick must stop timer and drop FrameClock once highlight settles"
+        );
+    }
+}
+
+#[test]
+#[ignore = "App Dock hover highlight frame benchmark"]
+pub fn hover_highlight_frame_benchmark() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(true, true, false);
+    let _capture = crate::compositor::test_capture::start();
+    render::clear_caches();
+
+    let dir = std::env::temp_dir().join(format!("lumen-m4-bench-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wall_path = dir.join("bench_wall.png");
+    write_patterned_wallpaper_png(&wall_path, 1280, 720);
+
+    unsafe {
+        let dpi = 1.75f32;
+        let (w, h) = (621, 403);
+        let test_hwnd = LayeredHwnd::new(40, 40, w, h, dpi);
+        let mut items: Vec<Item> = (0..24)
+            .map(|i| make_test_item(&format!("b{i}"), &format!("Benchmark App {i}")))
+            .collect();
+        items[0].group = Some("g1".into());
+        items[1].group = Some("g1".into());
+        items[2].group = Some("g1".into());
+
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.dock.columns = 5;
+        app.glass = Rc::new(RefCell::new(Glass::fixture_multi_monitor(
+            vec![([0, 0, 1920, 1080], Some(wall_path))],
+            10,
+            false,
+            0,
+            10.0,
+            dpi,
+        )));
+        for item in &app.dock.items {
+            app.icons
+                .insert(item.id.clone(), Icon::Image(synthesize_detailed_icon()));
+        }
+
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let r2 = expected_tile_bounds(&app, test_hwnd.0, 2, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let c2 = [(r2[0] + r2[2]) * 0.5, (r2[1] + r2[3]) * 0.5];
+
+        let px_w = (w as f32 * dpi).ceil() as i32;
+        let px_h = (h as f32 * dpi).ceil() as i32;
+        let mut frame = crate::compositor::Buffer::plain(px_w, px_h, dpi).unwrap();
+
+        for (cfg_name, theme, tint, opacity) in [
+            ("tinted_100pct", "custom:#FF6A1A", 85.0f32, 100.0f32),
+            ("zero_opacity_0pct", "custom:#3A4C76", 0.0f32, 0.0f32),
+        ] {
+            app.dock.theme = theme.into();
+            app.dock.tint = tint;
+            app.dock.opacity = opacity;
+            app.background_key.clear();
+            app.list_base_key.clear();
+            app.groups_base_key.clear();
+
+            // Cold full App::paint frame (builds background, list_base, groups, highlight_sprite, tiles).
+            let t_cold = std::time::Instant::now();
+            app.motion.dock_highlight_to("b2", c2, false, -500.0);
+            app.motion.tick(app.now());
+            app.paint(test_hwnd.0);
+            let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+            let base_bg = app.list_base.as_ref().unwrap().dc;
+
+            // Warm up b0 and b2 zoomed sprites (mid-zoom 2x and settled 1x).
+            for (id, c) in [("b0", c0), ("b2", c2)] {
+                app.motion.dock_highlight_to(id, c, false, 0.0);
+                app.paint_time = 50.0;
+                app.paint_tiles(frame.dc, test_hwnd.0, w, h, px_w, px_h, false, false, String::new());
+                app.motion.tick(320.0);
+                app.paint_time = 320.0;
+                app.paint_tiles(frame.dc, test_hwnd.0, w, h, px_w, px_h, false, false, String::new());
+            }
+
+            let mut bench_phase = |phase_name: &str, mut step_fn: Box<dyn FnMut(usize, &mut App)>| {
+                let iters = 40usize;
+                let mut total_ms = 0.0f64;
+                let mut max_ms = 0.0f64;
+                let mut gdi_create_ns = 0u64;
+                let mut gdi_drop_ns = 0u64;
+                for i in 0..iters {
+                    step_fn(i, &mut app);
+                    frame.copy_from(base_bg);
+                    let _ = render::take_cost();
+                    let t0 = std::time::Instant::now();
+                    let clip = SaveDC(frame.dc);
+                    IntersectClipRect(
+                        frame.dc,
+                        (6.0 * dpi).round() as i32,
+                        ((app.grid_top() - 14) as f32 * dpi).round() as i32,
+                        ((w - 6) as f32 * dpi).round() as i32,
+                        ((h - 14) as f32 * dpi).round() as i32,
+                    );
+                    app.paint_tiles(
+                        frame.dc,
+                        test_hwnd.0,
+                        w,
+                        h,
+                        px_w,
+                        px_h,
+                        true,
+                        false,
+                        String::new(),
+                    );
+                    render::flush(frame.dc);
+                    RestoreDC(frame.dc, clip);
+                    if app.scroll.max > 0.0 {
+                        if let Some(base) = &app.list_base {
+                            frame.fade_list_strips(
+                                base,
+                                (app.grid_top() - 14) as f32,
+                                (h - 14) as f32,
+                                6.0,
+                                w as f32 - 6.0,
+                                1.0,
+                                1.0,
+                            );
+                        }
+                    }
+                    let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                    let cost = render::take_cost();
+                    gdi_create_ns += cost[0];
+                    gdi_drop_ns += cost[1];
+                    total_ms += elapsed;
+                    max_ms = max_ms.max(elapsed);
+                }
+                let avg_ms = total_ms / iters as f64;
+                println!(
+                    "BENCH_HOVER_HIGHLIGHT [headless CPU compositor] cfg={cfg_name} phase={phase_name} dpi={dpi:.2} | cold={cold_ms:.3}ms warm_avg={avg_ms:.3}ms warm_max={max_ms:.3}ms gdi_ns=[{gdi_create_ns},{gdi_drop_ns}] (120Hz budget=8.33ms, dwm_cpu_limit=5.50ms)"
+                );
+                assert_eq!(gdi_create_ns, 0, "{cfg_name}/{phase_name}: non-zero warm Canvas::new");
+                assert_eq!(gdi_drop_ns, 0, "{cfg_name}/{phase_name}: non-zero warm Canvas::drop");
+                assert!(
+                    avg_ms < 8.33,
+                    "{cfg_name}/{phase_name} warm_avg={avg_ms:.3}ms exceeded 120Hz 8.33ms budget"
+                );
+            };
+
+            bench_phase(
+                "glide",
+                Box::new(move |i, a| {
+                    a.scroll.snap(0.0);
+                    a.motion.dock_highlight_to("b0", c0, false, 0.0);
+                    a.motion.tick(105.0);
+                    a.motion.dock_highlight_to("b2", c2, false, 200.0);
+                    a.paint_time = 220.0 + ((i % 15) as f64) * 10.0;
+                }),
+            );
+            bench_phase(
+                "expand",
+                Box::new(move |i, a| {
+                    a.scroll.snap(0.0);
+                    a.motion.dock_highlight_to("b0", c0, false, 0.0);
+                    a.motion.tick(105.0);
+                    a.motion.dock_highlight_to("b2", c2, false, 200.0);
+                    a.paint_time = 405.0 + ((i % 10) as f64) * 9.0;
+                }),
+            );
+            bench_phase(
+                "settled_scroll",
+                Box::new(move |i, a| {
+                    a.scroll.snap((i % 8) as f32 * 4.25);
+                    a.motion.dock_highlight_to("b2", c2, false, -500.0);
+                    a.motion.tick(1000.0);
+                    a.paint_time = 1000.0;
+                }),
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dock_highlight_retarget_clearing_suppress_expand_post_arrival_preserves_squeeze_continuity() {
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [100.0, 100.0], false, 0.0);
+    m.tick(105.0);
+
+    // Glide to B while scroll suppresses expansion; glide arrives at t = 400.0.
+    m.dock_highlight_to("b", [200.0, 100.0], true, 200.0);
+    let pre = m.dock_highlight_sample(450.0 - 0.001);
+    assert!((pre.squeeze - 0.95).abs() < 1e-4);
+    assert!(pre.expand.abs() < 1e-4);
+
+    // Scroll ends just as pointer retargets to C at t = 450.0 (suppress_expand = false).
+    // Sampling current visual state before flipping suppress_expand prevents phantom expansion jump.
+    m.dock_highlight_to("c", [300.0, 100.0], false, 450.0);
+    let post = m.dock_highlight_sample(450.0 + 0.001);
+    assert!(
+        (post.squeeze - pre.squeeze).abs() < 0.002,
+        "squeeze jumped on suppress_expand=true->false retarget: pre={}, post={}",
+        pre.squeeze,
+        post.squeeze
+    );
+    assert!(post.expand.abs() < 1e-4);
+}
+
+#[test]
+fn dock_highlight_mid_exit_same_tile_reentry_while_suppressed_preserves_visual_state() {
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [100.0, 100.0], false, 0.0);
+    m.tick(105.0);
+
+    // Exit at t = 200.0, then re-enter same tile at t = 230.0 while scroll suppresses expansion.
+    m.dock_highlight_exit(200.0);
+    let pre = m.dock_highlight_sample(230.0);
+    assert!(pre.squeeze > 0.95 && pre.expand > 0.5);
+
+    m.dock_highlight_to("a", [100.0, 100.0], true, 230.0);
+    let post = m.dock_highlight_sample(230.0);
+    assert!(
+        (post.squeeze - pre.squeeze).abs() < 1e-4,
+        "squeeze snapped on suppressed same-tile re-entry: pre={}, post={}",
+        pre.squeeze,
+        post.squeeze
+    );
+    assert!(
+        (post.expand - pre.expand).abs() < 1e-4,
+        "expand snapped on suppressed same-tile re-entry: pre={}, post={}",
+        pre.expand,
+        post.expand
+    );
+}
+
+#[test]
+fn gliding_over_icons_zooms_passed_tiles_and_respects_scroll_suppression() {
+    let mut m = crate::motion::Motion::default();
+    m.dock_highlight_to("a", [60.0, 100.0], false, 0.0);
+    m.tick(105.0);
+
+    // Glide across b -> c -> d with 60 ms per icon.
+    // Highlight card remains squeezed ~0.95 in Gliding with expand == 0.0 during rapid 60 ms hops,
+    // while each passed tile zooms in over 105 ms ease_out_cubic (> 0.5 at 60 ms) and shrinks out smoothly over 220 ms.
+    m.dock_highlight_to("b", [156.0, 100.0], false, 300.0);
+    let hl_b = m.dock_highlight_sample(360.0);
+    assert_eq!(hl_b.phase, crate::motion::HighlightPhase::Gliding);
+    assert!(hl_b.expand.abs() < 1e-4);
+    let b_zoom_at_60 = m.dock_highlight_tile_zoom("b", 360.0);
+    assert!(
+        b_zoom_at_60 > 0.5,
+        "passed tile b should zoom quickly (> 0.5) under 105 ms ease_out_cubic, got {b_zoom_at_60}"
+    );
+
+    m.dock_highlight_to("c", [252.0, 100.0], false, 360.0);
+    // Moving off b to c preserves b's reached zoom level and shrinks smoothly over 220 ms.
+    let b_zoom_at_switch = m.dock_highlight_tile_zoom("b", 360.0);
+    assert!(
+        (b_zoom_at_switch - b_zoom_at_60).abs() < 1e-4,
+        "tile b zoom must not snap on switch: {b_zoom_at_60} -> {b_zoom_at_switch}"
+    );
+    let b_zoom_mid_shrink = m.dock_highlight_tile_zoom("b", 360.0 + 110.0);
+    assert!(
+        (b_zoom_mid_shrink - b_zoom_at_60 * 0.5).abs() < 1e-3,
+        "tile b should be halfway shrunk at 110 ms: expected {}, got {b_zoom_mid_shrink}",
+        b_zoom_at_60 * 0.5
+    );
+    assert!(m.dock_highlight_tile_zoom("b", 360.0 + 220.0).abs() < 1e-4);
+
+    let hl_c = m.dock_highlight_sample(420.0);
+    assert_eq!(hl_c.phase, crate::motion::HighlightPhase::Gliding);
+    assert!(hl_c.squeeze < 0.955, "expected squeeze near 0.95 during hop, got {}", hl_c.squeeze);
+    assert!(hl_c.expand.abs() < 1e-4);
+    let hl_c_prep = m.dock_highlight_sample(440.0);
+    assert!((hl_c_prep.squeeze - 0.95).abs() < 1e-3);
+    let c_zoom_at_60 = m.dock_highlight_tile_zoom("c", 420.0);
+    assert!(
+        c_zoom_at_60 > 0.5,
+        "passed tile c should zoom > 0.5 during 60 ms fly-by, got {c_zoom_at_60}"
+    );
+
+    m.dock_highlight_to("d", [348.0, 100.0], false, 440.0);
+    let d_zoom_at_60 = m.dock_highlight_tile_zoom("d", 500.0);
+    assert!(d_zoom_at_60 > 0.5);
+
+    // Leaving mid-glide smoothly shrinks the zooming target back to 0.0 over 220 ms.
+    m.dock_highlight_exit(500.0);
+    let d_at_exit = m.dock_highlight_tile_zoom("d", 500.0);
+    assert!((d_at_exit - d_zoom_at_60).abs() < 1e-4);
+    let d_mid_exit = m.dock_highlight_tile_zoom("d", 500.0 + 110.0);
+    assert!((d_mid_exit - d_zoom_at_60 * 0.5).abs() < 1e-3);
+    assert!(m.dock_highlight_tile_zoom("d", 500.0 + 220.0).abs() < 1e-4);
+
+    // Active scrolling (suppress_expand = true) suppresses zoom on passed tiles,
+    // then immediately zooms in over 105 ms when suppress_expand becomes false.
+    let mut scroll_m = crate::motion::Motion::default();
+    scroll_m.dock_highlight_to("s0", [60.0, 100.0], true, 800.0);
+    assert!(scroll_m.dock_highlight_tile_zoom("s0", 860.0).abs() < 1e-4);
+    scroll_m.dock_highlight_to("s1", [60.0, 196.0], true, 860.0);
+    assert!(scroll_m.dock_highlight_tile_zoom("s1", 920.0).abs() < 1e-4);
+    scroll_m.dock_highlight_set_suppress_expand(false, 920.0);
+    assert!(scroll_m.dock_highlight_tile_zoom("s1", 980.0) > 0.5);
+    assert!((scroll_m.dock_highlight_tile_zoom("s1", 920.0 + 105.0) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn icon_glow_fades_in_with_zoom_and_absent_at_rest() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    // 1) Colored icon produces a padded, hue-preserving luminous glow; pure black icon gets a soft neutral-cool glow.
+    let make_square_icon = |r: u8, g: u8, b: u8| {
+        let side = 48u32;
+        let mut rgba = vec![0u8; (side * side * 4) as usize];
+        for y in 8..40 {
+            for x in 8..40 {
+                let i = ((y * side + x) as usize) * 4;
+                rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        render::Image::from_rgba(side, side, rgba).unwrap()
+    };
+
+    let orange = make_square_icon(245, 95, 30);
+    let (pad_o, glow_o) = orange.icon_glow().expect("orange icon glow");
+    assert!(pad_o > 0);
+    let [gw, gh] = glow_o.pixel_size();
+    assert_eq!(gw, 48 + pad_o * 2);
+    assert_eq!(gh, 48 + pad_o * 2);
+
+    let black = make_square_icon(0, 0, 0);
+    let (_, glow_b) = black.icon_glow().expect("black icon glow");
+    let [bw, bh] = glow_b.pixel_size();
+
+    let (opx, bpx) = unsafe {
+        let mut gbuf = crate::compositor::Buffer::plain(gw as i32, gh as i32, 1.0).unwrap();
+        gbuf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(gbuf.dc, 1.0);
+            assert!(scope
+                .batch()
+                .unwrap()
+                .blit(&glow_o, [0.0, 0.0, gw as f32, gh as f32], true));
+        }
+        let opx = gbuf.snapshot();
+
+        let mut bbuf = crate::compositor::Buffer::plain(bw as i32, bh as i32, 1.0).unwrap();
+        bbuf.pixels_mut().fill(0);
+        {
+            let scope = render::AlphaTargetScope::new(bbuf.dc, 1.0);
+            assert!(scope
+                .batch()
+                .unwrap()
+                .blit(&glow_b, [0.0, 0.0, bw as f32, bh as f32], true));
+        }
+        let bpx = bbuf.snapshot();
+        (opx, bpx)
+    };
+    // Sample outside the 8..40 icon box (in the padded glow margin) -> warm orange hue (R > B + 20) & visible alpha.
+    let sample_i = ((gh as usize / 2) * gw as usize + (pad_o as usize + 3)) * 4;
+    assert!(opx[sample_i + 3] > 20, "expected visible glow alpha, got {}", opx[sample_i + 3]);
+    assert!(
+        opx[sample_i + 2] > opx[sample_i] + 20,
+        "expected warm orange glow (BGRA={:?})",
+        &opx[sample_i..sample_i + 4]
+    );
+
+    let b_sample = ((bh as usize / 2) * bw as usize + (pad_o as usize + 3)) * 4;
+    assert!(bpx[b_sample + 3] > 20, "expected visible glow on black icon");
+    assert!(
+        bpx[b_sample] > 30 && bpx[b_sample + 1] > 30 && bpx[b_sample + 2] > 30,
+        "black icon glow should be luminous, got BGRA={:?}",
+        &bpx[b_sample..b_sample + 4]
+    );
+
+    // 2) Rest frame leaves icon_glows empty; glide/hover populates icon_glows and increases halo brightness monotonically with expand.
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (360, 260);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![make_test_item("g0", "Glow App"), make_test_item("g1", "Other")];
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.icons.insert("g0".into(), Icon::Image(orange));
+        app.icons.insert("g1".into(), Icon::Image(black));
+
+        // Rest render does not generate or draw icon glows.
+        app.paint_time = 0.0;
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(18, 22, 30));
+        assert!(!app.icon_glows.contains_key("g0"));
+
+        // Direct zoom render comparison at identical icon scale (1.25x) with expand = 0.0 vs 0.5 vs 1.0.
+        let r = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let zoom = super::interactions::ItemZoom {
+            icon_scale: 1.25,
+            icon_steady: 1.25,
+            label_scale: 1.055,
+            label_steady: 1.055,
+        };
+        let render_with_expand = |app: &mut App, exp: f32| -> Vec<u8> {
+            let mut buf = crate::compositor::Buffer::plain(w, h, dpi).unwrap();
+            buf.pixels_mut().fill(0);
+            for p in buf.pixels_mut().chunks_exact_mut(4) {
+                p[0] = 18;
+                p[1] = 22;
+                p[2] = 30;
+                p[3] = 255;
+            }
+            {
+                let scope = render::AlphaTargetScope::new(buf.dc, dpi);
+                app.paint_item_zoomed(buf.dc, scope.batch(), 0, r, zoom, -1.5, exp);
+            }
+            buf.snapshot()
+        };
+
+        let px_no_glow = render_with_expand(&mut app, 0.0);
+        let px_half_glow = render_with_expand(&mut app, 0.5);
+        assert!(app.icon_glows.contains_key("g0"));
+        let px_full_glow = render_with_expand(&mut app, 1.0);
+
+        let sum_warm_excess = |px: &[u8]| -> i64 {
+            let mut sum = 0i64;
+            for (p, b) in px.chunks_exact(4).zip(px_no_glow.chunks_exact(4)) {
+                sum += (p[2] as i64 - b[2] as i64).max(0);
+            }
+            sum
+        };
+        let excess_half = sum_warm_excess(&px_half_glow);
+        let excess_full = sum_warm_excess(&px_full_glow);
+        assert!(excess_half > 250, "expected clear glow at expand=0.5, got {excess_half}");
+        assert!(
+            excess_full > excess_half,
+            "full glow ({excess_full}) should exceed half glow ({excess_half})"
+        );
+
+        // 3) Warm glide frame with active glow creates zero GDI+ graphics.
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let r1 = expected_tile_bounds(&app, test_hwnd.0, 1, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let c1 = [(r1[0] + r1[2]) * 0.5, (r1[1] + r1[3]) * 0.5];
+        app.motion.dock_highlight_to("g1", c1, false, 0.0);
+        app.paint_time = 50.0;
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(18, 22, 30));
+        app.motion.tick(105.0);
+        app.paint_time = 105.0;
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(18, 22, 30));
+        app.motion.dock_highlight_to("g0", c0, false, 200.0);
+        app.paint_time = 240.0;
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(18, 22, 30));
+        app.paint_time = 260.0;
+        let _ = render::take_cost();
+        let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(18, 22, 30));
+        let cost = render::take_cost();
+        assert_eq!(cost[0], 0, "warm glide with glow created GDI+ graphics: {}ns", cost[0]);
+        assert_eq!(cost[1], 0, "warm glide with glow dropped GDI+ graphics: {}ns", cost[1]);
+    }
+}
+
+#[test]
+fn click_launch_state_fits_button_bounds_without_hard_inner_border() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (360, 260);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![make_test_item("c0", "App Zero"), make_test_item("c1", "App One")];
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.icons.insert("c0".into(), Icon::Image(synthesize_detailed_icon()));
+        app.icons.insert("c1".into(), Icon::Image(synthesize_detailed_icon()));
+
+        let r0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let (sw, _sh, _) = fixed_highlight_dims(r0[2] - r0[0], r0[3] - r0[1], app.dock.icon_size);
+        let btn_left = c0[0] - sw * 0.5;
+
+        // Settled highlight without click/launch.
+        app.motion.dock_highlight_to("c0", c0, false, -500.0);
+        app.motion.tick(0.0);
+        app.paint_time = 0.0;
+        let hl_only = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+
+        // Active launch/click state on c0.
+        app.motion.launch("c0".into(), 0.0);
+        app.paint_time = 20.0;
+        let launched = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(24, 30, 42));
+
+        let diff_at = |x: usize, y: usize| -> i32 {
+            let i = (y * w as usize + x) * 4;
+            launched[i].abs_diff(hl_only[i]) as i32
+                + launched[i + 1].abs_diff(hl_only[i + 1]) as i32
+                + launched[i + 2].abs_diff(hl_only[i + 2]) as i32
+        };
+
+        // 1) Inside btn_rect near its left edge receives soft click tint/glow.
+        let y_mid = c0[1].round() as usize;
+        let outer_x = (btn_left + 3.0).round() as usize;
+        let d_outer = diff_at(outer_x, y_mid);
+        assert!(
+            d_outer >= 3,
+            "expected click/launch tint inside outer button bounds (x={outer_x}, y={y_mid}), got diff={d_outer}"
+        );
+
+        // 2) No hard 1px border ring at r0's left edge.
+        let edge_x = r0[0].round() as usize;
+        let d_left = diff_at(edge_x - 1, y_mid);
+        let d_edge = diff_at(edge_x, y_mid);
+        let d_right = diff_at(edge_x + 1, y_mid);
+        assert!(
+            (d_edge - d_left).abs() < 12 && (d_edge - d_right).abs() < 12,
+            "unexpected hard border jump at r0 edge: left={d_left}, edge={d_edge}, right={d_right}"
+        );
+    }
 }

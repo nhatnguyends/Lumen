@@ -1545,6 +1545,114 @@ impl Buffer {
             SRCCOPY,
         );
     }
+    pub unsafe fn fade_list_strips(
+        &mut self,
+        base: &Self,
+        top: f32,
+        bottom: f32,
+        left: f32,
+        right: f32,
+        top_amount: f32,
+        bottom_amount: f32,
+    ) {
+        let top_amt = if top_amount.is_finite() {
+            top_amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bot_amt = if bottom_amount.is_finite() {
+            bottom_amount.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !(top_amt > 0.0 || bot_amt > 0.0)
+            || self.width <= 0
+            || self.height <= 0
+            || self.width != base.width
+            || self.height != base.height
+            || !(top < bottom && left < right)
+        {
+            return;
+        }
+        let x0 = ((left * self.dpi).floor() as i32).max(0).min(self.width) as usize;
+        let x1 = ((right * self.dpi).ceil() as i32).max(0).min(self.width) as usize;
+        if x0 >= x1 {
+            return;
+        }
+        let vp_y0 = ((top * self.dpi).floor() as i32).max(0).min(self.height) as usize;
+        let vp_y1 = ((bottom * self.dpi).ceil() as i32).max(0).min(self.height) as usize;
+        if vp_y0 >= vp_y1 {
+            return;
+        }
+        let top_y1 = if top_amt > 0.0 {
+            (((top + 14.0) * self.dpi).ceil() as i32)
+                .max(vp_y0 as i32)
+                .min(vp_y1 as i32) as usize
+        } else {
+            vp_y0
+        };
+        let bot_y0 = if bot_amt > 0.0 {
+            (((bottom - 26.0) * self.dpi).floor() as i32)
+                .max(vp_y0 as i32)
+                .min(vp_y1 as i32) as usize
+        } else {
+            vp_y1
+        };
+        GdiFlush();
+        let size = (self.width * self.height * 4) as usize;
+        let pixels = std::slice::from_raw_parts_mut(self.bits, size);
+        let background = std::slice::from_raw_parts(base.bits, size);
+        let stride = self.width as usize * 4;
+        let col_start = x0 * 4;
+        let col_end = x1 * 4;
+        let mut blend_range = |y_start: usize, y_end: usize| {
+            for y in y_start..y_end {
+                let dip = (y as f32 + 0.5) / self.dpi;
+                let alpha_top = if top_amt > 0.0 {
+                    let t = ((dip - top) / 14.0).clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t);
+                    1.0 - (1.0 - s) * top_amt
+                } else {
+                    1.0
+                };
+                let alpha_bot = if bot_amt > 0.0 {
+                    let t = ((bottom - dip) / 26.0).clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t);
+                    1.0 - (1.0 - s) * bot_amt
+                } else {
+                    1.0
+                };
+                let alpha = alpha_top.min(alpha_bot);
+                let wa = (alpha * 256.0).round() as u32;
+                if wa >= 256 {
+                    continue;
+                }
+                let row_off = y * stride;
+                let start = row_off + col_start;
+                let end = row_off + col_end;
+                if wa == 0 {
+                    pixels[start..end].copy_from_slice(&background[start..end]);
+                    continue;
+                }
+                let wb = 256 - wa;
+                for (px, bg) in pixels[start..end].iter_mut().zip(&background[start..end]) {
+                    *px = ((*bg as u32 * wb + *px as u32 * wa + 128) >> 8) as u8;
+                }
+            }
+        };
+        if top_amt > 0.0 && bot_amt > 0.0 {
+            if top_y1 >= bot_y0 {
+                blend_range(vp_y0, vp_y1);
+            } else {
+                blend_range(vp_y0, top_y1);
+                blend_range(bot_y0, vp_y1);
+            }
+        } else if top_amt > 0.0 {
+            blend_range(vp_y0, top_y1);
+        } else {
+            blend_range(bot_y0, vp_y1);
+        }
+    }
     pub unsafe fn fade_list(&mut self, base: &Self, top: f32, bottom: f32) {
         GdiFlush();
         let size = (self.width * self.height * 4) as usize;
@@ -1855,11 +1963,23 @@ impl Buffer {
     /// Restore an independent glass card from the owned, fully opaque backing.
     /// No desktop capture and no per-card bitmap allocation.
     pub unsafe fn restore_glass_card(&self, dc: HDC, r: [f32; 4], radius: f32) {
-        self.restore_glass_card_impl(dc, r, radius, true);
+        self.restore_glass_card_impl(dc, r, radius, true, 1.0);
     }
     /// Fast rounded-card restore without per-pixel liquid refraction (for active scroll/motion).
     pub unsafe fn restore_glass_card_fast(&self, dc: HDC, r: [f32; 4], radius: f32) {
-        self.restore_glass_card_impl(dc, r, radius, false);
+        self.restore_glass_card_impl(dc, r, radius, false, 1.0);
+    }
+    /// Restore an independent glass card from the owned, fully opaque backing
+    /// with per-card premultiplied alpha opacity in `[0.0, 1.0]`.
+    pub unsafe fn restore_glass_card_with_alpha(
+        &self,
+        dc: HDC,
+        r: [f32; 4],
+        radius: f32,
+        allow_liquid: bool,
+        opacity: f32,
+    ) {
+        self.restore_glass_card_impl(dc, r, radius, allow_liquid, opacity);
     }
     unsafe fn restore_glass_card_impl(
         &self,
@@ -1867,7 +1987,15 @@ impl Buffer {
         r: [f32; 4],
         radius: f32,
         allow_liquid: bool,
+        opacity: f32,
     ) {
+        if !(opacity > 0.0) {
+            return;
+        }
+        let op_u = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if op_u == 0 {
+            return;
+        }
         crate::render::flush(dc);
         let mut dib: DIBSECTION = zeroed();
         if GetObjectW(
@@ -1928,7 +2056,12 @@ impl Buffer {
                 } else {
                     (distance(fx, fy, card_w, card_h, radius, 0.), 0.0, 0.0)
                 };
-                let alpha = ((0.5 - d).clamp(0., 1.) * 255.).round() as u32;
+                let cov = ((0.5 - d).clamp(0., 1.) * 255.).round() as u32;
+                let alpha = if op_u == 255 {
+                    cov
+                } else {
+                    (cov * op_u + 127) / 255
+                };
                 if alpha == 0 {
                     continue;
                 }
@@ -1979,14 +2112,27 @@ impl Buffer {
                     let dst_end = (ix1 * 4) as usize;
                     let src_start = ((y * src_stride + ix0) * 4) as usize;
                     let src_end = ((y * src_stride + ix1) * 4) as usize;
-                    for (d, s) in dest[dst_start..dst_end]
-                        .chunks_exact_mut(4)
-                        .zip(source[src_start..src_end].chunks_exact(4))
-                    {
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                        d[3] = 255;
+                    if op_u == 255 {
+                        for (d, s) in dest[dst_start..dst_end]
+                            .chunks_exact_mut(4)
+                            .zip(source[src_start..src_end].chunks_exact(4))
+                        {
+                            d[0] = s[0];
+                            d[1] = s[1];
+                            d[2] = s[2];
+                            d[3] = 255;
+                        }
+                    } else {
+                        let inv = 255 - op_u;
+                        for (d, s) in dest[dst_start..dst_end]
+                            .chunks_exact_mut(4)
+                            .zip(source[src_start..src_end].chunks_exact(4))
+                        {
+                            d[0] = ((s[0] as u32 * op_u + d[0] as u32 * inv + 127) / 255) as u8;
+                            d[1] = ((s[1] as u32 * op_u + d[1] as u32 * inv + 127) / 255) as u8;
+                            d[2] = ((s[2] as u32 * op_u + d[2] as u32 * inv + 127) / 255) as u8;
+                            d[3] = ((255 * op_u + d[3] as u32 * inv + 127) / 255) as u8;
+                        }
                     }
                     if ix1 < x_end {
                         blend_span(dest, y, ix1, x_end);
@@ -2021,7 +2167,7 @@ impl Buffer {
         let liquid = allow_liquid && crate::glass::liquid_glass() && min_span >= 16.0;
         if !liquid {
             if spans.len() == 1 {
-                self.restore_glass_card_impl(dc, spans[0], radius, false);
+                self.restore_glass_card_impl(dc, spans[0], radius, false, 1.0);
                 return;
             }
             let verts_dip = crate::render::ortho_group_polygon(spans);
@@ -2036,7 +2182,7 @@ impl Buffer {
                     rect[2] = rect[2].max(v[0]);
                     rect[3] = rect[3].max(v[1]);
                 }
-                self.restore_glass_card_impl(dc, rect, radius, false);
+                self.restore_glass_card_impl(dc, rect, radius, false, 1.0);
                 return;
             }
             self.restore_glass_group_non_liquid(dc, &verts_dip, radius);
@@ -3740,6 +3886,233 @@ mod tests {
                 cold_ms / cold_iters as f64,
                 warm_ms / warm_iters as f64,
             );
+        }
+    }
+
+    #[test]
+    fn restore_glass_card_with_alpha_blends_interior_and_rim_across_opacities() {
+        let _ui = crate::native_ui_test_lock();
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::glass::set_liquid_glass(self.0);
+            }
+        }
+        let _reset = Reset(crate::glass::liquid_glass());
+        crate::glass::set_liquid_glass(true);
+        unsafe {
+            let w = 180i32;
+            let h = 140i32;
+            let dpi = 1.25f32;
+            let card = [12.0, 12.0, 132.0, 100.0];
+            let radius = 20.0f32;
+            let mut backing = Buffer::plain(w, h, dpi).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    let px = &mut backing.pixels_mut()[i..i + 4];
+                    px[0] = ((x * 3 + y) & 0xff) as u8;
+                    px[1] = ((x + y * 5) & 0xff) as u8;
+                    px[2] = (((x ^ y) * 7) & 0xff) as u8;
+                    px[3] = 255;
+                }
+            }
+            let source = backing.snapshot();
+
+            // 1. opacity = 0.0 (and negative) writes zero pixels over both transparent and opaque dest.
+            for init in [[0u8, 0, 0, 0], [40u8, 80, 120, 255]] {
+                for (allow_liquid, op) in [(true, 0.0), (false, 0.0), (true, -0.25)] {
+                    let mut frame = Buffer::plain(w, h, dpi).unwrap();
+                    for px in frame.pixels_mut().chunks_exact_mut(4) {
+                        px.copy_from_slice(&init);
+                    }
+                    let expected = frame.snapshot();
+                    backing.restore_glass_card_with_alpha(frame.dc, card, radius, allow_liquid, op);
+                    assert_eq!(
+                        frame.snapshot(),
+                        expected,
+                        "opacity={op} allow_liquid={allow_liquid} must perform zero pixel writes"
+                    );
+                }
+            }
+
+            // 2. opacity = 0.5 blends interior and rim identically to full SDF over transparent, opaque, and semi-transparent dest.
+            let op = 0.5f32;
+            let op_u = (op * 255.0).round() as u32;
+            let [left, top, right, bottom] = card.map(|v| v * dpi);
+            let card_w = (right - left).max(1.0);
+            let card_h = (bottom - top).max(1.0);
+            let min_dim = card_w.min(card_h);
+            let r_px = (radius * dpi).min(min_dim * 0.5);
+            let hw = card_w * 0.5;
+            let hh = card_h * 0.5;
+            let rx = (hw - r_px).max(0.0);
+            let ry = (hh - r_px).max(0.0);
+            let rim = (20.0 * dpi).clamp(8.0, min_dim * 0.42);
+            let bend = 10.0 * dpi;
+            let ca_strength = 3.5 * dpi;
+
+            for init in [[0u8, 0, 0, 0], [40u8, 60, 80, 255], [15u8, 25, 35, 80]] {
+                let mut frame = Buffer::plain(w, h, dpi).unwrap();
+                for px in frame.pixels_mut().chunks_exact_mut(4) {
+                    px.copy_from_slice(&init);
+                }
+                let mut reference = frame.snapshot();
+                backing.restore_glass_card_with_alpha(frame.dc, card, radius, true, op);
+                let actual = frame.snapshot();
+
+                for y in (top.floor() as i32).max(0)..(bottom.ceil() as i32).min(h) {
+                    for x in (left.floor() as i32).max(0)..(right.ceil() as i32).min(w) {
+                        let fx = x as f32 + 0.5 - left;
+                        let fy = y as f32 + 0.5 - top;
+                        let (d, nx, ny) =
+                            crate::glass::rounded_rect_sdf(fx, fy, hw, hh, rx, ry, r_px);
+                        let cov = ((0.5 - d).clamp(0., 1.) * 255.).round() as u32;
+                        let alpha = (cov * op_u + 127) / 255;
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let dst = ((y * w + x) * 4) as usize;
+                        let pixel = if d > -rim && d <= 0.5 {
+                            crate::glass::refract_bgra_card_pixel(
+                                &source,
+                                w as usize,
+                                h as usize,
+                                x as f32,
+                                y as f32,
+                                d,
+                                nx,
+                                ny,
+                                rim,
+                                bend,
+                                ca_strength,
+                                dpi,
+                            )
+                        } else {
+                            [source[dst], source[dst + 1], source[dst + 2]]
+                        };
+                        let inv = 255 - alpha;
+                        for c in 0..3 {
+                            reference[dst + c] =
+                                ((pixel[c] as u32 * alpha + reference[dst + c] as u32 * inv + 127)
+                                    / 255) as u8;
+                        }
+                        reference[dst + 3] =
+                            ((255 * alpha + reference[dst + 3] as u32 * inv + 127) / 255) as u8;
+                    }
+                }
+                assert_eq!(actual, reference, "mismatch at init={init:?}");
+                let center = ((h / 2) * w + (w / 2)) as usize * 4;
+                if init[3] == 0 {
+                    assert_eq!(actual[center + 3], op_u as u8);
+                } else if init[3] == 255 {
+                    assert_eq!(actual[center + 3], 255);
+                }
+                assert!(actual
+                    .chunks_exact(4)
+                    .all(|p| p[..3].iter().all(|c| *c <= p[3])));
+                assert_eq!(&actual[0..4], &init);
+            }
+
+            // 3. opacity = 1.0 matches restore_glass_card / restore_glass_card_fast byte-for-byte.
+            let mut f1 = Buffer::plain(w, h, dpi).unwrap();
+            let mut f2 = Buffer::plain(w, h, dpi).unwrap();
+            for px in f1.pixels_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&[10, 20, 30, 80]);
+            }
+            f2.pixels_mut().copy_from_slice(f1.pixels_mut());
+            backing.restore_glass_card(f1.dc, card, radius);
+            backing.restore_glass_card_with_alpha(f2.dc, card, radius, true, 1.0);
+            assert_eq!(f1.snapshot(), f2.snapshot());
+
+            for px in f1.pixels_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&[10, 20, 30, 80]);
+            }
+            f2.pixels_mut().copy_from_slice(f1.pixels_mut());
+            backing.restore_glass_card_fast(f1.dc, card, radius);
+            backing.restore_glass_card_with_alpha(f2.dc, card, radius, false, 1.0);
+            assert_eq!(f1.snapshot(), f2.snapshot());
+        }
+    }
+
+    #[test]
+    fn fade_list_strips_blends_narrow_strips_and_preserves_interior_and_margins() {
+        unsafe {
+            let w = 100i32;
+            let h = 120i32;
+            let mut base = Buffer::new(w, h, 1.0, 0.0).unwrap();
+            let mut frame = Buffer::new(w, h, 1.0, 0.0).unwrap();
+            for p in base.pixels_mut().chunks_exact_mut(4) {
+                p.copy_from_slice(&[20, 30, 40, 255]);
+            }
+            for p in frame.pixels_mut().chunks_exact_mut(4) {
+                p.copy_from_slice(&[200, 210, 220, 255]);
+            }
+
+            frame.fade_list_strips(&base, 20.0, 100.0, 10.0, 90.0, 1.0, 1.0);
+            let p = frame.snapshot();
+            let at = |x: usize, y: usize| -> [u8; 4] {
+                let i = (y * w as usize + x) * 4;
+                [p[i], p[i + 1], p[i + 2], p[i + 3]]
+            };
+
+            // Header & footer outside [top, bottom] remain untouched.
+            for y in [0usize, 19, 100, 119] {
+                assert_eq!(at(50, y), [200, 210, 220, 255], "row {y} outside [top, bottom]");
+            }
+            // Left/right margins outside [left, right] remain untouched even inside fade strips.
+            for y in [20usize, 26, 33, 85, 99] {
+                assert_eq!(at(5, y), [200, 210, 220, 255], "left margin at y={y}");
+                assert_eq!(at(95, y), [200, 210, 220, 255], "right margin at y={y}");
+            }
+            // Interior [top + 14, bottom - 26) = 34..74 remains 100% untouched.
+            for y in 34..74 {
+                assert_eq!(at(50, y), [200, 210, 220, 255], "interior row {y}");
+            }
+            // Top 14 DIP strip increases smoothly from base toward frame.
+            assert!(at(50, 20)[0] < at(50, 26)[0]);
+            assert!(at(50, 26)[0] < at(50, 33)[0]);
+            assert!(at(50, 33)[0] < 200);
+            // Bottom 26 DIP strip decreases smoothly from frame toward base.
+            assert!(at(50, 74)[0] <= 200 && at(50, 74)[0] > at(50, 87)[0]);
+            assert!(at(50, 87)[0] > at(50, 95)[0]);
+            assert!(at(50, 95)[0] > 20 && at(50, 95)[0] < 60);
+            assert!(at(50, 99)[0] <= at(50, 95)[0] && at(50, 99)[0] >= 20);
+
+            // Fractional DPI boundary clamping prevents unblended razor lines.
+            let mut base_frac = Buffer::new(40, 120, 1.75, 0.0).unwrap();
+            let mut frame_frac = Buffer::new(40, 120, 1.75, 0.0).unwrap();
+            base_frac.pixels_mut().fill(60);
+            frame_frac.pixels_mut().fill(200);
+            frame_frac.fade_list_strips(&base_frac, 10.2, 44.3, 4.2, 18.2, 1.0, 1.0);
+            let pf = frame_frac.snapshot();
+            // Pixel row 17 sits at dip = 17.5 / 1.75 = 10.0 < 10.2; clamping t=0 gives base (60).
+            assert_eq!(pf[(17 * 40 + 20) * 4], 60);
+            // Pixel row 77 sits at bottom boundary; clamping t=0 gives base (60).
+            assert_eq!(pf[(77 * 40 + 20) * 4], 60);
+            // Margins outside [left, right] remain untouched.
+            assert_eq!(pf[(17 * 40 + 1) * 4], 200);
+            assert_eq!(pf[(77 * 40 + 39) * 4], 200);
+
+            // Fractional DPI with non-overlapping strips preserves interior and handles partial amounts.
+            let mut frame_tall = Buffer::new(40, 140, 1.75, 0.0).unwrap();
+            frame_tall.pixels_mut().fill(200);
+            let mut base_tall = Buffer::new(40, 140, 1.75, 0.0).unwrap();
+            base_tall.pixels_mut().fill(60);
+            frame_tall.fade_list_strips(&base_tall, 10.2, 68.3, 4.2, 18.2, 0.0, 1.0);
+            let pt = frame_tall.snapshot();
+            // Top strip untouched when top_amount = 0.0.
+            assert_eq!(pt[(18 * 40 + 20) * 4], 200);
+            // Interior untouched (dip ~ 30.0 -> y = 52).
+            assert_eq!(pt[(52 * 40 + 20) * 4], 200);
+            // Bottom boundary row clamped cleanly (68.3 * 1.75 = 119.525 -> row 119).
+            assert_eq!(pt[(119 * 40 + 20) * 4], 60);
+
+            // With top_amount=0 and bottom_amount=0, nothing changes.
+            let mut noop = Buffer::new(40, 120, 1.75, 0.0).unwrap();
+            noop.pixels_mut().fill(200);
+            noop.fade_list_strips(&base_frac, 10.2, 80.3, 4.2, 35.8, 0.0, 0.0);
+            assert!(noop.snapshot().iter().all(|&b| b == 200));
         }
     }
 }
