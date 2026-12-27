@@ -122,7 +122,9 @@ impl App {
             SetForegroundWindow(shwnd);
             SetFocus(shwnd);
             InvalidateRect(shwnd, null(), 0);
-            self.paint_settings(shwnd);
+            if self.paint_settings(shwnd).is_some() {
+                InvalidateRect(shwnd, null(), 0);
+            }
             return;
         }
         let class = wide("LumenNativeDockSettings");
@@ -186,7 +188,9 @@ impl App {
         SetForegroundWindow(hwnd);
         SetFocus(hwnd);
         InvalidateRect(hwnd, null(), 0);
-        self.paint_settings(hwnd);
+        if self.paint_settings(hwnd).is_some() {
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
     fn settings_content_height(&self) -> i32 {
         let extra = if self.settings.expanded { 162 } else { 0 };
@@ -217,7 +221,7 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
         InvalidateRect(self.settings.hwnd, null(), 0);
     }
-    unsafe fn paint_settings(&mut self, hwnd: HWND) {
+    unsafe fn paint_settings(&mut self, hwnd: HWND) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let mut ps: PAINTSTRUCT = zeroed();
         BeginPaint(hwnd, &mut ps);
@@ -947,12 +951,9 @@ impl App {
         self.settings.frame = Some(frame);
         EndPaint(hwnd, &ps);
         if IsWindowVisible(hwnd) != 0 && self.settings.scroll_clock.is_some() {
-            crate::motion::pace_vsync(
-                hwnd,
-                frame_started,
-                &mut self.settings.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
+            Some(frame_started)
+        } else {
+            None
         }
     }
     unsafe fn settings_action(&mut self, action: Action, x: i32) {
@@ -1038,6 +1039,28 @@ unsafe fn client_dips(hwnd: HWND, scale: f32) -> (i32, i32) {
         (r.bottom as f32 / scale) as i32,
     )
 }
+unsafe fn paint_settings_and_pace(cell: &RefCell<App>, hwnd: HWND) {
+    let pace_info = if let Ok(mut app) = cell.try_borrow_mut() {
+        app.paint_settings(hwnd)
+            .map(|started| (started, app.settings.frame_queued))
+    } else {
+        None
+    };
+    if let Some((frame_started, mut frame_queued)) = pace_info {
+        crate::motion::pace_vsync(
+            hwnd,
+            frame_started,
+            &mut frame_queued,
+            crate::motion::VSYNC_FRAME,
+        );
+        if frame_queued {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.settings.frame_queued = true;
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn settings_proc(
     hwnd: HWND,
     message: u32,
@@ -1082,7 +1105,8 @@ unsafe extern "system" fn settings_proc(
     };
     match message {
         WM_PAINT => {
-            app.paint_settings(hwnd);
+            drop(app);
+            paint_settings_and_pace(&*pointer, hwnd);
             0
         }
         WM_NCHITTEST => {

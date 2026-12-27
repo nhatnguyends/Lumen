@@ -19,6 +19,7 @@ use windows_sys::Win32::{
 pub const SYNC_MESSAGE: u32 = WM_APP + 23;
 pub const WIDGET_SYNC_MESSAGE: u32 = WM_APP + 230;
 pub const HIDE_WIDGET_MESSAGE: u32 = WM_APP + 231;
+pub const GLASS_READY_MESSAGE: u32 = WM_APP + 232;
 const LAYOUT_FILE: &str = "multi-monitor-layout.json";
 const PRIMARY_LAYOUT_FILE: &str = "primary-monitor-layout.json";
 
@@ -308,6 +309,21 @@ pub unsafe fn request_sync() {
     }
 }
 
+pub unsafe fn notify_glass_ready() {
+    let host = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .map(|s| s.host_hwnd)
+            .filter(|&h| h != 0)
+    });
+    if let Some(hwnd) = host {
+        let hwnd = hwnd as HWND;
+        if IsWindow(hwnd) != 0 {
+            PostMessageW(hwnd, GLASS_READY_MESSAGE, 0, 0);
+        }
+    }
+}
+
 pub unsafe fn configure(enabled: bool, selected_ids: Vec<String>) {
     let enumerated = if enabled {
         displays::enumerate()
@@ -525,18 +541,23 @@ pub unsafe fn record_duplicate_bounds(hwnd: HWND, dpi: f32) -> bool {
     if GetWindowRect(hwnd, &mut r) == 0 {
         return true;
     }
-    let Some((cur_mon, _)) = monitor_bounds(hwnd) else {
+    let Some((cur_mon, cur_work)) = monitor_bounds(hwnd) else {
         return true;
     };
     ensure_displays_loaded();
+    let need_refresh = STATE.with(|s| {
+        s.try_borrow().map_or(false, |s| {
+            !s.displays
+                .iter()
+                .any(|d| d.id == meta.display_id && d.enabled && d.bounds == Some(cur_mon))
+        })
+    });
+    if need_refresh {
+        refresh_displays_now();
+    }
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
-            let assigned_work = s
-                .displays
-                .iter()
-                .find(|d| d.id == meta.display_id && d.enabled && d.bounds == Some(cur_mon))
-                .and_then(|d| d.work);
-            let Some(work) = assigned_work else {
+            let Some(work) = resolve_duplicate_work(&s.displays, &meta.display_id, cur_mon, cur_work) else {
                 return;
             };
             let mut saved = make_saved_rect(r, work, dpi);
@@ -559,6 +580,25 @@ pub unsafe fn record_duplicate_bounds(hwnd: HWND, dpi: f32) -> bool {
         }
     });
     true
+}
+
+fn resolve_duplicate_work(
+    displays: &[DisplayInfo],
+    display_id: &str,
+    cur_mon: [i32; 4],
+    cur_work: [i32; 4],
+) -> Option<[i32; 4]> {
+    displays
+        .iter()
+        .find(|d| d.id == display_id && d.enabled && d.bounds == Some(cur_mon))
+        .and_then(|d| d.work)
+        .or_else(|| {
+            let meta_enabled = displays.iter().any(|d| d.id == display_id && d.enabled);
+            let other_enabled = displays
+                .iter()
+                .any(|d| d.id != display_id && d.enabled && d.bounds == Some(cur_mon));
+            (meta_enabled && !other_enabled).then_some(cur_work)
+        })
 }
 
 pub fn duplicate_floating(hwnd: HWND) -> bool {
@@ -736,6 +776,92 @@ pub unsafe fn place_duplicate_window(
     }
 }
 
+pub fn is_known_offline_display_with(
+    displays: &[DisplayInfo],
+    id: &str,
+    saved: Option<&displays::SavedDisplay>,
+) -> bool {
+    if displays
+        .iter()
+        .any(|d| d.id == id && d.enabled && d.work.is_some())
+    {
+        return false;
+    }
+    if displays.iter().any(|d| d.id == id && !d.enabled) {
+        return true;
+    }
+    if displays.iter().any(|d| d.id == id) {
+        return false;
+    }
+    let Some(saved) = saved else {
+        return false;
+    };
+    if saved.monitor_path.is_empty() {
+        return false;
+    }
+    !displays
+        .iter()
+        .any(|d| d.enabled && (d.monitor_path == saved.monitor_path || d.source == id))
+}
+
+pub fn is_known_offline_display(displays: &[DisplayInfo], id: &str) -> bool {
+    is_known_offline_display_with(displays, id, displays::saved_entry(id).as_ref())
+}
+
+fn is_primary_displaced_with(
+    displays: &[DisplayInfo],
+    primary_layout: &PrimaryLayoutStore,
+    widget_id: &str,
+    saved_home: Option<&displays::SavedDisplay>,
+) -> bool {
+    if displays.is_empty() {
+        return false;
+    }
+    let Some(home) = primary_layout.get(widget_id) else {
+        return false;
+    };
+    !displays
+        .iter()
+        .any(|d| d.id == home.display_id && d.enabled && d.work.is_some())
+        && is_known_offline_display_with(displays, &home.display_id, saved_home)
+}
+
+fn apply_primary_bounds_update(
+    displays: &[DisplayInfo],
+    primary_layout: &mut PrimaryLayoutStore,
+    layout: &mut LayoutStore,
+    widget_id: &str,
+    cur_mon: [i32; 4],
+    rect: RECT,
+    dpi: f32,
+    saved_home: Option<&displays::SavedDisplay>,
+) -> Option<&'static str> {
+    let disp = find_display_for_bounds(displays, cur_mon)?;
+    let work = disp.work?;
+    let saved_rect = make_saved_rect(rect, work, dpi);
+    if is_primary_displaced_with(displays, primary_layout, widget_id, saved_home) {
+        let mut fallback = saved_rect;
+        fallback.floating = layout
+            .get(&disp.id)
+            .and_then(|m| m.get(widget_id))
+            .and_then(|prev| prev.floating);
+        layout
+            .entry(disp.id.clone())
+            .or_default()
+            .insert(widget_id.to_owned(), fallback);
+        Some(LAYOUT_FILE)
+    } else {
+        primary_layout.insert(
+            widget_id.to_owned(),
+            PrimaryHome {
+                display_id: disp.id.clone(),
+                rect: saved_rect,
+            },
+        );
+        Some(PRIMARY_LAYOUT_FILE)
+    }
+}
+
 pub unsafe fn record_primary_bounds(hwnd: HWND, widget_id: &str, dpi: f32) {
     if hwnd.is_null() || is_duplicate(hwnd) {
         return;
@@ -748,35 +874,50 @@ pub unsafe fn record_primary_bounds(hwnd: HWND, widget_id: &str, dpi: f32) {
         return;
     };
     ensure_displays_loaded();
+    let need_refresh = STATE.with(|s| {
+        s.try_borrow()
+            .map_or(false, |s| find_display_for_bounds(&s.displays, cur_mon).is_none())
+    });
+    if need_refresh {
+        refresh_displays_now();
+    }
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
-            if let Some(existing) = s.primary_layout.get(widget_id) {
-                if !s.displays.is_empty()
-                    && !s
-                        .displays
-                        .iter()
-                        .any(|d| d.id == existing.display_id && d.enabled && d.work.is_some())
-                {
-                    return;
-                }
-            }
-            let Some(disp) = find_display_for_bounds(&s.displays, cur_mon) else {
+            let saved_home = s
+                .primary_layout
+                .get(widget_id)
+                .and_then(|h| displays::saved_entry(&h.display_id));
+            let State {
+                displays,
+                primary_layout,
+                layout,
+                smoke,
+                root,
+                ..
+            } = &mut *s;
+            let Some(file) = apply_primary_bounds_update(
+                displays,
+                primary_layout,
+                layout,
+                widget_id,
+                cur_mon,
+                r,
+                dpi,
+                saved_home.as_ref(),
+            ) else {
                 return;
             };
-            let Some(work) = disp.work else {
-                return;
-            };
-            let home = PrimaryHome {
-                display_id: disp.id.clone(),
-                rect: make_saved_rect(r, work, dpi),
-            };
-            s.primary_layout.insert(widget_id.to_owned(), home);
-            if !s.smoke {
-                if let Some(root) = &s.root {
-                    if let Err(e) = save_json_store(root, PRIMARY_LAYOUT_FILE, &s.primary_layout) {
+            if !*smoke {
+                if let Some(root) = root {
+                    let res = if file == LAYOUT_FILE {
+                        save_json_store(root, LAYOUT_FILE, layout)
+                    } else {
+                        save_json_store(root, PRIMARY_LAYOUT_FILE, primary_layout)
+                    };
+                    if let Err(e) = res {
                         crate::logger::warn(
                             "multi-monitor",
-                            format!("failed saving primary layout: {e}"),
+                            format!("failed saving {file}: {e}"),
                         );
                     }
                 }
@@ -786,17 +927,16 @@ pub unsafe fn record_primary_bounds(hwnd: HWND, widget_id: &str, dpi: f32) {
 }
 
 pub fn is_primary_displaced(widget_id: &str) -> bool {
+    unsafe {
+        ensure_displays_loaded();
+    }
     STATE.with(|s| {
         s.try_borrow().map_or(false, |s| {
-            if s.displays.is_empty() {
-                return false;
-            }
-            let Some(home) = s.primary_layout.get(widget_id) else {
-                return false;
-            };
-            !s.displays
-                .iter()
-                .any(|d| d.id == home.display_id && d.enabled && d.work.is_some())
+            let saved_home = s
+                .primary_layout
+                .get(widget_id)
+                .and_then(|h| displays::saved_entry(&h.display_id));
+            is_primary_displaced_with(&s.displays, &s.primary_layout, widget_id, saved_home.as_ref())
         })
     })
 }
@@ -842,15 +982,20 @@ pub unsafe fn register_widget(hwnd: HWND, widget_id: &str) {
     if hwnd.is_null() {
         return;
     }
-    let need_seed = STATE.with(|s| {
+    ensure_displays_loaded();
+    let displaced = STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             s.instances.insert(hwnd as usize, widget_id.to_owned());
-            !s.primary_layout.contains_key(widget_id)
+            let saved_home = s
+                .primary_layout
+                .get(widget_id)
+                .and_then(|h| displays::saved_entry(&h.display_id));
+            is_primary_displaced_with(&s.displays, &s.primary_layout, widget_id, saved_home.as_ref())
         } else {
             false
         }
     });
-    if need_seed {
+    if !displaced {
         let mut r: RECT = zeroed();
         if GetWindowRect(hwnd, &mut r) != 0 && r.right > r.left && r.bottom > r.top {
             record_primary_bounds(hwnd, widget_id, crate::geometry::window_dpi(hwnd));
@@ -1110,5 +1255,314 @@ mod tests {
         peers.sort_unstable();
         assert_eq!(peers, vec![101, 303]);
         assert!(peer_hwnds_for(&instances, "calendar", 101).is_empty());
+    }
+
+    #[test]
+    fn stale_renamed_display_id_does_not_lock_out_primary_saves() {
+        let renamed_id = r"ccd:\\?\DISPLAY#DEL4367#5&222dfca&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let displays = vec![
+            DisplayInfo {
+                id: r"\\.\DISPLAY1".into(),
+                source: r"\\.\DISPLAY1".into(),
+                monitor_path: r"\\?\DISPLAY#SAM71F4#...".into(),
+                name: "S27B80P".into(),
+                enabled: true,
+                primary: false,
+                bounds: Some([-3840, 0, 0, 2160]),
+                work: Some([-3840, 0, 0, 2112]),
+            },
+            DisplayInfo {
+                id: renamed_id.into(),
+                source: r"\\.\DISPLAY2".into(),
+                monitor_path: r"\\?\DISPLAY#DEL4367#...".into(),
+                name: "DELL U2725QE".into(),
+                enabled: true,
+                primary: true,
+                bounds: Some([0, 0, 3840, 2160]),
+                work: Some([0, 0, 3840, 2112]),
+            },
+        ];
+        let old_saved = displays::SavedDisplay {
+            monitor_path: r"\\?\DISPLAY#DEL4363#...".into(),
+            name: "DELL U2725QE".into(),
+            source: r"\\.\DISPLAY2".into(),
+            width: 3840,
+            height: 2160,
+            x: 0,
+            y: 0,
+        };
+
+        assert!(!is_known_offline_display_with(
+            &displays,
+            r"\\.\DISPLAY2",
+            Some(&old_saved)
+        ));
+
+        let mut primary_layout = PrimaryLayoutStore::new();
+        primary_layout.insert(
+            "notes".into(),
+            PrimaryHome {
+                display_id: r"\\.\DISPLAY2".into(),
+                rect: SavedRect {
+                    x: 100,
+                    y: 100,
+                    w_dip: 300,
+                    h_dip: 400,
+                    rel_x: Some(100),
+                    rel_y: Some(100),
+                    dpi_x100: Some(150),
+                    floating: None,
+                },
+            },
+        );
+        assert!(!is_primary_displaced_with(
+            &displays,
+            &primary_layout,
+            "notes",
+            Some(&old_saved)
+        ));
+
+        let mut layout = LayoutStore::new();
+        let file = apply_primary_bounds_update(
+            &displays,
+            &mut primary_layout,
+            &mut layout,
+            "notes",
+            [0, 0, 3840, 2160],
+            RECT {
+                left: 600,
+                top: 300,
+                right: 1200,
+                bottom: 900,
+            },
+            1.5,
+            Some(&old_saved),
+        );
+        assert_eq!(file, Some(PRIMARY_LAYOUT_FILE));
+        assert_eq!(primary_layout["notes"].display_id, renamed_id);
+        assert_eq!(primary_layout["notes"].rect.w_dip, 400);
+        assert_eq!(primary_layout["notes"].rect.h_dip, 400);
+        assert!(layout.is_empty());
+    }
+
+    #[test]
+    fn offline_home_display_preserves_primary_layout_and_saves_fallback_layout() {
+        let displays = vec![
+            DisplayInfo {
+                id: r"\\.\DISPLAY1".into(),
+                source: r"\\.\DISPLAY1".into(),
+                monitor_path: "mon-1".into(),
+                name: "Primary".into(),
+                enabled: true,
+                primary: true,
+                bounds: Some([0, 0, 2560, 1440]),
+                work: Some([0, 0, 2560, 1400]),
+            },
+            DisplayInfo {
+                id: r"\\.\DISPLAY2".into(),
+                source: r"\\.\DISPLAY2".into(),
+                monitor_path: "mon-2".into(),
+                name: "Secondary".into(),
+                enabled: false,
+                primary: false,
+                bounds: None,
+                work: None,
+            },
+        ];
+
+        assert!(is_known_offline_display_with(&displays, r"\\.\DISPLAY2", None));
+
+        // Also test when the offline CCD display is omitted from `displays` entirely.
+        let active_only = vec![displays[0].clone()];
+        let saved_offline = displays::SavedDisplay {
+            monitor_path: "mon-2".into(),
+            name: "Secondary".into(),
+            source: r"\\.\DISPLAY2".into(),
+            width: 3840,
+            height: 2160,
+            x: 2560,
+            y: 0,
+        };
+        assert!(is_known_offline_display_with(
+            &active_only,
+            "ccd:mon-2",
+            Some(&saved_offline)
+        ));
+
+        let original_home = PrimaryHome {
+            display_id: r"\\.\DISPLAY2".into(),
+            rect: SavedRect {
+                x: 2700,
+                y: 120,
+                w_dip: 360,
+                h_dip: 420,
+                rel_x: Some(140),
+                rel_y: Some(120),
+                dpi_x100: Some(150),
+                floating: None,
+            },
+        };
+        let mut primary_layout = PrimaryLayoutStore::new();
+        primary_layout.insert("notes".into(), original_home.clone());
+        assert!(is_primary_displaced_with(&displays, &primary_layout, "notes", None));
+
+        let mut layout = LayoutStore::new();
+        let file = apply_primary_bounds_update(
+            &displays,
+            &mut primary_layout,
+            &mut layout,
+            "notes",
+            [0, 0, 2560, 1440],
+            RECT {
+                left: 200,
+                top: 150,
+                right: 700,
+                bottom: 650,
+            },
+            1.0,
+            None,
+        );
+        assert_eq!(file, Some(LAYOUT_FILE));
+        // Home layout is untouched while fallback bounds persist in layout[DISPLAY1].
+        assert_eq!(primary_layout["notes"], original_home);
+        let fallback = layout[r"\\.\DISPLAY1"]["notes"];
+        assert_eq!((fallback.x, fallback.y, fallback.w_dip, fallback.h_dip), (200, 150, 500, 500));
+    }
+
+    #[test]
+    fn resolve_duplicate_work_handles_shifted_bounds_and_rejects_cross_monitor_drag() {
+        let displays = vec![
+            DisplayInfo {
+                id: "d1".into(),
+                source: r"\\.\DISPLAY1".into(),
+                monitor_path: "m1".into(),
+                name: "Primary".into(),
+                enabled: true,
+                primary: true,
+                bounds: Some([0, 0, 2560, 1440]),
+                work: Some([0, 0, 2560, 1400]),
+            },
+            DisplayInfo {
+                id: "d2".into(),
+                source: r"\\.\DISPLAY2".into(),
+                monitor_path: "m2".into(),
+                name: "Secondary".into(),
+                enabled: true,
+                primary: false,
+                bounds: Some([2560, 0, 4480, 1080]),
+                work: Some([2560, 0, 4480, 1040]),
+            },
+            DisplayInfo {
+                id: "d3".into(),
+                source: r"\\.\DISPLAY3".into(),
+                monitor_path: "m3".into(),
+                name: "Offline".into(),
+                enabled: false,
+                primary: false,
+                bounds: None,
+                work: None,
+            },
+        ];
+
+        // Exact match returns display's work area.
+        assert_eq!(
+            resolve_duplicate_work(&displays, "d2", [2560, 0, 4480, 1080], [2560, 0, 4480, 1030]),
+            Some([2560, 0, 4480, 1040])
+        );
+
+        // Stale resolution/taskbar on d2 falls back to cur_work safely because d2 is enabled and cur_mon is not another enabled display.
+        assert_eq!(
+            resolve_duplicate_work(&displays, "d2", [2560, 0, 5120, 1440], [2560, 0, 5120, 1392]),
+            Some([2560, 0, 5120, 1392])
+        );
+
+        // Dragging d2 duplicate onto d1 must NOT save d1 coordinates under d2.
+        assert_eq!(
+            resolve_duplicate_work(&displays, "d2", [0, 0, 2560, 1440], [0, 0, 2560, 1400]),
+            None
+        );
+
+        // Disabled display returns None.
+        assert_eq!(
+            resolve_duplicate_work(&displays, "d3", [4480, 0, 6400, 1080], [4480, 0, 6400, 1040]),
+            None
+        );
+    }
+
+    #[test]
+    fn is_primary_displaced_reloads_displays_after_configure_false() {
+        let _lock = crate::native_ui_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "lumen-mm-displaced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let offline_id = "ccd:test-offline-monitor-id";
+        std::fs::write(
+            root.join("config/display-recovery.json"),
+            serde_json::json!({
+                offline_id: {
+                    "monitor_path": r"\\?\DISPLAY#TEST_OFFLINE#0001",
+                    "name": "Offline Test Monitor",
+                    "source": r"\\.\DISPLAY99",
+                    "width": 1920,
+                    "height": 1080,
+                    "x": 9000,
+                    "y": 0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                STATE.with(|s| {
+                    if let Ok(mut s) = s.try_borrow_mut() {
+                        s.primary_layout.clear();
+                        s.displays.clear();
+                        s.enabled = false;
+                    }
+                });
+                displays::configure(&crate::model::root());
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        displays::configure(&root);
+        unsafe {
+            configure(false, Vec::new());
+        }
+        assert!(STATE.with(|s| s.borrow().displays.is_empty()));
+
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.primary_layout.insert(
+                "test_widget".into(),
+                PrimaryHome {
+                    display_id: offline_id.into(),
+                    rect: SavedRect {
+                        x: 9100,
+                        y: 100,
+                        w_dip: 320,
+                        h_dip: 240,
+                        rel_x: Some(100),
+                        rel_y: Some(100),
+                        dpi_x100: Some(100),
+                        floating: None,
+                    },
+                },
+            );
+        });
+
+        // Must reload displays via ensure_displays_loaded() instead of returning false on empty s.displays.
+        assert!(is_primary_displaced("test_widget"));
+        assert!(!STATE.with(|s| s.borrow().displays.is_empty()));
     }
 }

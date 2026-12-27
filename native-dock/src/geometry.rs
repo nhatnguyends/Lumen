@@ -1,8 +1,8 @@
 use windows_sys::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, RECT},
+    Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
     Graphics::Gdi::{
-        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HDC, HMONITOR,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect,
+        MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     },
     UI::{
         HiDpi::{
@@ -434,6 +434,56 @@ pub unsafe fn clamp_dpi_rect(suggested: RECT, min_dip: [i32; 2], new_dpi: f32) -
     }
 }
 
+pub fn resolve_startup_rect_in_work(
+    pos: Option<[i32; 2]>,
+    default_pos: [i32; 2],
+    size_dip: [i32; 2],
+    min_dip: [i32; 2],
+    mon_dpi: f32,
+    work: Option<[i32; 4]>,
+) -> (RECT, f32, bool) {
+    let p = pos.unwrap_or(default_pos);
+    let mon_dpi = mon_dpi.max(1.0);
+    let min_w_dip = min_dip[0].max(1);
+    let min_h_dip = min_dip[1].max(1);
+    let w_px = (size_dip[0].max(min_w_dip) as f32 * mon_dpi).round() as i32;
+    let h_px = (size_dip[1].max(min_h_dip) as f32 * mon_dpi).round() as i32;
+    let min_px = [
+        (min_w_dip as f32 * mon_dpi).round() as i32,
+        (min_h_dip as f32 * mon_dpi).round() as i32,
+    ];
+    let raw = [p[0], p[1], p[0] + w_px, p[1] + h_px];
+    let (final_rect, clamped) = if let Some(work) = work {
+        let c = clamp_rect_to_work(raw, work, min_px);
+        (c, c != raw)
+    } else {
+        (raw, false)
+    };
+    (
+        RECT {
+            left: final_rect[0],
+            top: final_rect[1],
+            right: final_rect[2],
+            bottom: final_rect[3],
+        },
+        mon_dpi,
+        clamped,
+    )
+}
+
+pub unsafe fn resolve_startup_rect(
+    pos: Option<[i32; 2]>,
+    default_pos: [i32; 2],
+    size_dip: [i32; 2],
+    min_dip: [i32; 2],
+) -> (RECT, f32, bool) {
+    let p = pos.unwrap_or(default_pos);
+    let monitor = MonitorFromPoint(POINT { x: p[0], y: p[1] }, MONITOR_DEFAULTTONEAREST);
+    let mon_dpi = monitor_dpi(monitor, std::ptr::null_mut()).max(1.0);
+    let work = work_area_for_monitor(monitor);
+    resolve_startup_rect_in_work(pos, default_pos, size_dip, min_dip, mon_dpi, work)
+}
+
 pub unsafe fn clamp_window_to_work(hwnd: HWND, min_dip: [i32; 2], prev_dpi: f32) -> (f32, bool) {
     if hwnd.is_null() {
         return (prev_dpi.max(1.0), false);
@@ -726,6 +776,60 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for cell in &layout.cells {
             assert!(seen.insert(*cell), "duplicate cell {cell:?}");
+        }
+    }
+    #[test]
+    fn resolve_startup_rect_uses_target_monitor_dpi_before_clamping() {
+        // Secondary monitor to the left at [-1920, 0, 0, 1040] with 100% DPI,
+        // while primary monitor is 150% DPI. A 400x300 DIP widget saved near
+        // the right edge [-400, 100] fits cleanly at 100% DPI without shifting left!
+        let (rect, dpi, clamped) = resolve_startup_rect_in_work(
+            Some([-400, 100]),
+            [100, 100],
+            [400, 300],
+            [160, 160],
+            1.0,
+            Some([-1920, 0, 0, 1040]),
+        );
+        assert_eq!(dpi, 1.0);
+        assert!(!clamped);
+        assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-400, 100, 0, 400));
+
+        // Same DIP rect on a 150% DPI monitor (600x450 px) placed at [-400, 100]
+        // overhangs right edge 0 -> clamped to [-600, 100, 0, 550] and reports clamped=true.
+        let (rect_hi, dpi_hi, clamped_hi) = resolve_startup_rect_in_work(
+            Some([-400, 100]),
+            [100, 100],
+            [400, 300],
+            [160, 160],
+            1.5,
+            Some([-1920, 0, 0, 1040]),
+        );
+        assert_eq!(dpi_hi, 1.5);
+        assert!(clamped_hi);
+        assert_eq!(
+            (rect_hi.left, rect_hi.top, rect_hi.right, rect_hi.bottom),
+            (-600, 100, 0, 550)
+        );
+
+        // Min DIP enforcement and default_pos fallback when pos is None.
+        let (rect_min, _, clamped_min) = resolve_startup_rect_in_work(
+            None,
+            [-1900, 50],
+            [80, 90],
+            [160, 160],
+            1.5,
+            Some([-1920, 0, 0, 1040]),
+        );
+        assert!(!clamped_min);
+        assert_eq!(rect_min.right - rect_min.left, 240);
+        assert_eq!(rect_min.bottom - rect_min.top, 240);
+
+        // Live OS probe returns valid non-empty rect inside monitor work area.
+        unsafe {
+            let (live, live_dpi, _) = resolve_startup_rect(None, [40, 40], [320, 220], [160, 120]);
+            assert!(live_dpi >= 1.0);
+            assert!(live.right > live.left && live.bottom > live.top);
         }
     }
 }

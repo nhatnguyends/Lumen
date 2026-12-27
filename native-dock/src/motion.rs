@@ -280,9 +280,9 @@ pub unsafe fn is_frame_in_flight(
     if hwnd.is_null() {
         return false;
     }
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_NOYIELD, PeekMessageW};
     let mut msg: MSG = std::mem::zeroed();
-    PeekMessageW(&mut msg, hwnd, message, message, PM_NOREMOVE) != 0
+    PeekMessageW(&mut msg, hwnd, message, message, PM_NOREMOVE | PM_NOYIELD) != 0
 }
 pub unsafe fn reclaim_stale_frame(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -704,15 +704,35 @@ impl TileZoom {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DockHighlight {
     state: HighlightState,
     suppress_expand: bool,
+    track_tile_zoom: bool,
     shrinking: Vec<(String, f32, f64)>,
     tile_zooms: Vec<TileZoom>,
 }
 
+impl Default for DockHighlight {
+    fn default() -> Self {
+        Self {
+            state: HighlightState::default(),
+            suppress_expand: false,
+            track_tile_zoom: true,
+            shrinking: Vec::new(),
+            tile_zooms: Vec::new(),
+        }
+    }
+}
+
 impl DockHighlight {
+    pub fn without_tile_zoom() -> Self {
+        Self {
+            track_tile_zoom: false,
+            ..Self::default()
+        }
+    }
+
     pub fn active_target_id(&self) -> Option<&str> {
         match &self.state {
             HighlightState::Entering { target_id, .. }
@@ -724,6 +744,9 @@ impl DockHighlight {
     }
 
     fn push_shrinking(&mut self, id: String, expand: f32, now: f64) {
+        if !self.track_tile_zoom {
+            return;
+        }
         self.shrinking.retain(|(existing, _, start)| {
             existing != &id && now < *start + HIGHLIGHT_EXPAND_MS
         });
@@ -738,6 +761,9 @@ impl DockHighlight {
     }
 
     fn take_shrinking(&mut self, id: &str, now: f64) -> f32 {
+        if !self.track_tile_zoom {
+            return 0.0;
+        }
         let mut resumed = 0.0;
         self.shrinking.retain(|(existing, initial, start)| {
             if existing == id {
@@ -790,6 +816,9 @@ impl DockHighlight {
     }
 
     fn set_tile_zoom(&mut self, id: &str, target: f32, now: f64) {
+        if !self.track_tile_zoom {
+            return;
+        }
         let cur = self.tile_zoom(id, now);
         self.tile_zooms
             .retain(|tz| tz.id != id && (tz.to > 0.0001 || now < tz.start + tz.duration()));
@@ -821,6 +850,9 @@ impl DockHighlight {
     }
 
     fn shrink_all_tile_zooms_except(&mut self, keep: Option<&str>, now: f64) {
+        if !self.track_tile_zoom {
+            return;
+        }
         for tz in &mut self.tile_zooms {
             if Some(tz.id.as_str()) != keep && tz.to > 0.0001 {
                 tz.from = tz.value(now);
@@ -1143,7 +1175,11 @@ impl DockHighlight {
                     let dest = *glide_to;
                     let op_from = *opacity_from;
                     let op_start = *opacity_start;
-                    let resume_expand = self.take_shrinking(&id, now);
+                    let resume_expand = if self.track_tile_zoom {
+                        self.take_shrinking(&id, now)
+                    } else {
+                        0.0
+                    };
                     self.state = HighlightState::Expanding {
                         target_id: id,
                         center: dest,
@@ -1156,8 +1192,10 @@ impl DockHighlight {
                 }
                 _ => {}
             }
-            if let Some(id) = self.active_target_id().map(str::to_string) {
-                self.set_tile_zoom(&id, 1.0, now);
+            if self.track_tile_zoom {
+                if let Some(id) = self.active_target_id().map(str::to_string) {
+                    self.set_tile_zoom(&id, 1.0, now);
+                }
             }
         }
     }
@@ -1206,16 +1244,22 @@ impl DockHighlight {
         }
         let cur = self.sample(now);
         self.suppress_expand = suppress_expand;
-        self.shrink_all_tile_zooms_except(Some(id), now);
-        if !suppress_expand {
-            self.set_tile_zoom(id, 1.0, now);
-        } else {
-            let cur_zoom = self.tile_zoom(id, now);
-            self.set_tile_zoom(id, cur_zoom, now);
+        if self.track_tile_zoom {
+            self.shrink_all_tile_zooms_except(Some(id), now);
+            if !suppress_expand {
+                self.set_tile_zoom(id, 1.0, now);
+            } else {
+                let cur_zoom = self.tile_zoom(id, now);
+                self.set_tile_zoom(id, cur_zoom, now);
+            }
         }
         match &self.state {
             HighlightState::Hidden => {
-                let resume_expand = self.take_shrinking(id, now);
+                let resume_expand = if self.track_tile_zoom {
+                    self.take_shrinking(id, now)
+                } else {
+                    0.0
+                };
                 self.state = HighlightState::Entering {
                     target_id: id.to_string(),
                     center,
@@ -1233,7 +1277,11 @@ impl DockHighlight {
             } => {
                 let dist = (center[0] - pos[0]).hypot(center[1] - pos[1]);
                 if last_target_id.as_deref() == Some(id) && dist < 1.0 {
-                    let resumed = self.take_shrinking(id, now).max(cur.expand);
+                    let resumed = if self.track_tile_zoom {
+                        self.take_shrinking(id, now).max(cur.expand)
+                    } else {
+                        cur.expand
+                    };
                     self.state = HighlightState::Entering {
                         target_id: id.to_string(),
                         center,
@@ -1261,7 +1309,9 @@ impl DockHighlight {
             | HighlightState::Expanding { target_id, .. }
             | HighlightState::Settled { target_id, .. } => {
                 let old_id = target_id.clone();
-                self.push_shrinking(old_id, cur.expand, now);
+                if self.track_tile_zoom {
+                    self.push_shrinking(old_id, cur.expand, now);
+                }
                 self.state = HighlightState::Gliding {
                     target_id: id.to_string(),
                     glide_from: cur.center,
@@ -1310,9 +1360,11 @@ impl DockHighlight {
             | HighlightState::Settled { target_id, .. } => {
                 let old_id = target_id.clone();
                 let cur = self.sample(now);
-                self.shrink_all_tile_zooms_except(None, now);
-                if cur.expand > 0.0001 {
-                    self.push_shrinking(old_id.clone(), cur.expand, now);
+                if self.track_tile_zoom {
+                    self.shrink_all_tile_zooms_except(None, now);
+                    if cur.expand > 0.0001 {
+                        self.push_shrinking(old_id.clone(), cur.expand, now);
+                    }
                 }
                 self.state = HighlightState::Exiting {
                     last_target_id: Some(old_id),
@@ -1395,7 +1447,246 @@ impl DockHighlight {
     }
 }
 
-#[derive(Default)]
+pub const HOVER_REVEAL_DELAY_MS: f64 = 200.0;
+pub const HOVER_REVEAL_ANIM_MS: f64 = 160.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HoverRevealPhase {
+    #[default]
+    Hidden,
+    Pending,
+    Revealing,
+    Revealed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverRevealSample {
+    pub phase: HoverRevealPhase,
+    pub target_id: Option<String>,
+    pub reveal: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+enum HoverRevealState {
+    #[default]
+    Hidden,
+    Pending {
+        target_id: String,
+        entered_at: f64,
+    },
+    Revealing {
+        target_id: String,
+        start: f64,
+    },
+    Revealed {
+        target_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HoverReveal {
+    state: HoverRevealState,
+    suppress: bool,
+}
+
+impl HoverReveal {
+    pub fn active_id(&self) -> Option<&str> {
+        match &self.state {
+            HoverRevealState::Pending { target_id, .. }
+            | HoverRevealState::Revealing { target_id, .. }
+            | HoverRevealState::Revealed { target_id } => Some(target_id.as_str()),
+            HoverRevealState::Hidden => None,
+        }
+    }
+
+    fn promote(&mut self, now: f64) {
+        if self.suppress {
+            self.state = HoverRevealState::Hidden;
+            return;
+        }
+        let next = match &self.state {
+            HoverRevealState::Pending {
+                target_id,
+                entered_at,
+            } if now >= *entered_at + HOVER_REVEAL_DELAY_MS => {
+                let start = *entered_at + HOVER_REVEAL_DELAY_MS;
+                if now >= start + HOVER_REVEAL_ANIM_MS {
+                    Some(HoverRevealState::Revealed {
+                        target_id: target_id.clone(),
+                    })
+                } else {
+                    Some(HoverRevealState::Revealing {
+                        target_id: target_id.clone(),
+                        start,
+                    })
+                }
+            }
+            HoverRevealState::Revealing { target_id, start }
+                if now >= *start + HOVER_REVEAL_ANIM_MS =>
+            {
+                Some(HoverRevealState::Revealed {
+                    target_id: target_id.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(state) = next {
+            self.state = state;
+        }
+    }
+
+    pub fn to(&mut self, id: &str, truncated: bool, suppress: bool, now: f64) {
+        self.promote(now);
+        self.suppress = suppress;
+        if !truncated || suppress {
+            self.exit(now);
+            return;
+        }
+        if self.active_id() == Some(id) {
+            return;
+        }
+        self.state = HoverRevealState::Pending {
+            target_id: id.to_string(),
+            entered_at: now,
+        };
+    }
+
+    pub fn set_suppress(&mut self, suppress: bool, now: f64) {
+        self.promote(now);
+        self.suppress = suppress;
+        if suppress {
+            self.exit(now);
+        }
+    }
+
+    pub fn exit(&mut self, _now: f64) {
+        self.state = HoverRevealState::Hidden;
+    }
+
+    pub fn hide(&mut self) {
+        self.state = HoverRevealState::Hidden;
+    }
+
+    pub fn pending_remaining_ms(&self, now: f64) -> Option<f64> {
+        match &self.state {
+            HoverRevealState::Pending { entered_at, .. } => {
+                Some((*entered_at + HOVER_REVEAL_DELAY_MS - now).max(0.0))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn force_reveal_if_due(&mut self, now: f64, tolerance_ms: f64) -> bool {
+        if self.suppress {
+            self.state = HoverRevealState::Hidden;
+            return false;
+        }
+        let tol = tolerance_ms.max(0.0);
+        match &self.state {
+            HoverRevealState::Pending {
+                target_id,
+                entered_at,
+            } => {
+                let reveal_at = *entered_at + HOVER_REVEAL_DELAY_MS;
+                if now >= reveal_at {
+                    if now >= reveal_at + HOVER_REVEAL_ANIM_MS {
+                        self.state = HoverRevealState::Revealed {
+                            target_id: target_id.clone(),
+                        };
+                    } else {
+                        self.state = HoverRevealState::Revealing {
+                            target_id: target_id.clone(),
+                            start: reveal_at,
+                        };
+                    }
+                    true
+                } else if now + tol >= reveal_at {
+                    self.state = HoverRevealState::Revealing {
+                        target_id: target_id.clone(),
+                        start: now,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.promote(now);
+                false
+            }
+        }
+    }
+
+    pub fn sample(&self, now: f64) -> HoverRevealSample {
+        if self.suppress {
+            return HoverRevealSample {
+                phase: HoverRevealPhase::Hidden,
+                target_id: None,
+                reveal: 0.0,
+            };
+        }
+        match &self.state {
+            HoverRevealState::Hidden => HoverRevealSample {
+                phase: HoverRevealPhase::Hidden,
+                target_id: None,
+                reveal: 0.0,
+            },
+            HoverRevealState::Pending {
+                target_id,
+                entered_at,
+            } => {
+                let reveal_at = *entered_at + HOVER_REVEAL_DELAY_MS;
+                if now < reveal_at {
+                    HoverRevealSample {
+                        phase: HoverRevealPhase::Pending,
+                        target_id: Some(target_id.clone()),
+                        reveal: 0.0,
+                    }
+                } else if now < reveal_at + HOVER_REVEAL_ANIM_MS {
+                    let u = ((now - reveal_at) / HOVER_REVEAL_ANIM_MS).clamp(0.0, 1.0) as f32;
+                    HoverRevealSample {
+                        phase: HoverRevealPhase::Revealing,
+                        target_id: Some(target_id.clone()),
+                        reveal: ease_out_quart(u),
+                    }
+                } else {
+                    HoverRevealSample {
+                        phase: HoverRevealPhase::Revealed,
+                        target_id: Some(target_id.clone()),
+                        reveal: 1.0,
+                    }
+                }
+            }
+            HoverRevealState::Revealing { target_id, start } => {
+                if now >= *start + HOVER_REVEAL_ANIM_MS {
+                    HoverRevealSample {
+                        phase: HoverRevealPhase::Revealed,
+                        target_id: Some(target_id.clone()),
+                        reveal: 1.0,
+                    }
+                } else {
+                    let u = ((now - *start) / HOVER_REVEAL_ANIM_MS).clamp(0.0, 1.0) as f32;
+                    HoverRevealSample {
+                        phase: HoverRevealPhase::Revealing,
+                        target_id: Some(target_id.clone()),
+                        reveal: ease_out_quart(u),
+                    }
+                }
+            }
+            HoverRevealState::Revealed { target_id } => HoverRevealSample {
+                phase: HoverRevealPhase::Revealed,
+                target_id: Some(target_id.clone()),
+                reveal: 1.0,
+            },
+        }
+    }
+
+    pub fn tick(&mut self, now: f64) -> bool {
+        self.promote(now);
+        matches!(self.state, HoverRevealState::Revealing { .. })
+    }
+}
+
 pub struct Motion {
     pub nodes: HashMap<String, Node>,
     pub hovered: Option<String>,
@@ -1413,6 +1704,32 @@ pub struct Motion {
     pub status_alpha: Tween,
     pub scrollbar: Tween,
     pub highlight: DockHighlight,
+    pub toolbar_highlight: DockHighlight,
+    pub hover_reveal: HoverReveal,
+}
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            nodes: HashMap::default(),
+            hovered: None,
+            pressed: None,
+            landing: None,
+            launching: None,
+            group: HashMap::default(),
+            timer_running: false,
+            clock: None,
+            toolbar: HashMap::default(),
+            toolbar_rotation: HashMap::default(),
+            toolbar_press: HashMap::default(),
+            search_focus: Tween::default(),
+            search_clear: Tween::default(),
+            status_alpha: Tween::default(),
+            scrollbar: Tween::default(),
+            highlight: DockHighlight::default(),
+            toolbar_highlight: DockHighlight::without_tile_zoom(),
+            hover_reveal: HoverReveal::default(),
+        }
+    }
 }
 impl Motion {
     pub fn search_clear_hover(&mut self, hovered: bool, now: f64) {
@@ -1640,8 +1957,53 @@ impl Motion {
     pub fn dock_highlight_tile_zoom(&self, id: &str, now: f64) -> f32 {
         self.highlight.tile_zoom(id, now)
     }
+    pub fn toolbar_highlight_to(&mut self, id: &str, center: Point, now: f64) {
+        self.toolbar_highlight.to(id, center, false, now);
+    }
+    pub fn toolbar_highlight_exit(&mut self, now: f64) {
+        self.toolbar_highlight.exit(now);
+    }
+    pub fn toolbar_highlight_hide(&mut self) {
+        self.toolbar_highlight.hide();
+    }
+    pub fn toolbar_highlight_sync(&mut self, id: &str, center: Point, now: f64) {
+        self.toolbar_highlight
+            .sync_target_bounds(id, center, false, now);
+    }
+    pub fn toolbar_highlight_active_target_id(&self) -> Option<&str> {
+        self.toolbar_highlight.active_target_id()
+    }
+    pub fn toolbar_highlight_sample(&self, now: f64) -> HighlightSample {
+        self.toolbar_highlight.sample(now)
+    }
+    pub fn hover_reveal_to(&mut self, id: &str, truncated: bool, suppress: bool, now: f64) {
+        self.hover_reveal.to(id, truncated, suppress, now);
+    }
+    pub fn hover_reveal_exit(&mut self, now: f64) {
+        self.hover_reveal.exit(now);
+    }
+    pub fn hover_reveal_hide(&mut self) {
+        self.hover_reveal.hide();
+    }
+    pub fn hover_reveal_set_suppress(&mut self, suppress: bool, now: f64) {
+        self.hover_reveal.set_suppress(suppress, now);
+    }
+    pub fn hover_reveal_sample(&self, now: f64) -> HoverRevealSample {
+        self.hover_reveal.sample(now)
+    }
+    pub fn hover_reveal_active_id(&self) -> Option<&str> {
+        self.hover_reveal.active_id()
+    }
+    pub fn hover_reveal_pending_remaining_ms(&self, now: f64) -> Option<f64> {
+        self.hover_reveal.pending_remaining_ms(now)
+    }
+    pub fn hover_reveal_force_if_due(&mut self, now: f64, tolerance_ms: f64) -> bool {
+        self.hover_reveal.force_reveal_if_due(now, tolerance_ms)
+    }
     pub fn tick(&mut self, now: f64) -> bool {
         let highlight_active = self.highlight.tick(now);
+        let toolbar_highlight_active = self.toolbar_highlight.tick(now);
+        let reveal_active = self.hover_reveal.tick(now);
         if self.landing.as_ref().is_some_and(|l| now >= l.start + 260.) {
             self.landing = None;
         }
@@ -1653,6 +2015,8 @@ impl Motion {
             self.launching = None;
         }
         highlight_active
+            || toolbar_highlight_active
+            || reveal_active
             || self.landing.is_some()
             || self.launching.is_some()
             || self.nodes.values().any(|n| {
@@ -2297,5 +2661,244 @@ mod tests {
         assert_eq!(m.dock_highlight_active_target_id(), None);
         assert_eq!(m.dock_highlight_sample(510.).phase, HighlightPhase::Hidden);
         assert!(!m.tick(510.));
+    }
+
+    #[test]
+    fn hover_reveal_delay_coalesce_cancel_suppress_and_jitter_tolerance() {
+        let mut m = Motion::default();
+        assert_eq!(m.hover_reveal_active_id(), None);
+        assert_eq!(m.hover_reveal_pending_remaining_ms(0.0), None);
+        let hidden = m.hover_reveal_sample(0.0);
+        assert_eq!(hidden.phase, HoverRevealPhase::Hidden);
+        assert_eq!(hidden.target_id, None);
+        assert_eq!(hidden.reveal, 0.0);
+        assert!(!m.tick(0.0));
+
+        // 1. Non-truncated item never enters Pending.
+        m.hover_reveal_to("short", false, false, 10.0);
+        assert_eq!(m.hover_reveal_active_id(), None);
+        assert_eq!(m.hover_reveal_sample(300.0).phase, HoverRevealPhase::Hidden);
+
+        // 2. Truncated item stays Pending for 0..200 ms, tick() returns false during Pending.
+        m.hover_reveal_to("long_a", true, false, 100.0);
+        assert_eq!(m.hover_reveal_active_id(), Some("long_a"));
+        assert_eq!(m.hover_reveal_pending_remaining_ms(100.0), Some(200.0));
+        assert_eq!(m.hover_reveal_pending_remaining_ms(250.0), Some(50.0));
+        for t in [100.0, 150.0, 299.9] {
+            let s = m.hover_reveal_sample(t);
+            assert_eq!(s.phase, HoverRevealPhase::Pending);
+            assert_eq!(s.target_id.as_deref(), Some("long_a"));
+            assert_eq!(s.reveal, 0.0);
+            assert!(!m.tick(t), "tick() must return false while Pending at t={t}");
+        }
+
+        // Coalescing on same ID does NOT reset entered_at.
+        m.hover_reveal_to("long_a", true, false, 260.0);
+        assert_eq!(m.hover_reveal_pending_remaining_ms(260.0), Some(40.0));
+        assert_eq!(m.hover_reveal_sample(299.0).phase, HoverRevealPhase::Pending);
+
+        // 3. At t=300 (dt=200 ms) promotes to Revealing; animates 200..360 ms, then settles to Revealed.
+        assert!(m.tick(300.0));
+        assert_eq!(m.hover_reveal_pending_remaining_ms(300.0), None);
+        let s_start = m.hover_reveal_sample(300.0);
+        assert_eq!(s_start.phase, HoverRevealPhase::Revealing);
+        assert!((s_start.reveal - 0.0).abs() < 1e-6);
+
+        assert!(m.tick(380.0)); // 50% of 160 ms -> ease_out_quart(0.5) = 0.9375
+        let s_mid = m.hover_reveal_sample(380.0);
+        assert_eq!(s_mid.phase, HoverRevealPhase::Revealing);
+        assert!((s_mid.reveal - 0.9375).abs() < 1e-5);
+
+        // Coalescing on same ID while Revealing/Revealed does not restart.
+        m.hover_reveal_to("long_a", true, false, 380.0);
+        assert!((m.hover_reveal_sample(380.0).reveal - 0.9375).abs() < 1e-5);
+
+        // At t=460 (200 + 160 ms): settles to Revealed, tick() returns false.
+        assert!(!m.tick(460.0));
+        let s_settled = m.hover_reveal_sample(460.0);
+        assert_eq!(s_settled.phase, HoverRevealPhase::Revealed);
+        assert_eq!(s_settled.target_id.as_deref(), Some("long_a"));
+        assert!((s_settled.reveal - 1.0).abs() < 1e-6);
+        assert!(!m.tick(1000.0));
+
+        // 4. Target change immediately drops prior reveal and starts fresh 200 ms Pending.
+        m.hover_reveal_to("long_b", true, false, 500.0);
+        assert_eq!(m.hover_reveal_active_id(), Some("long_b"));
+        assert_eq!(m.hover_reveal_pending_remaining_ms(500.0), Some(200.0));
+        let s_b = m.hover_reveal_sample(500.0);
+        assert_eq!(s_b.phase, HoverRevealPhase::Pending);
+        assert_eq!(s_b.target_id.as_deref(), Some("long_b"));
+        assert_eq!(s_b.reveal, 0.0);
+
+        // 5. Exit and Hide drop immediately.
+        m.hover_reveal_exit(550.0);
+        assert_eq!(m.hover_reveal_active_id(), None);
+        assert_eq!(m.hover_reveal_sample(550.0).phase, HoverRevealPhase::Hidden);
+
+        // 6. Suppress drops active/revealed state immediately and blocks new Pending.
+        m.hover_reveal_to("long_a", true, false, 600.0);
+        assert!(!m.tick(799.0));
+        assert!(m.tick(800.0));
+        assert!(!m.tick(960.0));
+        assert_eq!(m.hover_reveal_sample(960.0).phase, HoverRevealPhase::Revealed);
+        m.hover_reveal_set_suppress(true, 970.0);
+        assert_eq!(m.hover_reveal_active_id(), None);
+        assert_eq!(m.hover_reveal_sample(970.0).phase, HoverRevealPhase::Hidden);
+        m.hover_reveal_to("long_a", true, true, 980.0);
+        assert_eq!(m.hover_reveal_active_id(), None);
+        m.hover_reveal_set_suppress(false, 990.0);
+
+        // 7. force_reveal_if_due handles ~15.6ms Windows timer jitter tolerance.
+        m.hover_reveal_to("long_c", true, false, 1000.0);
+        assert!(!m.hover_reveal_force_if_due(1187.0, 12.0)); // 13 ms left > 12 ms tolerance
+        assert_eq!(m.hover_reveal_sample(1187.0).phase, HoverRevealPhase::Pending);
+        assert!(m.hover_reveal_force_if_due(1189.0, 12.0)); // 11 ms left <= 12 ms tolerance
+        let s_forced = m.hover_reveal_sample(1189.0);
+        assert_eq!(s_forced.phase, HoverRevealPhase::Revealing);
+        assert!((s_forced.reveal - 0.0).abs() < 1e-6);
+        assert!(m.tick(1269.0)); // 80 ms after 1189 -> still Revealing
+        assert!(!m.tick(1349.0)); // 160 ms after 1189 -> settled
+        assert_eq!(m.hover_reveal_sample(1349.0).phase, HoverRevealPhase::Revealed);
+
+        // 8. Calling hover_reveal_hide clears immediately and DockHighlight remains independent.
+        m.hover_reveal_to("long_d", true, false, 2000.0);
+        m.hover_reveal_hide();
+        assert_eq!(m.hover_reveal_active_id(), None);
+        m.dock_highlight_to("long_d", [100.0, 100.0], false, 2000.0);
+        assert_eq!(m.dock_highlight_active_target_id(), Some("long_d"));
+        assert!(m.tick(2050.0));
+        assert_eq!(m.hover_reveal_sample(2050.0).phase, HoverRevealPhase::Hidden);
+    }
+
+    #[test]
+    fn dock_highlight_without_tile_zoom_tracks_no_shrinking_or_zooms() {
+        let default_hl = DockHighlight::default();
+        assert!(default_hl.track_tile_zoom);
+
+        let mut hl = DockHighlight::without_tile_zoom();
+        assert!(!hl.track_tile_zoom);
+
+        hl.to("a", [100.0, 36.0], false, 0.0);
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+        assert!(hl.tick(50.0));
+
+        hl.to("b", [139.0, 36.0], false, 120.0);
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+
+        hl.set_suppress_expand(true, 150.0);
+        hl.set_suppress_expand(false, 160.0);
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+
+        hl.exit(400.0);
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+
+        // Same-target exit re-entry must preserve visual continuity without touching shrinking/tile_zooms.
+        let mid_exit = hl.sample(470.0);
+        hl.to("b", [139.0, 36.0], false, 470.0);
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+        let reentered = hl.sample(470.0);
+        assert_eq!(reentered.phase, HighlightPhase::Entering);
+        assert!((reentered.opacity - mid_exit.opacity).abs() < 1e-4);
+        assert!((reentered.squeeze - mid_exit.squeeze).abs() < 1e-4);
+        assert!((reentered.expand - mid_exit.expand).abs() < 1e-4);
+
+        // Exit completes cleanly at HIGHLIGHT_EXIT_MS (140 ms) without trailing 220 ms tile zoom.
+        hl.tick(600.0);
+        hl.exit(600.0);
+        assert!(hl.tick(739.0));
+        assert_eq!(hl.sample(740.0).phase, HighlightPhase::Hidden);
+        assert!(!hl.tick(740.0));
+        assert!(hl.shrinking.is_empty());
+        assert!(hl.tile_zooms.is_empty());
+    }
+
+    #[test]
+    fn motion_toolbar_highlight_enter_glide_retarget_exit_sync_and_hide() {
+        let mut m = Motion::default();
+        assert!(m.highlight.track_tile_zoom);
+        assert!(!m.toolbar_highlight.track_tile_zoom);
+        assert_eq!(m.toolbar_highlight_active_target_id(), None);
+        assert_eq!(m.toolbar_highlight_sample(0.0).phase, HighlightPhase::Hidden);
+        assert!(!m.tick(0.0));
+
+        // 1. Enter over 105 ms.
+        m.toolbar_highlight_to("__apps", [200.0, 36.0], 0.0);
+        assert_eq!(m.toolbar_highlight_active_target_id(), Some("__apps"));
+        let s0 = m.toolbar_highlight_sample(0.0);
+        assert_eq!(s0.phase, HighlightPhase::Entering);
+        assert!(s0.visible);
+        assert!((s0.squeeze - HIGHLIGHT_SQUEEZE).abs() < 1e-5);
+        assert!(s0.opacity.abs() < 1e-5);
+        assert!(m.tick(50.0));
+        assert_eq!(m.toolbar_highlight_sample(105.0).phase, HighlightPhase::Settled);
+        assert!(!m.tick(105.0));
+
+        // 2. Glide to another toolbar button.
+        m.toolbar_highlight_to("widget:calendar", [239.0, 36.0], 200.0);
+        assert_eq!(m.toolbar_highlight_active_target_id(), Some("widget:calendar"));
+        let s_mid = m.toolbar_highlight_sample(250.0);
+        assert_eq!(s_mid.phase, HighlightPhase::Gliding);
+        assert!(s_mid.center[0] > 200.0 && s_mid.center[0] < 239.0);
+        assert!(s_mid.velocity[0] > 0.0);
+        assert!(m.tick(250.0));
+
+        // 3. Mid-glide retarget preserves position and positive velocity continuously.
+        let before = m.toolbar_highlight_sample(280.0);
+        m.toolbar_highlight_to("__settings", [356.0, 36.0], 280.0);
+        let after = m.toolbar_highlight_sample(280.0);
+        assert_eq!(after.phase, HighlightPhase::Gliding);
+        assert!((after.center[0] - before.center[0]).abs() < 1e-4);
+        assert!((after.velocity[0] - before.velocity[0]).abs() < 1e-4);
+        assert!(m.toolbar_highlight.shrinking.is_empty());
+        assert!(m.toolbar_highlight.tile_zooms.is_empty());
+
+        // Settle at __settings (280 + 200 + 105 = 585 ms).
+        assert!(m.tick(480.0));
+        assert_eq!(m.toolbar_highlight_sample(585.0).phase, HighlightPhase::Settled);
+        assert!(!m.tick(585.0));
+
+        // 4. Sync updates target center without restarting animation.
+        m.toolbar_highlight_sync("__settings", [190.0, 85.0], 600.0);
+        let synced = m.toolbar_highlight_sample(600.0);
+        assert_eq!(synced.phase, HighlightPhase::Settled);
+        assert_eq!(synced.center, [190.0, 85.0]);
+        assert!(!m.tick(600.0));
+
+        // 5. Same-target exit re-entry resumes smoothly.
+        m.toolbar_highlight_exit(700.0);
+        assert_eq!(m.toolbar_highlight_active_target_id(), None);
+        let exiting = m.toolbar_highlight_sample(770.0);
+        assert_eq!(exiting.phase, HighlightPhase::Exiting);
+        assert!((exiting.opacity - 0.5).abs() < 1e-4);
+        m.toolbar_highlight_to("__settings", [190.0, 85.0], 770.0);
+        let resumed = m.toolbar_highlight_sample(770.0);
+        assert_eq!(resumed.phase, HighlightPhase::Entering);
+        assert!((resumed.opacity - exiting.opacity).abs() < 1e-4);
+        assert_eq!(m.toolbar_highlight_sample(875.0).phase, HighlightPhase::Settled);
+        assert!(!m.tick(875.0));
+
+        // 6. Full exit completes in exactly HIGHLIGHT_EXIT_MS (140 ms) with empty tile_zooms.
+        m.toolbar_highlight_exit(1000.0);
+        assert!(m.tick(1139.0));
+        assert!(!m.tick(1140.0));
+        assert_eq!(m.toolbar_highlight_sample(1140.0).phase, HighlightPhase::Hidden);
+        assert!(m.toolbar_highlight.shrinking.is_empty());
+        assert!(m.toolbar_highlight.tile_zooms.is_empty());
+
+        // 7. Hide clears immediately, and dock_highlight still tracks tile zoom independently.
+        m.toolbar_highlight_to("__apps", [200.0, 36.0], 1200.0);
+        m.toolbar_highlight_hide();
+        assert_eq!(m.toolbar_highlight_active_target_id(), None);
+        assert_eq!(m.toolbar_highlight_sample(1200.0).phase, HighlightPhase::Hidden);
+        assert!(!m.tick(1200.0));
+
+        m.dock_highlight_to("tile_a", [100.0, 200.0], false, 1300.0);
+        assert!(!m.highlight.tile_zooms.is_empty());
+        assert!(m.toolbar_highlight.tile_zooms.is_empty());
     }
 }

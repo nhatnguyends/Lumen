@@ -17,14 +17,7 @@ const MOTION: u32 = 20;
 const ANIMATION_MODE: u32 = 21;
 impl State {
     pub(super) fn surface_color(&self) -> u32 {
-        if self.config.palette == "theme" {
-            face::color(&self.config.theme)
-        } else {
-            crate::surface::color(
-                &self.config.palette,
-                self.glass.borrow().wallpaper_accent_for(self.hwnd),
-            )
-        }
+        self.surface_color_safe()
     }
     fn palette_choices(&self) -> Vec<Choice> {
         let mut choices = vec![Choice::new(
@@ -33,9 +26,14 @@ impl State {
             Some(face::color(&self.config.theme)),
         )];
         choices.extend(crate::settings_ui::palette_choices());
+        let wallpaper_accent = self
+            .glass
+            .try_borrow()
+            .map(|g| g.wallpaper_accent_for(self.hwnd))
+            .unwrap_or(0x24201e);
         for item in &mut choices {
             if item.key == crate::accent::THEME {
-                item.color = Some(self.glass.borrow().wallpaper_accent_for(self.hwnd));
+                item.color = Some(wallpaper_accent);
             }
         }
         choices
@@ -103,78 +101,155 @@ impl State {
         }
         rows
     }
-    pub(super) unsafe fn open_settings(&mut self) {
-        if self.settings.is_none() {
-            match crate::settings_ui::Host::create(
-                self.hwnd,
+    pub(super) unsafe fn open_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let (glass, rows, color, light, existing) = {
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return;
+            };
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            (
+                s.glass.clone(),
+                s.settings_rows(),
+                color,
+                light,
+                s.settings.take(),
+            )
+        };
+        let mut host = match existing {
+            Some(host) => host,
+            None => match crate::settings_ui::Host::create(
+                hwnd,
                 "Clock settings",
                 "Changes here apply only to Clock.",
-                self.glass.clone(),
-                self.settings_rows(),
+                glass,
+                rows.clone(),
                 SETTINGS_CHANGED,
             ) {
-                Ok(host) => self.settings = Some(host),
+                Ok(host) => host,
                 Err(e) => {
-                    self.error = e;
-                    eprintln!("native-clock-settings: {}", self.error);
+                    eprintln!("native-clock-settings: {e}");
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        s.error = e;
+                    }
                     return;
                 }
+            },
+        };
+        host.set_rows(rows);
+        host.set_surface(color, light);
+        host.show();
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
             }
         }
-        let color = self.surface_color();
-        let light = crate::accent::light(color);
-        let rows = self.settings_rows();
-        if let Some(host) = &mut self.settings {
-            host.set_rows(rows);
-            host.set_surface(color, light);
-            host.show();
+    }
+    pub(super) unsafe fn sync_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some((mut host, rows, color, light)) = State::live_state(hwnd, ptr).and_then(|mut s| {
+            let host = s.settings.take()?;
+            let rows = s.settings_rows();
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            Some((host, rows, color, light))
+        }) else {
+            return;
+        };
+        host.set_rows(rows);
+        host.set_surface(color, light);
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
         }
     }
-    pub(super) fn sync_settings(&mut self) {
-        let rows = self.settings_rows();
-        let color = self.surface_color();
-        if let Some(host) = &mut self.settings {
-            host.set_rows(rows);
-            host.set_surface(color, crate::accent::light(color));
-        }
-    }
-    pub(super) unsafe fn settings_changed(&mut self) {
-        let changes = self
-            .settings
-            .as_mut()
-            .map(|h| h.take_changes())
-            .unwrap_or_default();
+    pub(super) unsafe fn settings_changed_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some(mut host) = State::live_state(hwnd, ptr).and_then(|mut s| s.settings.take())
+        else {
+            return;
+        };
+        let changes = host.take_changes();
         if changes.is_empty() {
+            if let Some(mut s) = State::live_state(hwnd, ptr) {
+                if s.settings.is_none() {
+                    s.settings = Some(host);
+                } else {
+                    drop(s);
+                    drop(host);
+                }
+            }
             return;
         }
-        let mut changed = false;
-        let mut mode = false;
-        let mut backdrop_changed = false;
-        let mut structural = false;
-        for change in changes {
-            let window_mode = change.id == FLOAT;
-            let is_opacity = change.id == OPACITY;
-            let is_slider = matches!(change.id, TINT | STRENGTH | BLUR | OPACITY);
-            if self.apply_setting(change) {
-                changed = true;
-                mode |= window_mode;
-                backdrop_changed |= !is_opacity;
-                structural |= !is_slider;
+        let outcome = {
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                drop(host);
+                return;
+            };
+            let mut changed = false;
+            let mut mode = false;
+            let mut backdrop_changed = false;
+            let mut structural = false;
+            for change in changes {
+                let window_mode = change.id == FLOAT;
+                let is_opacity = change.id == OPACITY;
+                let is_slider = matches!(change.id, TINT | STRENGTH | BLUR | OPACITY);
+                if s.apply_setting(change) {
+                    changed = true;
+                    mode |= window_mode;
+                    backdrop_changed |= !is_opacity;
+                    structural |= !is_slider;
+                }
             }
-        }
+            if changed {
+                if backdrop_changed {
+                    s.key.clear();
+                }
+                s.arm();
+            }
+            let sync_data = if changed && structural {
+                let color = s.surface_color_safe();
+                Some((s.settings_rows(), color, crate::accent::light(color)))
+            } else {
+                None
+            };
+            let floating = s.config.floating;
+            let inspect = s.inspect;
+            if s.settings.is_none() {
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+            (changed, mode, floating, inspect, sync_data)
+        };
+        let (changed, mode, floating, inspect, sync_data) = outcome;
         if changed {
-            if backdrop_changed {
-                self.key.clear();
-            }
-            self.arm();
-            SetTimer(self.hwnd, 99, 180, None);
+            SetTimer(hwnd, 99, 180, None);
             if mode {
-                crate::window::apply_window_mode(self.hwnd, self.config.floating, self.inspect);
+                crate::window::apply_window_mode(hwnd, floating, inspect);
             }
-            if structural {
-                self.sync_settings();
+            if let Some((rows, color, light)) = sync_data {
+                if let Some(mut host) = State::live_state(hwnd, ptr).and_then(|mut s| s.settings.take())
+                {
+                    host.set_rows(rows);
+                    host.set_surface(color, light);
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        if s.settings.is_none() {
+                            s.settings = Some(host);
+                        } else {
+                            drop(s);
+                            drop(host);
+                        }
+                    }
+                }
             }
-            InvalidateRect(self.hwnd, null(), 0);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
     pub(super) fn apply_setting(&mut self, change: Change) -> bool {

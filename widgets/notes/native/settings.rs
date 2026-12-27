@@ -75,18 +75,7 @@ pub fn apply(b: &mut model::Board, change: Change) -> bool {
 }
 impl State {
     pub(super) fn surface_color(&self) -> u32 {
-        if self.board.palette != crate::accent::THEME {
-            return crate::surface::color(
-                &self.board.palette,
-                self.glass.borrow().wallpaper_accent_for(self.hwnd),
-            );
-        }
-        match self.board.design.as_str() {
-            "notebook" => rgb(235, 226, 207),
-            "index" => rgb(15, 41, 42),
-            "honey" => rgb(255, 195, 59),
-            _ => self.glass.borrow().wallpaper_accent_for(self.hwnd),
-        }
+        self.surface_color_safe()
     }
     pub(super) fn source_glass(&self) -> Rc<RefCell<Glass>> {
         self.glass.clone()
@@ -94,9 +83,60 @@ impl State {
     pub(super) unsafe fn update_local_blur(&mut self) {
         self.local_glass = None;
     }
+    pub(super) unsafe fn open_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        // Do not hide, move, re-theme or replace the board when settings opens.
+        let (glass, rows_val, color, light, existing) = {
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return;
+            };
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            let rows_val = rows(&s.board);
+            let existing = s.settings.take();
+            if let Some(host) = &existing {
+                s.active_settings_hwnd = host.hwnd();
+            }
+            (s.source_glass(), rows_val, color, light, existing)
+        };
+        let mut host = match existing {
+            Some(host) => host,
+            None => match crate::settings_ui::Host::create(
+                hwnd,
+                "Notes settings",
+                "Changes here apply only to Sticky Notes.",
+                glass,
+                rows_val.clone(),
+                MESSAGE,
+            ) {
+                Ok(host) => host,
+                Err(e) => {
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        s.status = e;
+                    }
+                    return;
+                }
+            },
+        };
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            s.active_settings_hwnd = host.hwnd();
+        }
+        host.set_rows(rows_val);
+        host.set_surface(color, light);
+        host.show();
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.active_settings_hwnd = host.hwnd();
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+    }
+    #[cfg(test)]
     pub(super) unsafe fn open_settings(&mut self) {
         // Do not hide, move, re-theme or replace the board when settings opens.
-        let color = self.surface_color();
+        let color = self.surface_color_safe();
         let light = crate::accent::light(color);
         if self.settings.is_none() {
             match crate::settings_ui::Host::create(
@@ -116,57 +156,79 @@ impl State {
         }
         let rows = rows(&self.board);
         if let Some(host) = &mut self.settings {
+            self.active_settings_hwnd = host.hwnd();
             host.set_rows(rows);
             host.set_surface(color, light);
             host.show();
         }
     }
-    pub(super) unsafe fn settings_changed(&mut self) {
-        let changes = self
-            .settings
-            .as_mut()
-            .map(|h| h.take_changes())
-            .unwrap_or_default();
-        let mut changed = false;
-        let mut blur_changed = false;
-        let mut backdrop_changed = false;
-        let mut structural = false;
-        for change in changes {
-            let id = change.id;
-            if apply(&mut self.board, change) {
-                changed = true;
-                blur_changed |= id == 4;
-                backdrop_changed |= id != 5;
-                structural |= !matches!(id, 2 | 3 | 4 | 5);
-            }
-        }
-        if !changed {
+    pub(super) unsafe fn settings_changed_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some(mut host) = State::live_state(hwnd, ptr).and_then(|mut s| s.settings.take()) else {
             return;
-        }
-        if blur_changed {
-            self.update_local_blur();
-        }
-        if structural {
-            self.apply_floating();
-            self.place_editor();
-        }
-        if backdrop_changed {
-            self.background_key.clear();
-            self.header_base_key.clear();
-            self.bg_ink = None;
-            self.overlay = None;
-        }
-        self.schedule();
-        let color = self.surface_color();
-        let light = crate::accent::light(color);
-        let rows = structural.then(|| rows(&self.board));
-        if let Some(host) = &mut self.settings {
-            if let Some(rows) = rows {
-                host.set_rows(rows);
+        };
+        let changes = host.take_changes();
+        let updates = {
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                drop(host);
+                return;
+            };
+            let mut changed = false;
+            let mut blur_changed = false;
+            let mut backdrop_changed = false;
+            let mut structural = false;
+            for change in changes {
+                let id = change.id;
+                if apply(&mut s.board, change) {
+                    changed = true;
+                    blur_changed |= id == 4;
+                    backdrop_changed |= id != 5;
+                    structural |= !matches!(id, 2 | 3 | 4 | 5);
+                }
             }
-            host.set_surface(color, light);
+            if !changed {
+                if s.settings.is_none() {
+                    s.active_settings_hwnd = host.hwnd();
+                    s.settings = Some(host);
+                } else {
+                    drop(s);
+                    drop(host);
+                }
+                return;
+            }
+            if blur_changed {
+                s.update_local_blur();
+            }
+            if structural {
+                s.apply_floating();
+                s.place_editor();
+            }
+            if backdrop_changed {
+                s.background_key.clear();
+                s.header_base_key.clear();
+                s.bg_ink = None;
+                s.overlay = None;
+            }
+            s.schedule();
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            let rows = structural.then(|| rows(&s.board));
+            (color, light, rows)
+        };
+        let (color, light, rows_opt) = updates;
+        if let Some(rows_val) = rows_opt {
+            host.set_rows(rows_val);
         }
-        InvalidateRect(self.hwnd, null(), 0);
+        host.set_surface(color, light);
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.active_settings_hwnd = host.hwnd();
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
     }
 }
 #[cfg(test)]

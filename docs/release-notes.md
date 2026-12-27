@@ -1,8 +1,8 @@
-Lumen 0.2.7 upgrades the App Dock pointer interaction with a smoothly gliding hover highlight, immediate icon glide zoom and luminous glow, and an edgeless click/launch state:
+Lumen 0.2.8 improves Windows auto-start stability, adds a smoothly gliding hover highlight to the App Dock header toolbar, and includes multi-monitor and widget polish:
 
-- **Smooth Gliding App Dock Hover Highlight**: Single wallpaper-derived glass highlight that glides smoothly between tiles (200 ms ease-out, 95% glide squeeze, 105 ms ease-out-quart arrival zoom-in), persists across gaps/headers, fades smoothly on entry/exit, works at 0% dock opacity and strong tints, and fades cleanly at scroll edges with zero per-frame GDI+ allocations.
-- **Immediate Icon Glide Zoom & Luminous Glow**: Icons zoom smoothly as the pointer glides across tiles (105 ms ease-out-cubic in, 220 ms smoothstep out) accompanied by a cached hue-preserving luminous icon glow that fades in and out with icon zoom.
-- **Edgeless Button-Sized Click & Launch State**: Replaced the inner hard-edged click/launch/popup border overlay with a soft, edgeless accent tint and radial glow matched to the hover highlight button bounds.
+- **Windows Auto-Start Stability & Reentrancy Hardening**: Fixed `RefCell` reentrancy crashes (`0xc0000409`) during Windows startup/wake message bursts across `widget_header`, `motion::pace_vsync`, and native widgets; deferred tray registration, Recycle Bin, startup reconciliation, and icon caching until after the message loop starts; added non-blocking startup race handling and hardened Task Scheduler XML (`DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`, explicit `<WorkingDirectory>`).
+- **Gliding App Dock Toolbar Pill Highlight**: Added a smoothly gliding hover highlight (`105 ms` enter, `200 ms` cubic Hermite glide with `0.95` squeeze, `140 ms` exit, inter-button corridor coalescing) across the App Dock header toolbar buttons using cached software SDF sprites at 120Hz.
+- **Multi-Monitor, Rendering & Widget Polish**: Includes multi-monitor/DPI geometry and sampling/render refinements, Sticky Notes, Control Center, Calendar, Clock, and Music updates, plus refreshed README and third-party notices.
 
 Optional Python entry points remain available:
 
@@ -14,7 +14,7 @@ build tools are needed. Both entry points launch the same native `Lumen.exe`;
 keep the full ZIP extracted. This does not change Defender or enterprise policy.
 Direct `Lumen.exe` launch remains available without installing Python.
 
-**Portable:** download `Lumen-0.2.7-windows-x86_64.zip`, extract the complete ZIP
+**Portable:** download `Lumen-0.2.8-windows-x86_64.zip`, extract the complete ZIP
 to a writable user folder and run `Lumen.exe`. Python, Node, Rust and Visual
 Studio do not need to be installed. The Music runtime is included; playback
 requires installed Brave, Chrome or Edge and an internet connection.

@@ -786,6 +786,7 @@ pub fn revision(hwnd: HWND) -> u64 {
             p.dpi.to_bits().hash(&mut h);
             p.topmost.hash(&mut h);
             s.members.get(&p.id).map_or(255u8, |m| m.frost).hash(&mut h);
+            s.members.get(&p.id).map_or(255u8, |m| m.opacity).hash(&mut h);
         }
         h.finish()
     })

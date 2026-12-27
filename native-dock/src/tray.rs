@@ -20,6 +20,8 @@ pub struct Tray {
     update_available: bool,
     registered: bool,
     use_guid: bool,
+    guid_fail_count: u8,
+    absent_logged: bool,
 }
 unsafe fn create_hicon(rgba: &[u8]) -> Option<HICON> {
     let mut pixels = rgba.to_vec();
@@ -102,8 +104,34 @@ fn add_red_badge(rgba: &[u8]) -> Vec<u8> {
     }
     out
 }
+const E_FAIL_U32: u32 = 0x8000_4005;
+
+pub unsafe fn shell_tray_ready() -> bool {
+    !FindWindowW(crate::model::wide("Shell_TrayWnd").as_ptr(), null()).is_null()
+}
+
+fn is_shell_timeout_or_busy(err: u32) -> bool {
+    err == ERROR_TIMEOUT || err == E_FAIL_U32
+}
+
+fn should_fallback_to_uid(
+    use_guid: bool,
+    err: u32,
+    guid_fail_count: u8,
+    shell_ready: bool,
+) -> bool {
+    if !use_guid || !shell_ready || err == ERROR_TIMEOUT {
+        return false;
+    }
+    if err == E_FAIL_U32 {
+        guid_fail_count >= 2
+    } else {
+        true
+    }
+}
+
 impl Tray {
-    pub unsafe fn new(hwnd: HWND, root: &Path) -> Option<Self> {
+    pub unsafe fn new_deferred(hwnd: HWND, root: &Path) -> Option<Self> {
         let rgba = image::open(root.join("resources/tray.png"))
             .ok()?
             .into_rgba8();
@@ -127,16 +155,22 @@ impl Tray {
         data.guidItem = GUID::from_u128(0xc7c6f41d_f516_4c86_9f3e_8db41829601a);
         let tip = crate::model::wide("Lumen");
         data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
-        let mut tray = Self {
+        let tray = Self {
             data,
             icon_normal,
             icon_badge,
             update_available: false,
             registered: false,
             use_guid: true,
+            guid_fail_count: 0,
+            absent_logged: false,
         };
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_normal as isize);
         SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon_normal as isize);
+        Some(tray)
+    }
+    pub unsafe fn new(hwnd: HWND, root: &Path) -> Option<Self> {
+        let mut tray = Self::new_deferred(hwnd, root)?;
         let _ = tray.add();
         Some(tray)
     }
@@ -151,8 +185,12 @@ impl Tray {
         }
     }
     pub unsafe fn notify(&mut self, title: &str, body: &str) {
-        if !self.registered {
-            let _ = self.add();
+        if !self.registered && !self.add() {
+            return;
+        }
+        if !shell_tray_ready() {
+            self.registered = false;
+            return;
         }
         self.data.uFlags = self.base_flags() | NIF_INFO;
         self.data.dwInfoFlags = NIIF_INFO;
@@ -165,17 +203,17 @@ impl Tray {
         let b_len = b.len().min(self.data.szInfo.len() - 1);
         self.data.szInfo[..b_len].copy_from_slice(&b[..b_len]);
         if Shell_NotifyIconW(NIM_MODIFY, &self.data) == 0 {
+            let err = GetLastError();
             self.registered = false;
-            let _ = self.add();
+            if !is_shell_timeout_or_busy(err) && shell_tray_ready() {
+                let _ = self.add();
+            }
         }
         self.data.uFlags = self.base_flags();
     }
     pub unsafe fn set_update_available(&mut self, available: bool) {
         if self.update_available == available {
             return;
-        }
-        if !self.registered {
-            let _ = self.add();
         }
         self.update_available = available;
         self.data.hIcon = if available {
@@ -187,41 +225,74 @@ impl Tray {
         let tip = crate::model::wide(if available { "Update available" } else { "Lumen" });
         self.data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
         self.data.uFlags = self.base_flags();
-        if Shell_NotifyIconW(NIM_MODIFY, &self.data) == 0 {
+        if !self.registered {
+            if shell_tray_ready() {
+                let _ = self.add();
+            }
+            return;
+        }
+        if !shell_tray_ready() {
             self.registered = false;
-            let _ = self.add();
+            return;
+        }
+        if Shell_NotifyIconW(NIM_MODIFY, &self.data) == 0 {
+            let err = GetLastError();
+            self.registered = false;
+            if !is_shell_timeout_or_busy(err) && shell_tray_ready() {
+                let _ = self.add();
+            }
         }
     }
     pub unsafe fn add(&mut self) -> bool {
+        self.add_with_shell_ready(shell_tray_ready())
+    }
+    unsafe fn add_with_shell_ready(&mut self, shell_ready: bool) -> bool {
+        if !shell_ready {
+            self.registered = false;
+            if !self.absent_logged {
+                self.absent_logged = true;
+                crate::logger::info("tray", "Shell_TrayWnd not ready; deferring tray registration");
+            }
+            return false;
+        }
+        self.absent_logged = false;
         self.data.uFlags = self.base_flags();
         let mut added = Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
-        if !added {
+        let mut err = if added { 0 } else { GetLastError() };
+        if !added && !is_shell_timeout_or_busy(err) && shell_tray_ready() {
             Shell_NotifyIconW(NIM_DELETE, &self.data);
             added = Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
+            err = if added { 0 } else { GetLastError() };
         }
         if !added && self.use_guid {
-            let err = GetLastError();
-            crate::logger::warn(
-                "tray",
-                format!("tray NIM_ADD with NIF_GUID failed (err={err}); falling back to uID"),
-            );
-            self.use_guid = false;
-            self.data.uFlags = self.base_flags();
-            self.data.guidItem = zeroed();
-            added = Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
-            if !added {
-                Shell_NotifyIconW(NIM_DELETE, &self.data);
+            let shell_now = shell_tray_ready();
+            if should_fallback_to_uid(self.use_guid, err, self.guid_fail_count, shell_now) {
+                crate::logger::warn(
+                    "tray",
+                    format!("tray NIM_ADD with NIF_GUID failed (err={err}, prior_failures={}); falling back to uID", self.guid_fail_count),
+                );
+                self.use_guid = false;
+                self.data.uFlags = self.base_flags();
+                self.data.guidItem = zeroed();
                 added = Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
+                err = if added { 0 } else { GetLastError() };
+                if !added && !is_shell_timeout_or_busy(err) && shell_tray_ready() {
+                    Shell_NotifyIconW(NIM_DELETE, &self.data);
+                    added = Shell_NotifyIconW(NIM_ADD, &self.data) != 0;
+                    err = if added { 0 } else { GetLastError() };
+                }
+            } else if shell_now && err == E_FAIL_U32 {
+                self.guid_fail_count = self.guid_fail_count.saturating_add(1);
             }
         }
         self.registered = added;
         if added {
+            self.guid_fail_count = 0;
             crate::logger::info(
                 "tray",
                 format!("tray icon registered={added} use_guid={}", self.use_guid),
             );
         } else {
-            let err = GetLastError();
             crate::logger::warn(
                 "tray",
                 format!(
@@ -274,10 +345,76 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
-            self.data.uFlags = self.base_flags();
-            Shell_NotifyIconW(NIM_DELETE, &self.data);
+            if self.registered && shell_tray_ready() {
+                self.data.uFlags = self.base_flags();
+                Shell_NotifyIconW(NIM_DELETE, &self.data);
+            }
             DestroyIcon(self.icon_normal);
             DestroyIcon(self.icon_badge);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_tray_and_absent_shell_do_not_block_or_panic() {
+        let _ui = crate::native_ui_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "lumen-tray-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("resources")).unwrap();
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([80, 140, 240, 255]));
+        img.save(root.join("resources/tray.png")).unwrap();
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::model::wide("STATIC").as_ptr(),
+                crate::model::wide("Lumen tray test").as_ptr(),
+                WS_POPUP,
+                -20000,
+                -20000,
+                16,
+                16,
+                null_mut(),
+                null_mut(),
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+
+            let started = std::time::Instant::now();
+            let mut tray = Tray::new_deferred(hwnd, &root).expect("deferred tray should load");
+            assert!(!tray.is_registered());
+            assert!(!tray.add_with_shell_ready(false));
+            assert!(!tray.is_registered());
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "deferred tray construction + absent-shell add must not stall"
+            );
+            assert!(is_shell_timeout_or_busy(ERROR_TIMEOUT));
+            assert!(is_shell_timeout_or_busy(E_FAIL_U32));
+            assert!(!is_shell_timeout_or_busy(0));
+
+            assert!(!should_fallback_to_uid(true, E_FAIL_U32, 0, false));
+            assert!(!should_fallback_to_uid(true, ERROR_TIMEOUT, 5, true));
+            assert!(!should_fallback_to_uid(true, E_FAIL_U32, 0, true));
+            assert!(!should_fallback_to_uid(true, E_FAIL_U32, 1, true));
+            assert!(should_fallback_to_uid(true, E_FAIL_U32, 2, true));
+            assert!(should_fallback_to_uid(true, 1, 0, true));
+            assert!(!should_fallback_to_uid(false, E_FAIL_U32, 3, true));
+
+            drop(tray);
+            DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

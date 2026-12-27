@@ -95,7 +95,7 @@ it does not assert that every listed package is part of the running app.
 | [zopfli](https://github.com/zopfli-rs/zopfli) | 0.8.4 | Apache-2.0 | [COPYING](rust/zopfli-0.8.4/COPYING) |
 | [zune-core](https://github.com/etemesi254/zune-image) | 0.5.3 | MIT OR Apache-2.0 OR Zlib | [LICENSE-APACHE](rust/zune-core-0.5.3/LICENSE-APACHE), [LICENSE-MIT](rust/zune-core-0.5.3/LICENSE-MIT), [LICENSE-ZLIB](rust/zune-core-0.5.3/LICENSE-ZLIB) |
 | [zune-jpeg](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) | 0.5.15 | MIT OR Apache-2.0 OR Zlib | [LICENSE-APACHE](rust/zune-jpeg-0.5.15/LICENSE-APACHE), [LICENSE-MIT](rust/zune-jpeg-0.5.15/LICENSE-MIT), [LICENSE-ZLIB](rust/zune-jpeg-0.5.15/LICENSE-ZLIB) |
-| [Rust standard library](https://github.com/rust-lang/rust) | 1.99.1 | MIT OR Apache-2.0; component notices apply | [LICENSE-MIT](runtime/rust-1.99.1/LICENSE-MIT), [LICENSE-APACHE](runtime/rust-1.99.1/LICENSE-APACHE) |
+| [Rust standard library](https://github.com/rust-lang/rust) | 1.100.1 | MIT OR Apache-2.0; component notices apply | [LICENSE-MIT](runtime/rust-1.100.1/LICENSE-MIT), [LICENSE-APACHE](runtime/rust-1.100.1/LICENSE-APACHE) |
 | [lucide-music](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE-lucide.txt](assets/lucide-music-vendored/LICENSE-lucide.txt) |
 | [lucide-controls](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE](assets/lucide-controls-vendored/LICENSE) |
 | [lucide-toolbar](https://github.com/lucide-icons/lucide) | vendored | ISC; Feather-derived icons MIT | [LICENSE-lucide.txt](assets/lucide-toolbar-vendored/LICENSE-lucide.txt) |

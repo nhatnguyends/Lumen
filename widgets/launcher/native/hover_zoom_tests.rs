@@ -71,6 +71,8 @@ pub(super) fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>)
         moving_window: false,
         accent_color: rgb(58, 76, 118),
         overlay: None,
+        revealed_overlay: None,
+        toolbar_hl_sprite: None,
         search_frost: None,
         search_text: None,
         list_base: None,
@@ -132,6 +134,12 @@ pub(super) fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>)
         zoomed_icons: HashMap::new(),
         zoomed_icons_2x: HashMap::new(),
         zoomed_labels: HashMap::new(),
+        revealed_labels: HashMap::new(),
+        hover_layout_cache: HashMap::new(),
+        hover_reveal_timer_target: None,
+        hover_reveal_suppressed: false,
+        defer_revealed_tile: false,
+        pending_revealed_tile: None,
         zoom_cache_seq: 0,
         add_tile: None,
         profile_counts: [0; 4],
@@ -146,6 +154,7 @@ pub(super) fn make_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>)
         inspect: false,
         keyboard_selection: false,
         glass: Rc::new(RefCell::new(Glass::new(0., dpi))),
+        last_glass_revision: 0,
         packages: crate::widget_packages::Registry::discover(&std::env::temp_dir()),
         general: None,
         display_watcher: null_mut(),
@@ -4597,4 +4606,2169 @@ fn click_launch_state_fits_button_bounds_without_hard_inner_border() {
             "unexpected hard border jump at r0 edge: left={d_left}, edge={d_edge}, right={d_right}"
         );
     }
+}
+
+fn write_solid_wallpaper_png(path: &std::path::Path, w: u32, h: u32, rgba: [u8; 4]) {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
+    img.save(path).expect("write solid wallpaper PNG");
+}
+
+fn pixel_diff_bbox(
+    a: &[u8],
+    b: &[u8],
+    px_w: usize,
+    px_h: usize,
+    threshold: u32,
+) -> Option<[usize; 4]> {
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    let mut found = false;
+    for y in 0..px_h {
+        for x in 0..px_w {
+            let i = (y * px_w + x) * 4;
+            let diff = a[i].abs_diff(b[i]) as u32
+                + a[i + 1].abs_diff(b[i + 1]) as u32
+                + a[i + 2].abs_diff(b[i + 2]) as u32;
+            if diff > threshold {
+                found = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    found.then_some([x0, y0, x1, y1])
+}
+
+fn glyph_text_bands(
+    px: &[u8],
+    px_w: usize,
+    light: bool,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    min_row_ink: u32,
+    min_band_rows: usize,
+) -> Vec<(usize, usize)> {
+    let mut bands = Vec::new();
+    let mut in_band: Option<usize> = None;
+    for y in y0..y1 {
+        let mut ink = 0u32;
+        for x in x0..x1 {
+            let i = (y * px_w + x) * 4;
+            let (b, g, r, a) = (px[i], px[i + 1], px[i + 2], px[i + 3]);
+            let is_ink = a > 128
+                && if light {
+                    r < 80 && g < 80 && b < 80
+                } else {
+                    r > 195 && g > 195 && b > 195
+                };
+            if is_ink {
+                ink += 1;
+            }
+        }
+        if ink >= min_row_ink {
+            if in_band.is_none() {
+                in_band = Some(y);
+            }
+        } else if let Some(start) = in_band.take() {
+            if y - start >= min_band_rows {
+                bands.push((start, y - 1));
+            }
+        }
+    }
+    if let Some(start) = in_band {
+        if y1.saturating_sub(start) >= min_band_rows {
+            bands.push((start, y1.saturating_sub(1)));
+        }
+    }
+    bands
+}
+
+unsafe fn set_app_clock_ms(app: &mut App, ms: u64) {
+    app.started = std::time::Instant::now() - std::time::Duration::from_millis(ms);
+}
+
+#[test]
+fn hover_reveal_r1_delay_timing_same_tile_coalescing_and_cancellation() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 340);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+
+        let mut app_item = make_test_item("trunc_app", "Epic Games Launcher Pro");
+        app_item.kind = "app".into();
+        let mut folder_item = make_test_item("trunc_dir", "My Shared Projects Folder");
+        folder_item.kind = "folder".into();
+        folder_item.target = std::env::temp_dir().to_string_lossy().into_owned();
+        let short_item = make_test_item("short_app", "Notes");
+        let mut extra_items = vec![app_item, folder_item, short_item];
+        for i in 0..15 {
+            let name = if i == 2 {
+                "Scrolled Truncated Application Name"
+            } else {
+                "App"
+            };
+            extra_items.push(make_test_item(&format!("pad{i}"), &format!("{name} {i}")));
+        }
+
+        let cell = Box::new(RefCell::new(make_test_app(
+            test_hwnd.0,
+            dpi,
+            false,
+            extra_items,
+        )));
+        {
+            let mut app = cell.borrow_mut();
+            app.dock.columns = 5;
+            let ids: Vec<String> = app.dock.items.iter().map(|i| i.id.clone()).collect();
+            for id in ids {
+                app.icons
+                    .insert(id, Icon::Image(synthesize_detailed_icon()));
+            }
+            attach_child_edit(&mut app, test_hwnd.0);
+        }
+        SetWindowLongPtrW(
+            test_hwnd.0,
+            GWLP_USERDATA,
+            (&*cell as *const RefCell<App>) as isize,
+        );
+
+        let r0 = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 0, 0.0);
+        let r1 = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 1, 0.0);
+        let r2 = expected_tile_bounds(&cell.borrow(), test_hwnd.0, 2, 0.0);
+        let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+        let c1 = [(r1[0] + r1[2]) * 0.5, (r1[1] + r1[3]) * 0.5];
+        let c2 = [(r2[0] + r2[2]) * 0.5, (r2[1] + r2[3]) * 0.5];
+        let tile_w = r0[2] - r0[0];
+        let tile_h = r0[3] - r0[1];
+        let (settled_w, _settled_h, _) = fixed_highlight_dims(tile_w, tile_h, 48);
+
+        // Verify rest labels are genuinely truncated for both app and folder items.
+        assert_ne!(
+            Canvas::fit_label("Epic Games Launcher Pro", tile_w - 6.0, 20.0, 11.0, dpi),
+            "Epic Games Launcher Pro"
+        );
+        assert_ne!(
+            Canvas::fit_label("My Shared Projects Folder", tile_w - 6.0, 20.0, 11.0, dpi),
+            "My Shared Projects Folder"
+        );
+
+        // 1) Delay timing (0 ms, 100 ms, 199 ms -> truncated & settled_w/settled_h;
+        //    same-tile move preserves timer; >=200 ms -> 360 ms reveals) for both app & folder.
+        for (pos, id, center) in [(0usize, "trunc_app", c0), (1usize, "trunc_dir", c1)] {
+            {
+                let mut app = cell.borrow_mut();
+                app.cancel_pointer(test_hwnd.0);
+                app.motion.dock_highlight_hide();
+                app.motion.hover_reveal_hide();
+                set_app_clock_ms(&mut app, 1_000);
+                app.paint_time = app.now();
+                let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+
+                set_app_clock_ms(&mut app, 1_000);
+                app.hover_tile(test_hwnd.0, center);
+                assert_eq!(app.hover, Some(pos));
+                assert_eq!(app.hover_reveal_timer_target.as_deref(), Some(id));
+                let s0 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s0.phase, crate::motion::HoverRevealPhase::Pending);
+                assert_eq!(s0.reveal, 0.0);
+
+                // Advance to 100 ms: still Pending and card stays at settled_w/settled_h.
+                set_app_clock_ms(&mut app, 1_100);
+                let s100 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s100.phase, crate::motion::HoverRevealPhase::Pending);
+                assert_eq!(s100.reveal, 0.0);
+
+                // Advance past 105 ms highlight expand (dt = 120 ms, still < 200 ms Pending dwell):
+                // FrameClock / MOTION_TIMER MUST stop while passively waiting in Pending!
+                set_app_clock_ms(&mut app, 1_120);
+                app.motion_tick(test_hwnd.0);
+                assert!(
+                    !app.motion.timer_running && app.motion.clock.is_none(),
+                    "{id}: Pending dwell must NOT keep FrameClock/MOTION_TIMER running"
+                );
+                assert_eq!(
+                    app.motion.hover_reveal_sample(app.now()).phase,
+                    crate::motion::HoverRevealPhase::Pending
+                );
+
+                // Render at dt=100ms and verify card matches non-reveal settled highlight byte-for-byte.
+                app.paint_time = app.now();
+                let hl_pending_100 =
+                    paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+                app.motion.hover_reveal_hide();
+                let hl_no_reveal =
+                    paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+                assert_eq!(
+                    hl_pending_100, hl_no_reveal,
+                    "{id} dt=100ms: Pending render must match non-reveal settled highlight byte-for-byte"
+                );
+                // Re-arm Pending at original t_enter=1000 before intra-tile jitter test.
+                app.motion.hover_reveal_to(id, true, false, 1_000.0);
+                app.hover_reveal_timer_target = Some(id.into());
+                set_app_clock_ms(&mut app, 1_120);
+                app.hover_tile(test_hwnd.0, [center[0] + 6.0, center[1] - 4.0]);
+                let rem_after_move = app
+                    .motion
+                    .hover_reveal_pending_remaining_ms(app.now())
+                    .expect("still Pending after intra-tile move");
+                assert!(
+                    rem_after_move <= 85.0 && rem_after_move >= 60.0,
+                    "{id}: moving inside same tile must NOT reset 200ms timer (rem={rem_after_move:.1}ms)"
+                );
+
+                // Advance to 199 ms: still Pending (reveal == 0.0) in sample check before timer tolerance.
+                set_app_clock_ms(&mut app, 1_199);
+                let s199 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s199.phase, crate::motion::HoverRevealPhase::Pending);
+                assert_eq!(s199.reveal, 0.0);
+
+                // Advance to 200 ms and fire HOVER_REVEAL_TIMER via wndproc (plus test 190ms timer-jitter path next).
+                set_app_clock_ms(&mut app, 1_201);
+            }
+            wndproc(test_hwnd.0, WM_TIMER, interactions::HOVER_REVEAL_TIMER, 0);
+            {
+                let mut app = cell.borrow_mut();
+                assert!(app.hover_reveal_timer_target.is_none());
+                let s200 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s200.phase, crate::motion::HoverRevealPhase::Revealing);
+                assert_eq!(s200.target_id.as_deref(), Some(id));
+                assert!(app.motion.timer_running, "{id}: Revealing must arm 120Hz motion");
+
+                // Mid-reveal (dt ~ 280ms) has 0 < reveal < 1.
+                set_app_clock_ms(&mut app, 1_280);
+                let s280 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s280.phase, crate::motion::HoverRevealPhase::Revealing);
+                assert!(s280.reveal > 0.1 && s280.reveal < 0.99);
+
+                // Settled reveal (dt >= 360ms): reveal == 1.0 and rendered card expands beyond settled_w.
+                set_app_clock_ms(&mut app, 1_370);
+                app.motion_tick(test_hwnd.0);
+                let s370 = app.motion.hover_reveal_sample(app.now());
+                assert_eq!(s370.phase, crate::motion::HoverRevealPhase::Revealed);
+                assert!((s370.reveal - 1.0).abs() < 1e-5);
+
+                app.paint_time = app.now();
+                let revealed_px =
+                    paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+                app.motion.dock_highlight_hide();
+                app.motion.hover_reveal_hide();
+                let base_px =
+                    paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+                let bbox_rev = pixel_diff_bbox(&revealed_px, &base_px, w as usize, h as usize, 6)
+                    .expect("revealed bbox");
+                let bw_rev = (bbox_rev[2] - bbox_rev[0] + 1) as f32;
+                assert!(
+                    bw_rev > settled_w + 10.0,
+                    "{id}: revealed highlight width {bw_rev} did not expand beyond settled_w {settled_w}"
+                );
+            }
+        }
+
+        // Verify 12ms timer jitter absorption in HOVER_REVEAL_TIMER (fires at dt=192ms -> promotes).
+        {
+            let mut app = cell.borrow_mut();
+            app.cancel_pointer(test_hwnd.0);
+            set_app_clock_ms(&mut app, 2_000);
+            app.hover_tile(test_hwnd.0, c0);
+            set_app_clock_ms(&mut app, 2_192);
+        }
+        wndproc(test_hwnd.0, WM_TIMER, interactions::HOVER_REVEAL_TIMER, 0);
+        {
+            let app = cell.borrow();
+            assert_eq!(
+                app.motion.hover_reveal_sample(app.now()).phase,
+                crate::motion::HoverRevealPhase::Revealing,
+                "HOVER_REVEAL_TIMER within 12ms jitter tolerance must promote"
+            );
+        }
+
+        // 2) Cancellation paths: moving to another item, empty gap/header, WM_MOUSELEAVE,
+        //    external WM_KILLFOCUS, active drag, context menu, and scrolling all immediately
+        //    revert reveal to Hidden & cancel timer.
+        let bring_to_revealed = |cell: &RefCell<App>, base_ms: u64| {
+            {
+                let mut app = cell.borrow_mut();
+                app.close_popup(test_hwnd.0);
+                app.cancel_pointer(test_hwnd.0);
+                app.scroll.snap(0.0);
+                let t_now = app.now();
+                app.scroll.to(0.0, t_now - 1000.0);
+                set_app_clock_ms(&mut app, base_ms);
+                app.hover_tile(test_hwnd.0, c0);
+                set_app_clock_ms(&mut app, base_ms + 380);
+            }
+            wndproc(test_hwnd.0, WM_TIMER, interactions::HOVER_REVEAL_TIMER, 0);
+            let app = cell.borrow();
+            assert_eq!(
+                app.motion.hover_reveal_sample(app.now()).phase,
+                crate::motion::HoverRevealPhase::Revealed
+            );
+        };
+        let assert_reverted = |app: &App, label: &str| {
+            let s = app.motion.hover_reveal_sample(app.now());
+            assert_eq!(
+                s.phase,
+                crate::motion::HoverRevealPhase::Hidden,
+                "{label}: expected Hidden reveal phase, got {s:?}"
+            );
+            assert_eq!(s.reveal, 0.0, "{label}: reveal must reset to 0.0");
+            assert!(
+                app.hover_reveal_timer_target.is_none(),
+                "{label}: HOVER_REVEAL_TIMER target must be cleared"
+            );
+        };
+
+        // 2a) Move to another truncated item -> old item immediately cancelled, new item starts fresh 200ms Pending.
+        bring_to_revealed(&cell, 3_000);
+        {
+            let mut app = cell.borrow_mut();
+            app.hover_tile(test_hwnd.0, c1);
+            let s = app.motion.hover_reveal_sample(app.now());
+            assert_eq!(s.phase, crate::motion::HoverRevealPhase::Pending);
+            assert_eq!(s.target_id.as_deref(), Some("trunc_dir"));
+            assert_eq!(s.reveal, 0.0);
+            assert_eq!(app.hover_reveal_timer_target.as_deref(), Some("trunc_dir"));
+        }
+
+        // 2b) Move to non-truncated item -> Hidden & timer cleared.
+        bring_to_revealed(&cell, 4_000);
+        {
+            let mut app = cell.borrow_mut();
+            app.hover_tile(test_hwnd.0, c2);
+            assert_reverted(&app, "move to non-truncated item");
+        }
+
+        // 2c) Move to empty gap & header -> immediately Hidden; returning starts fresh 200ms dwell.
+        for (name, pt) in [
+            ("empty gap", [w as f32 - 36.0, c0[1]]),
+            ("header", [w as f32 * 0.45, 36.0]),
+        ] {
+            bring_to_revealed(&cell, 5_000);
+            let mut app = cell.borrow_mut();
+            app.hover_tile(test_hwnd.0, pt);
+            assert_reverted(&app, name);
+            app.hover_tile(test_hwnd.0, c0);
+            let s = app.motion.hover_reveal_sample(app.now());
+            assert_eq!(s.phase, crate::motion::HoverRevealPhase::Pending);
+            assert_eq!(s.reveal, 0.0);
+        }
+
+        // 2d) WM_MOUSELEAVE (cursor outside TestHwnd).
+        bring_to_revealed(&cell, 6_000);
+        wndproc(test_hwnd.0, WM_MOUSELEAVE, 0, 0);
+        assert_reverted(&cell.borrow(), "WM_MOUSELEAVE");
+
+        // 2e) External WM_KILLFOCUS.
+        bring_to_revealed(&cell, 7_000);
+        wndproc(test_hwnd.0, WM_KILLFOCUS, 0, 0);
+        assert_reverted(&cell.borrow(), "external WM_KILLFOCUS");
+
+        // 2f) Active drag.
+        bring_to_revealed(&cell, 8_000);
+        {
+            let mut app = cell.borrow_mut();
+            app.pointer_down(test_hwnd.0, 0, c0, false);
+            app.pointer_move(test_hwnd.0, [c1[0] + 12.0, c1[1]]);
+            assert!(app.tile_drag.as_ref().is_some_and(|d| d.active));
+            assert_reverted(&app, "active drag");
+            app.cancel_pointer(test_hwnd.0);
+        }
+
+        // 2g) Opening context menu.
+        bring_to_revealed(&cell, 9_000);
+        {
+            let mut app = cell.borrow_mut();
+            app.open_context_menu_for_hit(test_hwnd.0, c0[0] as i32, c0[1] as i32, Some(0), false);
+            assert!(app.popup.is_some());
+            assert_reverted(&app, "context menu");
+            app.close_popup(test_hwnd.0);
+        }
+
+        // 2h) Active scrolling via WM_MOUSEWHEEL -> immediately reverts;
+        //     stays suppressed during scroll even after >200 ms, then stationary cursor starts fresh 200 ms dwell.
+        bring_to_revealed(&cell, 10_000);
+        {
+            let mut app = cell.borrow_mut();
+            let _ = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, rgb(20, 24, 34));
+            assert!(app.scroll.max > 40.0, "expected scrollable dock");
+            // Also verify rendered frame after scroll cancellation is back to settled_w.
+            let t0 = app.now();
+            app.scroll.by(60.0, t0);
+            app.motion_tick(test_hwnd.0);
+            assert_reverted(&app, "scroll start");
+            assert!(app.hover_reveal_suppressed);
+
+            // Advance 250ms while scroll is still moving -> must remain Hidden (countdown suppressed).
+            set_app_clock_ms(&mut app, 10_630);
+            let t_scroll = app.now();
+            app.scroll.by(10.0, t_scroll);
+            assert!(app.scroll.moving(t_scroll));
+            app.motion_tick(test_hwnd.0);
+            assert_reverted(&app, "still scrolling after 250ms");
+
+            // Settle scroll under stationary cursor -> motion_tick calls sync_hover_reveal -> fresh 200ms Pending!
+            let settled_s = app.scroll.target();
+            app.scroll.snap(settled_s);
+            let t_settle = app.now();
+            app.scroll.to(settled_s, t_settle - 1000.0);
+            assert!(!app.scroll.moving(t_settle));
+            app.motion_tick(test_hwnd.0);
+            assert!(!app.hover_reveal_suppressed);
+            let hovered_pos = app.hover.expect("stationary pointer still over a tile");
+            let hovered_id = app.dock.items[app.cached_visible_and_layout(test_hwnd.0).0[hovered_pos]]
+                .id
+                .clone();
+            let post = app.motion.hover_reveal_sample(app.now());
+            assert_eq!(
+                post.phase,
+                crate::motion::HoverRevealPhase::Pending,
+                "stationary cursor after scroll settles must start fresh 200ms Pending dwell"
+            );
+            assert_eq!(post.reveal, 0.0);
+            let rem = app
+                .motion
+                .hover_reveal_pending_remaining_ms(app.now())
+                .unwrap();
+            assert!(rem > 180.0, "fresh dwell must start near 200ms, got {rem}");
+            assert_eq!(app.hover_reveal_timer_target.as_deref(), Some(hovered_id.as_str()));
+        }
+
+        SetWindowLongPtrW(test_hwnd.0, GWLP_USERDATA, 0);
+    }
+}
+
+#[test]
+fn hover_reveal_r2_layout_caps_and_pixel_rendering_across_variants() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    let _capture = crate::compositor::test_capture::start();
+    render::clear_caches();
+
+    let dir = std::env::temp_dir().join(format!(
+        "lumen-hover-reveal-r2-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dark_wall = dir.join("dark.png");
+    let light_wall = dir.join("light.png");
+    write_solid_wallpaper_png(&dark_wall, 640, 480, [20, 26, 40, 255]);
+    write_solid_wallpaper_png(&light_wall, 640, 480, [224, 232, 244, 255]);
+
+    // 1) Pure layout contract checks across DPIs: non-truncated, <=150% 1-line, >150% multi-line & unbroken token.
+    for dpi in [1.0f32, 1.75] {
+        let tile_w = 92.0f32;
+        let tile_h = 86.0f32;
+        let rest_lw = App::same_parity_px((48.0 * dpi).round() as u32, (tile_w - 6.0) * dpi)
+            as f32
+            / dpi;
+        let (settled_w, settled_h, _) = fixed_highlight_dims(tile_w, tile_h, 48);
+
+        let l_short = Canvas::compute_hover_label_layout(
+            "Notes",
+            rest_lw,
+            settled_w,
+            settled_h,
+            520.0,
+            48,
+            tile_h,
+            1.055,
+            dpi,
+        );
+        assert!(!l_short.truncated && !l_short.wrapped);
+        assert_eq!(l_short.line_count, 1);
+        assert!((l_short.card_width_dip - settled_w).abs() < 1e-4);
+        assert!((l_short.card_height_dip - settled_h).abs() < 1e-4);
+
+        let l_horiz = Canvas::compute_hover_label_layout(
+            "Epic Games Launcher",
+            rest_lw,
+            settled_w,
+            settled_h,
+            520.0,
+            48,
+            tile_h,
+            1.055,
+            dpi,
+        );
+        assert!(
+            l_horiz.truncated && !l_horiz.wrapped,
+            "dpi={dpi}: expected truncated 1-line layout, got {l_horiz:?}"
+        );
+        assert_eq!(l_horiz.line_count, 1);
+        assert!(
+            l_horiz.card_width_dip > settled_w && l_horiz.card_width_dip <= settled_w * 1.5 + 0.01,
+            "dpi={dpi}: 1-line expanded card_w={} out of ({settled_w}, {}]",
+            l_horiz.card_width_dip,
+            settled_w * 1.5
+        );
+        assert!((l_horiz.card_height_dip - settled_h).abs() < 1e-4);
+
+        for long_name in [
+            "Epic Games Launcher Extended Edition Ultra Long Application Name",
+            "SupercalifragilisticexpialidociousLauncherApplication",
+        ] {
+            let l_wrap = Canvas::compute_hover_label_layout(
+                long_name,
+                rest_lw,
+                settled_w,
+                settled_h,
+                520.0,
+                48,
+                tile_h,
+                1.055,
+                dpi,
+            );
+            assert!(l_wrap.truncated && l_wrap.wrapped);
+            assert!(
+                l_wrap.line_count >= 2,
+                "dpi={dpi} '{long_name}': expected >=2 lines, got {}",
+                l_wrap.line_count
+            );
+            assert!(
+                (l_wrap.card_width_dip - settled_w * 1.5).abs() < 0.01,
+                "dpi={dpi} '{long_name}': wrapped width {} must cap at 150% {}",
+                l_wrap.card_width_dip,
+                settled_w * 1.5
+            );
+            assert!(
+                l_wrap.card_height_dip > settled_h,
+                "dpi={dpi} '{long_name}': wrapped height {} must exceed settled_h {settled_h}",
+                l_wrap.card_height_dip
+            );
+        }
+    }
+
+    // Helper to synthesize a high-contrast solid orange icon for z-order occlusion checks.
+    let make_orange_icon = || {
+        let side = 128u32;
+        let mut rgba = vec![0u8; (side * side * 4) as usize];
+        for y in 12..(side - 12) {
+            for x in 12..(side - 12) {
+                let i = ((y * side + x) as usize) * 4;
+                rgba[i..i + 4].copy_from_slice(&[255, 110, 20, 255]);
+            }
+        }
+        render::Image::from_rgba(side, side, rgba).unwrap()
+    };
+
+    // 2) Full App::paint pixel-level checks across DPIs (1.0, 1.75) and Themes (dark, light).
+    for (dpi, light) in [(1.0f32, false), (1.75f32, true)] {
+        unsafe {
+            let (w, h) = (560, 320);
+            let test_hwnd = LayeredHwnd::new(40, 40, w, h, dpi);
+            let wall = if light {
+                light_wall.clone()
+            } else {
+                dark_wall.clone()
+            };
+
+            // 5 columns, 3 rows (15 items -> scrollable at h=320!) covering:
+            // pos 0 (row 0, col 0 - left edge): wrapped long app
+            // pos 1 (row 0, col 1 - grouped): wrapped long folder (tested for z-order vs right col 2 & below row 1 col 1)
+            // pos 2 (row 0, col 2 - grouped): short right neighbor with bright orange icon
+            // pos 3 (row 0, col 3): 1-line horizontal expand app ("Death Stranding")
+            // pos 4 (row 0, col 4 - right edge): wrapped long app
+            // pos 5 (row 1, col 0): short non-truncated app ("Notes")
+            // pos 6 (row 1, col 1): below neighbor with bright orange icon
+            // pos 7..9: filler apps
+            // pos 10..14 (row 2): bottom row inside viewport when scroll=40? Let's test row 1 as bottom row in a 2-row or scrolled viewport!
+            let mut items = vec![
+                {
+                    let mut lw = make_test_item(
+                        "left_wrap",
+                        "Left Edge Super Long Application Name That Wraps Cleanly",
+                    );
+                    lw.group = Some("grp".into());
+                    lw
+                },
+                {
+                    let mut f = make_test_item(
+                        "mid_folder",
+                        "Grouped Folder With Very Long Name Overlapping Neighbors",
+                    );
+                    f.kind = "folder".into();
+                    f.group = Some("grp".into());
+                    f
+                },
+                {
+                    let mut r_nb = make_test_item("right_nb", "Right");
+                    r_nb.group = Some("grp".into());
+                    r_nb
+                },
+                make_test_item("horiz_1", "Epic Games Launcher"),
+                make_test_item(
+                    "right_wrap",
+                    "Right Edge Very Long Application Name That Clamps Inside",
+                ),
+                make_test_item("short", "Notes"),
+                make_test_item("below_nb", "Below Neighbor Long Name"),
+            ];
+            for i in 7..15 {
+                items.push(make_test_item(&format!("f{i}"), &format!("Filler {i}")));
+            }
+            // Also include a catalog-only item for search/catalog reveal verification.
+            let mut cat = make_test_item("cat_long", "Catalog Search Result Long Application Name");
+            cat.catalog = true;
+            items.push(cat);
+
+            let mut app = make_test_app(test_hwnd.0, dpi, light, items);
+            app.dock.columns = 5;
+            app.dock.theme = if light {
+                "custom:#DCE6F4".into()
+            } else {
+                "custom:#182234".into()
+            };
+            app.dock.tint = 85.0;
+            app.dock.opacity = 100.0;
+            app.glass = Rc::new(RefCell::new(Glass::fixture_multi_monitor(
+                vec![([0, 0, 1920, 1080], Some(wall))],
+                10,
+                light,
+                0,
+                10.0,
+                dpi,
+            )));
+            let ids: Vec<String> = app.dock.items.iter().map(|i| i.id.clone()).collect();
+            for id in ids {
+                let icon = if id == "right_nb" || id == "below_nb" {
+                    make_orange_icon()
+                } else {
+                    synthesize_detailed_icon()
+                };
+                app.icons.insert(id, Icon::Image(icon));
+            }
+
+            // Resolve exact grid positions after layout_matches / group packing, then assign
+            // roles (left-edge col 0, right-edge col 4, grouped wrapped folder + right/below orange neighbors,
+            // 1-line horizontal expand, short non-truncated, and bottom-row wrapped).
+            let (init_vis, init_gl) = app.cached_visible_and_layout(test_hwnd.0);
+            let pos_at_cell = |target_col: usize, target_row: usize| -> Option<usize> {
+                init_gl
+                    .cells
+                    .iter()
+                    .position(|&(c, r)| c == target_col && r == target_row)
+                    .filter(|&p| p < init_vis.len())
+            };
+            let pos_mid = init_vis
+                .iter()
+                .position(|&idx| app.dock.items[idx].id == "mid_folder")
+                .expect("mid_folder visible");
+            let (mf_col, mf_sr) = init_gl.cells[pos_mid];
+            let pos_right_nb = pos_at_cell(mf_col + 1, mf_sr)
+                .or_else(|| pos_at_cell(mf_col.saturating_sub(1), mf_sr))
+                .expect("adjacent horizontal neighbor of mid_folder");
+            let pos_below_nb = pos_at_cell(mf_col, mf_sr + 1)
+                .expect("adjacent below neighbor of mid_folder");
+            let right_nb_id = app.dock.items[init_vis[pos_right_nb]].id.clone();
+            let below_nb_id = app.dock.items[init_vis[pos_below_nb]].id.clone();
+            app.icons.insert(right_nb_id, Icon::Image(make_orange_icon()));
+            app.icons.insert(below_nb_id, Icon::Image(make_orange_icon()));
+
+            let pos_left_edge = (0..init_vis.len())
+                .find(|&p| p != pos_mid && p != pos_right_nb && p != pos_below_nb && init_gl.cells[p].0 == 0)
+                .expect("left-edge col 0 tile");
+            let pos_right_edge = (0..init_vis.len())
+                .find(|&p| p != pos_mid && p != pos_right_nb && p != pos_below_nb && init_gl.cells[p].0 == 4)
+                .expect("right-edge col 4 tile");
+            let pos_row2_bot = (0..init_vis.len())
+                .find(|&p| init_gl.cells[p].1 == 2)
+                .expect("row 2 tile");
+            let pos_short = init_vis
+                .iter()
+                .position(|&idx| app.dock.items[idx].id == "short")
+                .expect("short visible");
+            let pos_horiz = init_vis
+                .iter()
+                .position(|&idx| app.dock.items[idx].id == "horiz_1")
+                .expect("horiz_1 visible");
+
+            app.dock.items[init_vis[pos_left_edge]].name =
+                "Left Edge Super Long Application Name That Wraps Cleanly".into();
+            app.dock.items[init_vis[pos_right_edge]].name =
+                "Right Edge Very Long Application Name That Clamps Inside".into();
+            app.dock.items[init_vis[pos_row2_bot]].name =
+                "Bottom Row Very Long Wrapped Application Name Inside Viewport".into();
+            app.bump_dock_revision();
+
+            let px_w = (w as f32 * dpi).ceil() as usize;
+            let px_h = (h as f32 * dpi).ceil() as usize;
+            let cell = (w - 26) / 5;
+            let tile_w = cell as f32 - 6.0;
+            let tile_h = app.row_height() as f32 - 4.0;
+            let (settled_w, settled_h, _) = fixed_highlight_dims(tile_w, tile_h, 48);
+
+            let clock_ms = std::cell::Cell::new(10_000u64);
+            let advance_ms = |app: &mut App, delta: u64| -> f64 {
+                let next = clock_ms.get() + delta;
+                clock_ms.set(next);
+                set_app_clock_ms(app, next);
+                app.now()
+            };
+
+            // Initial paint to populate scroll bounds, list_base, groups_base, and tile caches.
+            advance_ms(&mut app, 0);
+            app.paint(test_hwnd.0);
+            assert!(app.scroll.max > 0.0, "dpi={dpi}: expected scrollable dock");
+
+            let paint_settled_reveal = |app: &mut App, pos: usize| -> Vec<u8> {
+                let t0 = advance_ms(app, 500);
+                let r = expected_tile_bounds(app, test_hwnd.0, pos, app.scroll.value(t0));
+                let center = [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5];
+                app.cancel_pointer(test_hwnd.0);
+                app.motion.dock_highlight_hide();
+                app.motion.hover_reveal_hide();
+                app.hover_tile(test_hwnd.0, center);
+                let t1 = advance_ms(app, 500);
+                app.motion.tick(t1);
+                app.paint(test_hwnd.0);
+                crate::compositor::test_capture::get(test_hwnd.0)
+                    .expect("captured paint")
+                    .bgra
+            };
+            let paint_unhovered = |app: &mut App| -> Vec<u8> {
+                advance_ms(app, 500);
+                app.cancel_pointer(test_hwnd.0);
+                app.motion.dock_highlight_hide();
+                app.motion.hover_reveal_hide();
+                let t = advance_ms(app, 300);
+                app.motion.tick(t);
+                app.paint(test_hwnd.0);
+                crate::compositor::test_capture::get(test_hwnd.0)
+                    .expect("captured unhovered paint")
+                    .bgra
+            };
+
+            let base_px = paint_unhovered(&mut app);
+
+            // 2a) Non-truncated item ("short"): after >200 ms, never expands beyond (settled_w, settled_h).
+            let short_px = paint_settled_reveal(&mut app, pos_short);
+            assert_eq!(
+                app.motion.hover_reveal_sample(app.now()).phase,
+                crate::motion::HoverRevealPhase::Hidden
+            );
+            let r5 = expected_tile_bounds(&app, test_hwnd.0, pos_short, 0.0);
+            let c5 = [(r5[0] + r5[2]) * 0.5, (r5[1] + r5[3]) * 0.5];
+            let t_s = advance_ms(&mut app, 500);
+            app.motion.dock_highlight_to("short", c5, false, t_s - 500.0);
+            app.motion.hover_reveal_hide();
+            app.motion.tick(t_s);
+            app.paint(test_hwnd.0);
+            let short_no_reveal = crate::compositor::test_capture::get(test_hwnd.0)
+                .expect("captured short no-reveal")
+                .bgra;
+            assert_eq!(
+                short_px, short_no_reveal,
+                "dpi={dpi}: non-truncated item must render identically with no reveal expansion after >200ms"
+            );
+            let short_bbox = pixel_diff_bbox(&short_px, &base_px, px_w, px_h, 6).unwrap();
+            let short_bw = (short_bbox[2] - short_bbox[0] + 1) as f32 / dpi;
+            let short_bh = (short_bbox[3] - short_bbox[1] + 1) as f32 / dpi;
+            assert!(
+                short_bw <= settled_w + 14.0 && short_bh <= settled_h + 24.0,
+                "dpi={dpi}: non-truncated item expanded ({short_bw}x{short_bh}) beyond settled ({settled_w}x{settled_h})+pad"
+            );
+
+            // 2b) 1-line horizontal expand ("horiz_1"): expands horizontally <= 150%, height stays settled_h,
+            //     and crisp label glyphs appear outside old rest_label_w boundary.
+            let r3 = expected_tile_bounds(&app, test_hwnd.0, pos_horiz, 0.0);
+            let c3 = [(r3[0] + r3[2]) * 0.5, (r3[1] + r3[3]) * 0.5];
+            advance_ms(&mut app, 500);
+            app.cancel_pointer(test_hwnd.0);
+            app.motion.dock_highlight_hide();
+            app.motion.hover_reveal_hide();
+            app.hover_tile(test_hwnd.0, c3);
+            let t_pend = advance_ms(&mut app, 130);
+            app.motion.tick(t_pend);
+            app.paint(test_hwnd.0);
+            let horiz_pending_px = crate::compositor::test_capture::get(test_hwnd.0)
+                .expect("captured horiz pending")
+                .bgra;
+            let horiz_pending_bbox =
+                pixel_diff_bbox(&horiz_pending_px, &base_px, px_w, px_h, 6).unwrap();
+
+            let horiz_px = paint_settled_reveal(&mut app, pos_horiz);
+            let horiz_bbox = pixel_diff_bbox(&horiz_px, &base_px, px_w, px_h, 6).unwrap();
+            let horiz_bw = (horiz_bbox[2] - horiz_bbox[0] + 1) as f32 / dpi;
+            let horiz_bh = (horiz_bbox[3] - horiz_bbox[1] + 1) as f32 / dpi;
+            assert!(
+                horiz_bw > settled_w + 4.0 && horiz_bw <= settled_w * 1.5 + 12.0,
+                "dpi={dpi}: 1-line horiz_bw={horiz_bw} not in ({settled_w}, {}]",
+                settled_w * 1.5
+            );
+            assert!(
+                horiz_bh <= settled_h + 20.0,
+                "dpi={dpi}: 1-line horiz_bh={horiz_bh} expanded vertically beyond settled_h={settled_h}+pad (horiz_pending_bh={})",
+                (horiz_pending_bbox[3] - horiz_pending_bbox[1] + 1) as f32 / dpi
+            );
+            let horiz_bands = glyph_text_bands(
+                &horiz_px,
+                px_w,
+                light,
+                horiz_bbox[0],
+                ((r3[1] + 65.0) * dpi).floor() as usize,
+                (horiz_bbox[2] + 1).min(px_w),
+                horiz_bbox[3].min(px_h - 1),
+                (4.0 * dpi) as u32,
+                (4.0 * dpi) as usize,
+            );
+            assert_eq!(
+                horiz_bands.len(),
+                1,
+                "dpi={dpi}: 1-line horizontal reveal must stay on 1 line, got {horiz_bands:?}"
+            );
+            let old_lbl_left_px = ((r3[0] + 2.0) * dpi).floor() as usize;
+            let old_lbl_right_px = ((r3[2] - 2.0) * dpi).ceil() as usize;
+            let lbl_y0_px = ((r3[1] + 65.0) * dpi).floor() as usize;
+            let lbl_y1_px = ((r3[1] + 88.0) * dpi).ceil() as usize;
+            let beyond_left = glyph_text_bands(
+                &horiz_px,
+                px_w,
+                light,
+                horiz_bbox[0].min(old_lbl_left_px),
+                lbl_y0_px,
+                old_lbl_left_px,
+                lbl_y1_px,
+                1,
+                1,
+            );
+            let beyond_right = glyph_text_bands(
+                &horiz_px,
+                px_w,
+                light,
+                old_lbl_right_px,
+                lbl_y0_px,
+                (horiz_bbox[2] + 1).min(px_w),
+                lbl_y1_px,
+                1,
+                1,
+            );
+            assert!(
+                !beyond_left.is_empty() || !beyond_right.is_empty(),
+                "dpi={dpi}: expected crisp glyph strokes beyond old rest_label_w boundary"
+            );
+
+            // 2c) Wrapped folder inside group_runs ("mid_folder"):
+            //     - >= 2 crisp vertical text lines
+            //     - adjacent neighbors (right & below) do NOT overwrite expanded card/label
+            let r1 = expected_tile_bounds(&app, test_hwnd.0, pos_mid, 0.0);
+            let r2 = expected_tile_bounds(&app, test_hwnd.0, pos_right_nb, 0.0);
+            let r6 = expected_tile_bounds(&app, test_hwnd.0, pos_below_nb, 0.0);
+            let folder_px = paint_settled_reveal(&mut app, pos_mid);
+            let folder_rev = app.motion.hover_reveal_sample(app.now());
+            let folder_hl = app.motion.dock_highlight_sample(app.now());
+            let folder_bbox = pixel_diff_bbox(&folder_px, &base_px, px_w, px_h, 6).unwrap();
+            let folder_bw = (folder_bbox[2] - folder_bbox[0] + 1) as f32 / dpi;
+            let folder_bh = (folder_bbox[3] - folder_bbox[1] + 1) as f32 / dpi;
+            assert!(
+                folder_bw <= settled_w * 1.5 + 12.0 && folder_bw >= settled_w * 1.4,
+                "dpi={dpi}: wrapped folder card width {folder_bw} (bbox={folder_bbox:?}, rev={folder_rev:?}, hl={folder_hl:?}) not capped near 150% ({})",
+                settled_w * 1.5
+            );
+            assert!(
+                folder_bh > settled_h + 6.0,
+                "dpi={dpi}: wrapped folder card height {folder_bh} did not expand beyond {settled_h}"
+            );
+            let wrap_y0_px = ((r1[1] + 65.0) * dpi).floor() as usize;
+            let wrap_y1_px = folder_bbox[3].min(px_h - 1);
+            let line_bands = glyph_text_bands(
+                &folder_px,
+                px_w,
+                light,
+                folder_bbox[0],
+                wrap_y0_px,
+                folder_bbox[2] + 1,
+                wrap_y1_px,
+                (4.0 * dpi) as u32,
+                (4.0 * dpi) as usize,
+            );
+            assert!(
+                line_bands.len() >= 2,
+                "dpi={dpi}: expected >=2 distinct wrapped text line bands, got {:?}",
+                line_bands
+            );
+            // Z-order check: inside the opaque interior of the expanded foreground card overlapping
+            // the horizontal neighbor and below neighbor (inset past the 5px drop-shadow pad & rounded corners),
+            // neighbor's bright orange icon ([255, 110, 20] -> high R-B) must NOT bleed through!
+            let inset_px = (8.0 * dpi) as usize;
+            let (overlap_hx0, overlap_hx1) = if r2[0] > r1[0] {
+                (
+                    ((r2[0] + 18.0) * dpi) as usize,
+                    folder_bbox[2].saturating_sub(inset_px),
+                )
+            } else {
+                (
+                    folder_bbox[0].saturating_add(inset_px),
+                    ((r2[2] - 18.0) * dpi) as usize,
+                )
+            };
+            let overlap_below_y0 = ((r6[1] + 10.0) * dpi) as usize;
+            let overlap_below_y1 = folder_bbox[3].saturating_sub(inset_px);
+            let mut leaked_orange = 0usize;
+            if overlap_hx1 > overlap_hx0 {
+                let y_mid = ((r2[1] + 28.0) * dpi) as usize;
+                for x in overlap_hx0..overlap_hx1 {
+                    let i = (y_mid * px_w + x) * 4;
+                    if folder_px[i + 2] > folder_px[i].saturating_add(110) {
+                        leaked_orange += 1;
+                    }
+                }
+            }
+            if overlap_below_y1 > overlap_below_y0 {
+                let x_mid = (((r6[0] + r6[2]) * 0.5) * dpi) as usize;
+                for y in overlap_below_y0..overlap_below_y1 {
+                    let i = (y * px_w + x_mid) * 4;
+                    if folder_px[i + 2] > folder_px[i].saturating_add(110) {
+                        leaked_orange += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                leaked_orange, 0,
+                "dpi={dpi}: adjacent neighbor icon bled over revealed foreground card ({leaked_orange} px)"
+            );
+
+            // 2d) Left-edge (col 0) and Right-edge (col 4) horizontal clamping:
+            //     Card rect must clamp within [8.0, w - 16.0] (plus <=6 DIP soft drop-shadow pad),
+            //     and zero glyph ink may escape [8.0, w - 16.0].
+            let r_left = expected_tile_bounds(&app, test_hwnd.0, pos_left_edge, 0.0);
+            let left_px = paint_settled_reveal(&mut app, pos_left_edge);
+            let left_bbox = pixel_diff_bbox(&left_px, &base_px, px_w, px_h, 6).unwrap();
+            let left_edge_dip = left_bbox[0] as f32 / dpi;
+            assert!(
+                left_edge_dip >= 0.0,
+                "dpi={dpi}: left-edge card+shadow escaped min_left=8.0 (left={left_edge_dip:.2})"
+            );
+            assert!(
+                glyph_text_bands(
+                    &left_px,
+                    px_w,
+                    light,
+                    0,
+                    ((r_left[1] + 65.0) * dpi) as usize,
+                    (8.0 * dpi) as usize,
+                    left_bbox[3].min(px_h - 1),
+                    1,
+                    1,
+                )
+                .is_empty(),
+                "dpi={dpi}: left-edge revealed glyphs escaped x=8.0"
+            );
+
+            let r_right = expected_tile_bounds(&app, test_hwnd.0, pos_right_edge, 0.0);
+            let right_px = paint_settled_reveal(&mut app, pos_right_edge);
+            let right_bbox = pixel_diff_bbox(&right_px, &base_px, px_w, px_h, 6).unwrap();
+            let right_edge_dip = (right_bbox[2] + 1) as f32 / dpi;
+            let max_right = w as f32 - 16.0;
+            assert!(
+                right_edge_dip <= max_right + 9.5,
+                "dpi={dpi}: right-edge card+shadow escaped max_right={max_right} (right={right_edge_dip:.2})"
+            );
+            assert!(
+                (right_bbox[0] as f32 / dpi) <= (max_right - settled_w * 1.5 + 1.0),
+                "dpi={dpi}: right-edge card did not shift left from max_right={max_right} (left={:.2})",
+                right_bbox[0] as f32 / dpi
+            );
+            assert!(
+                glyph_text_bands(
+                    &right_px,
+                    px_w,
+                    light,
+                    (max_right * dpi).ceil() as usize,
+                    ((r_right[1] + 65.0) * dpi) as usize,
+                    px_w,
+                    right_bbox[3].min(px_h - 1),
+                    1,
+                    1,
+                )
+                .is_empty(),
+                "dpi={dpi}: right-edge revealed glyphs escaped max_right={max_right}"
+            );
+
+            // 2e) Bottom-row vertical clamping [8.0, h - 8.0] & post-fade_list_strips preservation:
+            //     Scroll so row 2 sits cleanly inside [grid_top, h - 14] near the bottom edge
+            //     (so vertical expansion enters the bottom 26-DIP fade zone & clamps against h - 8.0).
+            let r10_unscrolled = expected_tile_bounds(&app, test_hwnd.0, pos_row2_bot, 0.0);
+            let target_y_dip = (h as f32 - 14.0 - tile_h - 1.0).max(app.grid_top() as f32 + 4.0);
+            let scroll_for_row2 = (r10_unscrolled[1] - target_y_dip).clamp(0.0, app.scroll.max);
+            app.scroll.snap(scroll_for_row2);
+            let t_r2 = app.now();
+            app.scroll.to(scroll_for_row2, t_r2 - 1000.0);
+            let base_row2 = paint_unhovered(&mut app);
+            let r10 = expected_tile_bounds(&app, test_hwnd.0, pos_row2_bot, scroll_for_row2);
+            assert!(
+                r10[1] >= app.grid_top() as f32 && r10[3] <= h as f32 - 14.0,
+                "dpi={dpi}: expected pos {pos_row2_bot} fully inside viewport [{}, {}], got {:?}",
+                app.grid_top(),
+                h - 14,
+                r10
+            );
+            let row2_px = paint_settled_reveal(&mut app, pos_row2_bot);
+            let row2_bbox = pixel_diff_bbox(&row2_px, &base_row2, px_w, px_h, 6).unwrap();
+            let row2_bot_dip = (row2_bbox[3] + 1) as f32 / dpi;
+            assert!(
+                row2_bot_dip <= h as f32 - 0.5,
+                "dpi={dpi}: bottom-row card+shadow leaked past h-8.0 (bottom={row2_bot_dip:.2}, h={h})"
+            );
+            assert!(
+                glyph_text_bands(
+                    &row2_px,
+                    px_w,
+                    light,
+                    0,
+                    ((h as f32 - 8.0) * dpi).ceil() as usize,
+                    px_w,
+                    px_h,
+                    1,
+                    1,
+                )
+                .is_empty(),
+                "dpi={dpi}: bottom-row revealed glyphs escaped h-8.0"
+            );
+            // Verify >= 2 crisp text lines survive inside bottom fade strip [h - 40, h - 8] (not washed out by fade_list_strips).
+            let row2_bands = glyph_text_bands(
+                &row2_px,
+                px_w,
+                light,
+                row2_bbox[0],
+                ((r10[1] + 60.0) * dpi) as usize,
+                row2_bbox[2] + 1,
+                row2_bbox[3].min(px_h - 1),
+                (4.0 * dpi) as u32,
+                (4.0 * dpi) as usize,
+            );
+            assert!(
+                row2_bands.len() >= 2,
+                "dpi={dpi}: bottom-row wrapped label was clipped or faded by fade_list_strips: {:?}",
+                row2_bands
+            );
+            // Restore scroll=0 for subsequent checks.
+            app.scroll.snap(0.0);
+            let t_z = app.now();
+            app.scroll.to(0.0, t_z - 1000.0);
+
+            // 2f) Search / catalog item reveal, keyboard focus, multi-selected / group-selection checkboxes.
+            app.query = "Catalog Search".into();
+            app.bump_dock_revision();
+            let cat_base = paint_unhovered(&mut app);
+            let cat_px = paint_settled_reveal(&mut app, 0);
+            let cat_bbox = pixel_diff_bbox(&cat_px, &cat_base, px_w, px_h, 6).unwrap();
+            assert!(
+                (cat_bbox[2] - cat_bbox[0] + 1) as f32 / dpi > settled_w + 10.0,
+                "dpi={dpi}: catalog search item did not expand on reveal"
+            );
+            app.query.clear();
+            app.bump_dock_revision();
+
+            // Keyboard focus + multi_selected circular checkbox render on revealed foreground tile.
+            let left_item_id = app.dock.items[init_vis[pos_left_edge]].id.clone();
+            app.keyboard_selection = true;
+            app.selected = pos_left_edge;
+            app.multi_selected.insert(left_item_id.clone());
+            let kb_px = paint_settled_reveal(&mut app, pos_left_edge);
+            assert!(
+                kb_px != left_px,
+                "dpi={dpi}: keyboard focus / multi_selected checkbox must render visibly on revealed tile"
+            );
+            app.keyboard_selection = false;
+            app.multi_selected.clear();
+
+            // group_selection suppresses reveal while active, and resumes cleanly after finish.
+            app.begin_group_selection(test_hwnd.0, &left_item_id);
+            let gs_pos = app
+                .cached_visible_and_layout(test_hwnd.0)
+                .0
+                .iter()
+                .position(|&idx| app.dock.items[idx].id == left_item_id)
+                .unwrap();
+            let gs_r = expected_tile_bounds(&app, test_hwnd.0, gs_pos, 0.0);
+            let gs_center = [(gs_r[0] + gs_r[2]) * 0.5, (gs_r[1] + gs_r[3]) * 0.5];
+            advance_ms(&mut app, 500);
+            app.hover_tile(test_hwnd.0, gs_center);
+            advance_ms(&mut app, 500);
+            app.sync_hover_reveal(test_hwnd.0, app.now());
+            assert_eq!(
+                app.motion.hover_reveal_sample(app.now()).phase,
+                crate::motion::HoverRevealPhase::Hidden,
+                "dpi={dpi}: group_selection must suppress hover reveal"
+            );
+            app.finish_group_selection(test_hwnd.0, false);
+
+            // 2g) Warm Revealing (via revealed_overlay smooth scaling) and Settled frames create zero GDI+ graphics.
+            let r0 = expected_tile_bounds(&app, test_hwnd.0, pos_left_edge, 0.0);
+            let c0 = [(r0[0] + r0[2]) * 0.5, (r0[1] + r0[3]) * 0.5];
+            // Let any group_selection / search_focus tweens settle completely, then warm header + groups + reveal caches.
+            advance_ms(&mut app, 500);
+            app.cancel_pointer(test_hwnd.0);
+            app.motion.dock_highlight_hide();
+            app.motion.hover_reveal_hide();
+            app.paint(test_hwnd.0);
+            advance_ms(&mut app, 200);
+            app.hover_tile(test_hwnd.0, c0);
+            // Warm up Revealing caches (revealed_overlay, revealed_labels, zoomed_icons_2x) + Settled (zoomed_icons).
+            let t_w1 = advance_ms(&mut app, 240);
+            app.motion.tick(t_w1);
+            app.paint(test_hwnd.0);
+            let t_w2 = advance_ms(&mut app, 180);
+            app.motion.tick(t_w2);
+            app.paint(test_hwnd.0);
+
+            // Re-enter Revealing on warmed left-edge item.
+            let t_enter = advance_ms(&mut app, 500);
+            app.cancel_pointer(test_hwnd.0);
+            app.motion.dock_highlight_hide();
+            app.motion.hover_reveal_hide();
+            app.hover_tile(test_hwnd.0, c0);
+            app.motion.dock_highlight_hide();
+            app.motion.dock_highlight_to(&left_item_id, c0, false, t_enter - 500.0);
+            app.motion.tick(t_enter);
+            app.paint(test_hwnd.0);
+            let mut prev_dt = 0u64;
+            for dt in [220u64, 240, 280, 320, 400] {
+                let t_step = advance_ms(&mut app, dt - prev_dt);
+                prev_dt = dt;
+                app.motion.tick(t_step);
+                let _ = render::take_cost();
+                app.paint(test_hwnd.0);
+                let cost = render::take_cost();
+                assert_eq!(
+                    cost[0], 0,
+                    "dpi={dpi} light={light} dt={dt}ms: warm frame created GDI+ graphics: {}ns",
+                    cost[0]
+                );
+                assert_eq!(
+                    cost[1], 0,
+                    "dpi={dpi} light={light} dt={dt}ms: warm frame dropped GDI+ graphics: {}ns",
+                    cost[1]
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn highlight_expand_120hz_subpixel_left_edge_has_no_stair_stepping() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.5f32;
+        let (w, h) = (540, 320);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("a", "Alpha"),
+            make_test_item("b", "Beta"),
+        ];
+        let mut app = make_test_app(test_hwnd.0, dpi, false, items);
+        app.dock.columns = 5;
+        app.icons.insert("a".into(), Icon::Image(synthesize_detailed_icon()));
+        app.icons.insert("b".into(), Icon::Image(synthesize_detailed_icon()));
+
+        let ra = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let rb = expected_tile_bounds(&app, test_hwnd.0, 1, 0.0);
+        let ca = [(ra[0] + ra[2]) * 0.5, (ra[1] + ra[3]) * 0.5];
+        let cb = [(rb[0] + rb[2]) * 0.5, (rb[1] + rb[3]) * 0.5];
+        let (settled_w, _, _) =
+            fixed_highlight_dims(rb[2] - rb[0], rb[3] - rb[1], app.dock.icon_size);
+
+        let bg_color = rgb(0, 0, 0);
+        app.motion.dock_highlight_hide();
+        app.paint_time = 0.0;
+        let base_px = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, bg_color);
+
+        // Glide A -> B so arrival at t=400 enters Expanding with squeeze ~0.95 and velocity[0] = 0.
+        app.motion.dock_highlight_to("a", ca, false, 0.0);
+        app.motion.tick(105.0);
+        app.motion.dock_highlight_to("b", cb, false, 200.0);
+        let base_left_x = |px: &[u8]| -> f64 {
+            let x_start = ((cb[0] - settled_w * 0.5) * dpi - 20.0).max(0.0) as usize;
+            let x_mid = (cb[0] * dpi).round() as usize;
+            let y_mid = (cb[1] * dpi).round() as usize;
+            let px_w = (w as f32 * dpi).ceil() as usize;
+            let mut weighted_pos = 0.0f64;
+            let mut total_diff = 0.0f64;
+            for x in x_start..x_mid {
+                let i = (y_mid * px_w + x) * 4;
+                let diff = (px[i].abs_diff(base_px[i]) as f64
+                    + px[i + 1].abs_diff(base_px[i + 1]) as f64
+                    + px[i + 2].abs_diff(base_px[i + 2]) as f64)
+                    / 3.0;
+                if diff > 1.0 {
+                    weighted_pos += x as f64 * diff;
+                    total_diff += diff;
+                    if total_diff > 180.0 {
+                        break;
+                    }
+                }
+            }
+            if total_diff > 0.0 { weighted_pos / total_diff } else { 0.0 }
+        };
+
+        // Sample at 120Hz (8.33ms) steps through Expanding (squeeze 0.95 -> ~1.0).
+        let mut prev_edge: Option<f64> = None;
+        let mut saw_subpixel_step = false;
+        let mut prev_ideal_left: Option<f32> = None;
+        for step in 0..=13 {
+            let t = 400.0 + step as f64 * (1000.0 / 120.0);
+            let sample = app.motion.dock_highlight_sample(t);
+            assert!(sample.velocity[0].abs() < 1e-4);
+            let ideal_left_px = (sample.center[0] - settled_w * sample.squeeze * 0.5) * dpi;
+            if let Some(pl) = prev_ideal_left {
+                let delta = ideal_left_px - pl;
+                if delta.abs() > 0.05 && delta.abs() < 0.95 {
+                    saw_subpixel_step = true;
+                }
+            }
+            prev_ideal_left = Some(ideal_left_px);
+
+            app.paint_time = t;
+            let px = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, bg_color);
+            let edge = base_left_x(&px);
+            if let Some(pe) = prev_edge {
+                assert!(
+                    edge <= pe + 0.08,
+                    "step={step} t={t:.2} squeeze={:.4}: highlight left edge regressed rightward ({pe:.3} -> {edge:.3})",
+                    sample.squeeze
+                );
+            }
+            prev_edge = Some(edge);
+        }
+        assert!(saw_subpixel_step, "expected subpixel left-edge steps during 120Hz expand");
+
+        // Verify exact settled alignment at squeeze == 1.0.
+        app.motion.tick(520.0);
+        let settled = app.motion.dock_highlight_sample(520.0);
+        assert_eq!(settled.phase, crate::motion::HighlightPhase::Settled);
+        assert!((settled.squeeze - 1.0).abs() < 1e-5);
+        app.paint_time = 520.0;
+        let settled_px = paint_highlight_test_frame(&mut app, test_hwnd.0, w, h, bg_color);
+        let settled_edge = base_left_x(&settled_px);
+        let expected_left_px = ((cb[0] - settled_w * 0.5) * dpi).round() as f64;
+        assert!(
+            (settled_edge - expected_left_px).abs() < 12.0,
+            "settled left edge {settled_edge:.2} far from expected {expected_left_px:.2}"
+        );
+    }
+}
+
+unsafe fn make_toolbar_test_app(hwnd: HWND, dpi: f32, light: bool, items: Vec<Item>) -> App {
+    let mut app = make_test_app(hwnd, dpi, light, items);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root");
+    app.packages = crate::widget_packages::Registry::discover(root);
+    app
+}
+
+#[test]
+fn toolbar_highlight_enter_glide_corridor_coalesce_and_exits() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 340);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("a", "Alpha"),
+            make_test_item("b", "Beta"),
+        ];
+        let cell = Box::new(RefCell::new(make_toolbar_test_app(
+            test_hwnd.0,
+            dpi,
+            false,
+            items,
+        )));
+        {
+            let mut app = cell.borrow_mut();
+            attach_child_edit(&mut app, test_hwnd.0);
+            assert_eq!(app.toolbar_count(), 5);
+            assert_eq!(app.toolbar_target_id(0).as_deref(), Some("__apps"));
+            assert_eq!(app.toolbar_target_id(1).as_deref(), Some("widget:calendar"));
+            assert_eq!(app.toolbar_target_id(2).as_deref(), Some("widget:notes"));
+            assert_eq!(app.toolbar_target_id(3).as_deref(), Some("widget:music"));
+            assert_eq!(app.toolbar_target_id(4).as_deref(), Some("__settings"));
+        }
+        SetWindowLongPtrW(
+            test_hwnd.0,
+            GWLP_USERDATA,
+            (&*cell as *const RefCell<App>) as isize,
+        );
+
+        let mut app = cell.borrow_mut();
+        set_app_clock_ms(&mut app, 1_000);
+        let header = app.header_layout(w);
+        assert!(!header.compact);
+        assert!((header.toolbar_step - 39.0).abs() < 1e-4);
+
+        let c0 = app.toolbar_button_center(w, 0);
+        let c1 = app.toolbar_button_center(w, 1);
+        let c2 = app.toolbar_button_center(w, 2);
+        let c3 = app.toolbar_button_center(w, 3);
+        let c4 = app.toolbar_button_center(w, 4);
+
+        // 1. Enter button 0 from outside -> Entering (opacity 0->1, squeeze 0.95->1.0 over 105ms),
+        //    preserving toolbar_rotation and toolbar hover alpha.
+        app.hover_tile(test_hwnd.0, c0);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), Some("__apps"));
+        let s_enter = app.motion.toolbar_highlight_sample(1_000.0);
+        assert_eq!(s_enter.phase, crate::motion::HighlightPhase::Entering);
+        assert!((s_enter.squeeze - crate::motion::HIGHLIGHT_SQUEEZE).abs() < 1e-4);
+        assert!(s_enter.opacity.abs() < 1e-4);
+        assert!((app.motion.toolbar_highlight_sample(1_106.0).opacity - 1.0).abs() < 1e-4);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_106.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+        assert!((app.motion.toolbar_rotation[&0].sample(1_600.0) - 60.0).abs() < 1e-4);
+        assert!((app.motion.toolbar[&0].sample(1_240.0) - 1.0).abs() < 1e-4);
+
+        // 2. Adjacent glide 0 -> 1, non-adjacent glide 1 -> 4, rapid sweep 4 -> 3 -> 2 -> 1 -> 0.
+        set_app_clock_ms(&mut app, 1_200);
+        app.hover_tile(test_hwnd.0, c1);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:calendar")
+        );
+        let glide_adj = app.motion.toolbar_highlight_sample(1_260.0);
+        assert_eq!(glide_adj.phase, crate::motion::HighlightPhase::Gliding);
+        assert!(glide_adj.center[0] > c0[0] && glide_adj.center[0] < c1[0]);
+        assert!(glide_adj.squeeze < 0.96);
+
+        // Zero dwell delay expand on arrival at +200ms -> Expanding -> Settled at +305ms.
+        let arr_adj = app.motion.toolbar_highlight_sample(1_420.0);
+        assert_eq!(arr_adj.phase, crate::motion::HighlightPhase::Expanding);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_506.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+
+        set_app_clock_ms(&mut app, 1_600);
+        app.hover_tile(test_hwnd.0, c4);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+        let glide_far = app.motion.toolbar_highlight_sample(1_700.0);
+        assert_eq!(glide_far.phase, crate::motion::HighlightPhase::Gliding);
+        assert!(glide_far.center[0] > c1[0] && glide_far.center[0] < c4[0]);
+
+        for (step, (btn, p)) in [(3usize, c3), (2, c2), (1, c1), (0, c0)]
+            .into_iter()
+            .enumerate()
+        {
+            set_app_clock_ms(&mut app, 1_720 + step as u64 * 25);
+            app.hover_tile(test_hwnd.0, p);
+            assert_eq!(
+                app.motion.toolbar_highlight_active_target_id(),
+                app.toolbar_target_id(btn).as_deref()
+            );
+        }
+        set_app_clock_ms(&mut app, 2_200);
+        let now = app.now();
+        app.motion.tick(now);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+        KillTimer(test_hwnd.0, interactions::MOTION_TIMER);
+        app.motion.timer_running = false;
+        app.motion.clock = None;
+
+        // 3. Gap coalescing: midpoint between buttons 0 and 1 has toolbar_hit == None
+        //    but toolbar_corridor_contains == true -> retains "__apps" in Settled state (not Exiting).
+        let gap_01 = [(c0[0] + c1[0]) * 0.5, header.toolbar_y];
+        let gap_01_b = [gap_01[0] + 0.5, header.toolbar_y];
+        assert_eq!(app.toolbar_hit(w, gap_01), None);
+        assert!(app.toolbar_corridor_contains(w, gap_01));
+        app.hover_tile(test_hwnd.0, gap_01);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), Some("__apps"));
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+        // Moving within the gap does not arm motion timer or exit highlight.
+        KillTimer(test_hwnd.0, interactions::MOTION_TIMER);
+        app.motion.timer_running = false;
+        app.motion.clock = None;
+        app.hover_tile(test_hwnd.0, gap_01_b);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), Some("__apps"));
+        assert!(!app.motion.timer_running, "gap-to-gap move must not arm exit timer");
+
+        // Re-entering button 0 from gap keeps "__apps" Settled (no glide restart).
+        app.hover_tile(test_hwnd.0, c0);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), Some("__apps"));
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+
+        // 4a. Exit when moving left into search input.
+        set_app_clock_ms(&mut app, 2_300);
+        app.hover_tile(test_hwnd.0, [120.0, 37.0]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(2_370.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(2_441.0).phase,
+            crate::motion::HighlightPhase::Hidden
+        );
+
+        // 4b. Exit when moving onto search clear button (non-empty query).
+        app.query = "alpha".into();
+        set_app_clock_ms(&mut app, 2_500);
+        app.hover_tile(test_hwnd.0, c0);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), Some("__apps"));
+        let clear_pt = [app.header_layout(w).clear_x, 37.0];
+        assert!(app.clear_hit(test_hwnd.0, clear_pt));
+        set_app_clock_ms(&mut app, 2_650);
+        app.hover_tile(test_hwnd.0, clear_pt);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(2_650.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+        app.query.clear();
+
+        // 4c. Exit when moving above corridor into HTCAPTION.
+        set_app_clock_ms(&mut app, 2_850);
+        app.hover_tile(test_hwnd.0, c1);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:calendar")
+        );
+        set_app_clock_ms(&mut app, 3_000);
+        app.hover_tile(test_hwnd.0, [c1[0], 10.0]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(3_000.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+
+        // 4d. Exit when moving down into the app grid (activates dock_highlight, exits toolbar_highlight).
+        set_app_clock_ms(&mut app, 3_200);
+        app.hover_tile(test_hwnd.0, c2);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:notes")
+        );
+        let r_tile0 = expected_tile_bounds(&app, test_hwnd.0, 0, 0.0);
+        let tile0_center = [(r_tile0[0] + r_tile0[2]) * 0.5, (r_tile0[1] + r_tile0[3]) * 0.5];
+        set_app_clock_ms(&mut app, 3_350);
+        app.hover_tile(test_hwnd.0, tile0_center);
+        assert_eq!(app.hover, Some(0));
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(3_350.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+        assert_eq!(app.motion.dock_highlight_active_target_id(), Some("a"));
+
+        // 4e. Exit when moving outside rounded dock window bounds (!inside).
+        set_app_clock_ms(&mut app, 3_600);
+        app.hover_tile(test_hwnd.0, c3);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:music")
+        );
+        set_app_clock_ms(&mut app, 3_750);
+        app.hover_tile(test_hwnd.0, [1.0, 1.0]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(3_750.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+
+        // 5. Direct WM_LBUTTONDOWN without prior hover activates toolbar_highlight and presses icon
+        //    without resetting highlight on repeated click.
+        app.cancel_pointer(test_hwnd.0);
+        app.motion.toolbar_highlight_hide();
+        set_app_clock_ms(&mut app, 4_000);
+        let lp = (((c4[0] * dpi).round() as isize) & 0xffff)
+            | ((((c4[1] * dpi).round() as isize) & 0xffff) << 16);
+        drop(app);
+        wndproc(test_hwnd.0, WM_LBUTTONDOWN, 0, lp);
+        {
+            let mut app = cell.borrow_mut();
+            assert_eq!(app.toolbar_pressed, Some(4));
+            assert_eq!(
+                app.motion.toolbar_highlight_active_target_id(),
+                Some("__settings")
+            );
+            assert!((app.motion.toolbar_press[&4].sample(4_140.0) - 0.88).abs() < 1e-4);
+            // Settle highlight, then press again -> stays Settled (no opacity reset / flicker).
+            app.motion.tick(4_200.0);
+            set_app_clock_ms(&mut app, 4_200);
+            assert_eq!(
+                app.motion.toolbar_highlight_sample(4_200.0).phase,
+                crate::motion::HighlightPhase::Settled
+            );
+        }
+        wndproc(test_hwnd.0, WM_LBUTTONUP, 0, lp);
+        if let Some(s_hwnd) = {
+            let app = cell.borrow();
+            (!app.settings.hwnd.is_null()).then_some(app.settings.hwnd)
+        } {
+            ShowWindow(s_hwnd, SW_HIDE);
+        }
+        wndproc(test_hwnd.0, WM_LBUTTONDOWN, 0, lp);
+        {
+            let app = cell.borrow();
+            assert_eq!(
+                app.motion.toolbar_highlight_sample(4_200.0).phase,
+                crate::motion::HighlightPhase::Settled
+            );
+            assert!((app.motion.toolbar_highlight_sample(4_200.0).opacity - 1.0).abs() < 1e-4);
+        }
+        wndproc(test_hwnd.0, WM_LBUTTONUP, 0, lp);
+        if let Some(s_hwnd) = {
+            let app = cell.borrow();
+            (!app.settings.hwnd.is_null()).then_some(app.settings.hwnd)
+        } {
+            DestroyWindow(s_hwnd);
+        }
+    }
+}
+
+#[test]
+fn toolbar_highlight_group_selection_guard_and_cancel_pointer_reactivation() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 340);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items = vec![
+            make_test_item("a", "Alpha"),
+            make_test_item("b", "Beta"),
+        ];
+        let mut app = make_toolbar_test_app(test_hwnd.0, dpi, false, items);
+        attach_child_edit(&mut app, test_hwnd.0);
+
+        let c0 = app.toolbar_button_center(w, 0);
+        let c3 = app.toolbar_button_center(w, 3);
+        let c4 = app.toolbar_button_center(w, 4);
+        let cancel_pt = [w as f32 - 135.0, 36.0];
+        let done_pt = [w as f32 - 58.0, 36.0];
+
+        // 1. Group selection Cancel/Done buttons overlap the wide toolbar band,
+        //    but must NEVER activate toolbar_highlight.
+        set_app_clock_ms(&mut app, 1_000);
+        app.hover_tile(test_hwnd.0, c4);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+
+        set_app_clock_ms(&mut app, 1_150);
+        app.begin_group_selection(test_hwnd.0, "a");
+        assert!(app.group_selection.is_some());
+        assert_eq!(app.pointer, [-1000., -1000.]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+
+        for pt in [c0, cancel_pt, done_pt, c3, c4] {
+            set_app_clock_ms(&mut app, 1_350);
+            app.hover_tile(test_hwnd.0, pt);
+            assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+            assert!(!app.motion.toolbar_highlight_sample(1_350.0).visible);
+        }
+        // c0 is outside Cancel/Done; cancel_pt activates Hit::Cancel; done_pt/c3/c4 activate Hit::Done.
+        app.hover_tile(test_hwnd.0, c0);
+        assert!(app.group_selection.as_ref().unwrap().hover.is_none());
+        app.hover_tile(test_hwnd.0, cancel_pt);
+        assert!(matches!(
+            app.group_selection.as_ref().unwrap().hover,
+            Some(group_selection::Hit::Cancel)
+        ));
+        app.hover_tile(test_hwnd.0, c4);
+        assert!(matches!(
+            app.group_selection.as_ref().unwrap().hover,
+            Some(group_selection::Hit::Done)
+        ));
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+
+        // Finishing group selection + re-hovering at exact same cursor position reactivates cleanly.
+        app.finish_group_selection(test_hwnd.0, false);
+        assert!(app.group_selection.is_none());
+        set_app_clock_ms(&mut app, 1_500);
+        app.hover_tile(test_hwnd.0, c4);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+
+        // 2. open_popup calls cancel_pointer -> resetting self.pointer + toolbar_hover_count/press + exit.
+        //    Closing popup and re-hovering at the EXACT same cursor position c4 must NOT hit stale pointer trap.
+        set_app_clock_ms(&mut app, 1_650);
+        app.open_popup(test_hwnd.0, popup::Kind::Add, c4);
+        assert!(app.popup.is_some());
+        assert_eq!(app.pointer, [-1000., -1000.]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert!((app.motion.toolbar_press[&4].sample(1_900.0) - 1.0).abs() < 1e-4);
+        app.close_popup(test_hwnd.0);
+        set_app_clock_ms(&mut app, 1_900);
+        app.hover_tile(test_hwnd.0, c4);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+        assert!(app.motion.toolbar_highlight_sample(1_900.0).visible);
+
+        // 3. start_resize hides toolbar_highlight immediately; after resize ends, re-hovering c4 reactivates.
+        set_app_clock_ms(&mut app, 2_100);
+        app.start_resize(test_hwnd.0, HTBOTTOMRIGHT, 0);
+        assert_eq!(app.pointer, [-1000., -1000.]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert!(!app.motion.toolbar_highlight_sample(2_100.0).visible);
+        app.resize_drag = None;
+        app.pending_resize = None;
+        crate::glass::set_resizing(test_hwnd.0, false);
+        ReleaseCapture();
+        set_app_clock_ms(&mut app, 2_200);
+        app.hover_tile(test_hwnd.0, c4);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+        assert!(app.motion.toolbar_highlight_sample(2_200.0).visible);
+
+        // 4. Hide("launcher") hides toolbar_highlight immediately and drops cached sprite.
+        let _ = app.toolbar_highlight_sprite();
+        assert!(app.toolbar_hl_sprite.is_some());
+        let _ = app.manage(crate::general::Action::Hide("launcher".into()));
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert!(!app.motion.toolbar_highlight_sample(2_200.0).visible);
+        assert!(app.toolbar_hl_sprite.is_none());
+    }
+}
+
+#[test]
+fn toolbar_highlight_compact_overlap_precedence() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (360, 340);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let items: Vec<Item> = (0..12)
+            .map(|i| make_test_item(&format!("c{i}"), &format!("Compact {i}")))
+            .collect();
+        let mut app = make_toolbar_test_app(test_hwnd.0, dpi, false, items);
+        app.dock.columns = 4;
+        attach_child_edit(&mut app, test_hwnd.0);
+
+        let header = app.header_layout(w);
+        assert!(header.compact);
+        assert!((header.toolbar_y - 86.0).abs() < 1e-4);
+        assert_eq!(app.grid_top(), 116);
+
+        // Scroll so row 0 occupies the 1-DIP overlap band [102, 103] (grid_top - 14 = 102).
+        app.scroll.max = 120.0;
+        app.scroll.snap(20.0);
+
+        let btn = 2usize;
+        let bx = app.toolbar_button_center(w, btn)[0];
+        // Verify raw overlap exists at y = 102.5 (toolbar_hit hits AND grid hit() hits).
+        for y in [102.0f32, 102.5, 103.0] {
+            assert_eq!(app.toolbar_hit(w, [bx, y]), Some(btn));
+            assert!(
+                app.hit(test_hwnd.0, bx as i32, y as i32).is_some(),
+                "expected raw grid hit at compact overlap y={y}"
+            );
+        }
+
+        // In the 1-DIP overlap [102, 103], hover_tile must activate ONLY toolbar_highlight,
+        // suppressing hover & dock_highlight.
+        set_app_clock_ms(&mut app, 1_000);
+        app.hover_tile(test_hwnd.0, [bx, 102.5]);
+        assert_eq!(app.hover, None);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:notes")
+        );
+        assert_eq!(app.motion.dock_highlight_active_target_id(), None);
+        assert!(!app.motion.dock_highlight_sample(1_000.0).visible);
+
+        // Moving 2.5 DIP down to y = 105.0 (past toolbar_y + 17 = 103) exits toolbar_highlight
+        // and activates dock_highlight on the tile underneath.
+        set_app_clock_ms(&mut app, 1_150);
+        app.hover_tile(test_hwnd.0, [bx, 105.0]);
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_150.0).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+        assert!(app.hover.is_some());
+        assert!(app.motion.dock_highlight_active_target_id().is_some());
+    }
+}
+
+#[test]
+fn toolbar_highlight_mid_glide_retarget_and_mid_exit_reentry_continuity() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let (w, h) = (560, 340);
+        let test_hwnd = TestHwnd::new(w, h, dpi);
+        let mut app = make_toolbar_test_app(test_hwnd.0, dpi, false, vec![]);
+        attach_child_edit(&mut app, test_hwnd.0);
+
+        let c0 = app.toolbar_button_center(w, 0);
+        let c1 = app.toolbar_button_center(w, 1);
+        let c3 = app.toolbar_button_center(w, 3);
+        let c4 = app.toolbar_button_center(w, 4);
+
+        // Enter button 0 and settle.
+        set_app_clock_ms(&mut app, 1_000);
+        app.hover_tile(test_hwnd.0, c0);
+        set_app_clock_ms(&mut app, 1_200);
+        let now = app.now();
+        app.motion.tick(now);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_200.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+
+        // Glide 0 -> 3, then mid-glide (+60ms) retarget same direction to 4.
+        set_app_clock_ms(&mut app, 1_250);
+        app.hover_tile(test_hwnd.0, c3);
+        set_app_clock_ms(&mut app, 1_310);
+        let t_pre = app.now();
+        let pre = app.motion.toolbar_highlight_sample(t_pre);
+        assert_eq!(pre.phase, crate::motion::HighlightPhase::Gliding);
+        assert!(pre.velocity[0] > 0.0);
+
+        app.hover_tile(test_hwnd.0, c4);
+        let t_post = app.now();
+        let post = app.motion.toolbar_highlight_sample(t_post);
+        assert_eq!(post.phase, crate::motion::HighlightPhase::Gliding);
+        assert!((post.center[0] - pre.center[0]).abs() < 0.2);
+        assert!(post.center[0] >= pre.center[0] - 1e-4);
+        assert!((post.velocity[0] - pre.velocity[0]).abs() < 0.02);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+
+        // Mid-glide reversal (+40ms) back to button 1: continuous center, zero initial kick (v0 == 0).
+        set_app_clock_ms(&mut app, 1_350);
+        let t_rev_pre = app.now();
+        let rev_pre = app.motion.toolbar_highlight_sample(t_rev_pre);
+        assert!(rev_pre.velocity[0] > 0.0);
+        app.hover_tile(test_hwnd.0, c1);
+        let t_rev_post = app.now();
+        let rev_post = app.motion.toolbar_highlight_sample(t_rev_post);
+        assert!((rev_post.center[0] - rev_pre.center[0]).abs() < 0.2);
+        assert!(rev_post.velocity[0].abs() < 1e-3);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("widget:calendar")
+        );
+
+        // Settle at button 1 (1350 + 200 + 105 = 1655).
+        set_app_clock_ms(&mut app, 1_700);
+        let now = app.now();
+        app.motion.tick(now);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_700.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+
+        // Exit -> mid-exit (+70ms) same-button re-entry resumes Entering in place continuously.
+        set_app_clock_ms(&mut app, 1_800);
+        app.hover_tile(test_hwnd.0, [100.0, 37.0]);
+        set_app_clock_ms(&mut app, 1_870);
+        let t_ex = app.now();
+        let ex_mid = app.motion.toolbar_highlight_sample(t_ex);
+        assert_eq!(ex_mid.phase, crate::motion::HighlightPhase::Exiting);
+        assert!((ex_mid.opacity - 0.5).abs() < 0.02);
+
+        app.hover_tile(test_hwnd.0, c1);
+        let t_re = app.now();
+        let re_same = app.motion.toolbar_highlight_sample(t_re);
+        assert_eq!(re_same.phase, crate::motion::HighlightPhase::Entering);
+        assert!((re_same.opacity - ex_mid.opacity).abs() < 0.02);
+        assert!((re_same.squeeze - ex_mid.squeeze).abs() < 0.02);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(1_976.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+
+        // Exit again -> mid-exit (+70ms) different-button re-entry (button 4) glides from c1 with cur.opacity -> 1.0.
+        set_app_clock_ms(&mut app, 2_000);
+        app.hover_tile(test_hwnd.0, [100.0, 37.0]);
+        set_app_clock_ms(&mut app, 2_070);
+        let t_ex2 = app.now();
+        let ex2 = app.motion.toolbar_highlight_sample(t_ex2);
+        app.hover_tile(test_hwnd.0, c4);
+        let t_re2 = app.now();
+        let re_diff = app.motion.toolbar_highlight_sample(t_re2);
+        assert_eq!(re_diff.phase, crate::motion::HighlightPhase::Gliding);
+        assert!((re_diff.center[0] - c1[0]).abs() < 0.2);
+        assert!((re_diff.opacity - ex2.opacity).abs() < 0.02);
+        assert!((app.motion.toolbar_highlight_sample(2_176.0).opacity - 1.0).abs() < 1e-4);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(2_376.0).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+    }
+}
+
+#[test]
+fn toolbar_highlight_layout_pin_sync_and_140ms_exit_timer_arming() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    render::clear_caches();
+
+    unsafe {
+        let dpi = 1.0f32;
+        let test_hwnd = TestHwnd::new(560, 340, dpi);
+        let mut app = make_toolbar_test_app(test_hwnd.0, dpi, false, vec![]);
+        attach_child_edit(&mut app, test_hwnd.0);
+
+        // 1. Hover "widget:notes" in wide mode and settle.
+        let wide_notes = app.toolbar_button_center(560, 2);
+        set_app_clock_ms(&mut app, 1_000);
+        app.hover_tile(test_hwnd.0, wide_notes);
+        set_app_clock_ms(&mut app, 1_700);
+        app.motion_tick(test_hwnd.0);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Settled
+        );
+        assert!(!app.motion.timer_running);
+
+        // Resize wide (560) -> compact (360) and sync: semantic ID "widget:notes" stays Settled
+        // and updates to compact center (y = 85.0).
+        SetWindowPos(test_hwnd.0, null_mut(), -20000, -20000, 360, 360, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let now = app.now();
+        app.sync_toolbar_highlight(test_hwnd.0, now);
+        let compact_notes = app.toolbar_button_center(360, 2);
+        let s_compact = app.motion.toolbar_highlight_sample(app.now());
+        assert_eq!(s_compact.phase, crate::motion::HighlightPhase::Settled);
+        assert_eq!(s_compact.target_id.as_deref(), Some("widget:notes"));
+        assert!((s_compact.center[0] - compact_notes[0]).abs() < 1e-4);
+        assert!((s_compact.center[1] - compact_notes[1]).abs() < 1e-4);
+        assert!((s_compact.center[1] - 85.0).abs() < 1e-4);
+
+        // Resize back to wide (560).
+        SetWindowPos(test_hwnd.0, null_mut(), -20000, -20000, 560, 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let now = app.now();
+        app.sync_toolbar_highlight(test_hwnd.0, now);
+
+        // 2. Unpinning an earlier widget ("calendar") shifts "widget:notes" index 2 -> 1
+        //    and syncs its center cleanly.
+        let _ = app.manage(crate::general::Action::Pin("calendar".into(), false));
+        assert_eq!(app.toolbar_count(), 4);
+        let shifted_notes = app.toolbar_button_center(560, 1);
+        let s_shifted = app.motion.toolbar_highlight_sample(app.now());
+        assert_eq!(s_shifted.target_id.as_deref(), Some("widget:notes"));
+        assert!((s_shifted.center[0] - shifted_notes[0]).abs() < 1e-4);
+
+        // 3. Unpinning the ACTIVE widget ("notes") while timer_running == false must transition
+        //    into Exiting AND arm the 140ms motion timer, then settle to Hidden at +140ms.
+        //    Simulate unpinning from General Settings while pointer is outside the toolbar
+        //    (otherwise a remaining button shifting into self.pointer would naturally re-hover).
+        app.pointer = [-1000., -1000.];
+        set_app_clock_ms(&mut app, 2_500);
+        app.motion_tick(test_hwnd.0);
+        assert!(!app.motion.timer_running);
+        let _ = app.manage(crate::general::Action::Pin("notes".into(), false));
+        assert_eq!(app.motion.toolbar_highlight_active_target_id(), None);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Exiting
+        );
+        assert!(
+            app.motion.timer_running,
+            "unpinning active toolbar button must arm motion timer for 140ms exit fade"
+        );
+        set_app_clock_ms(&mut app, 2_645);
+        app.motion_tick(test_hwnd.0);
+        assert_eq!(
+            app.motion.toolbar_highlight_sample(app.now()).phase,
+            crate::motion::HighlightPhase::Hidden
+        );
+        assert!(!app.motion.timer_running);
+
+        // 4. Pinning a new widget ("clock") while "__settings" is active keeps semantic tracking.
+        let settings_before = app.toolbar_button_center(560, app.toolbar_count() - 1);
+        set_app_clock_ms(&mut app, 2_700);
+        app.hover_tile(test_hwnd.0, settings_before);
+        assert_eq!(
+            app.motion.toolbar_highlight_active_target_id(),
+            Some("__settings")
+        );
+        set_app_clock_ms(&mut app, 3_400);
+        app.motion_tick(test_hwnd.0);
+        let _ = app.manage(crate::general::Action::Pin("clock".into(), true));
+        let settings_after = app.toolbar_button_center(560, app.toolbar_count() - 1);
+        let s_settings = app.motion.toolbar_highlight_sample(app.now());
+        assert_eq!(s_settings.target_id.as_deref(), Some("__settings"));
+        assert!((s_settings.center[0] - settings_after[0]).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn toolbar_highlight_render_isolation_dpi_zero_gdi_and_header_key_parity() {
+    let _ui = crate::native_ui_test_lock();
+    let _runtime = render::Runtime::start().unwrap();
+    let _reset = M4GlobalReset::enter(false, true, false);
+    let _capture = crate::compositor::test_capture::start();
+    render::clear_caches();
+
+    let dir = std::env::temp_dir().join(format!("lumen-tbhl-render-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wall_path = dir.join("wall.png");
+    write_solid_wallpaper_png(&wall_path, 640, 480, [24, 32, 48, 255]);
+
+    for (dpi, w, h, light) in [
+        (1.0f32, 560i32, 320i32, false),
+        (1.75f32, 560i32, 320i32, true),
+        (1.75f32, 360i32, 340i32, false),
+    ] {
+        unsafe {
+            let test_hwnd = LayeredHwnd::new(40, 40, w, h, dpi);
+            let items = vec![
+                make_test_item("app0", "Alpha"),
+                make_test_item("app1", "Beta"),
+            ];
+            let mut app = make_toolbar_test_app(test_hwnd.0, dpi, light, items);
+            app.glass = Rc::new(RefCell::new(Glass::fixture_multi_monitor(
+                vec![([0, 0, 1920, 1080], Some(wall_path.clone()))],
+                10,
+                light,
+                0,
+                10.0,
+                dpi,
+            )));
+            for id in ["app0", "app1"] {
+                app.icons
+                    .insert(id.into(), Icon::Image(synthesize_detailed_icon()));
+            }
+            attach_child_edit(&mut app, test_hwnd.0);
+
+            let px_w = (w as f32 * dpi).ceil() as usize;
+            let px_h = (h as f32 * dpi).ceil() as usize;
+
+            // 1. First toolbar_highlight_sprite creation uses pure software SDF (zero GDI+).
+            assert!(app.toolbar_hl_sprite.is_none());
+            let _ = render::take_cost();
+            assert!(app.toolbar_highlight_sprite().is_some());
+            let cold_sprite_cost = render::take_cost();
+            assert_eq!(
+                [cold_sprite_cost[0], cold_sprite_cost[1]],
+                [0, 0],
+                "dpi={dpi} w={w}: first toolbar_highlight_sprite created GDI+ graphics: {cold_sprite_cost:?}"
+            );
+
+            // Both steady blit_alpha (squeeze=1.0) and squeezed blit_scaled_alpha create zero GDI+.
+            {
+                let mut spr_buf = crate::compositor::Buffer::plain(80, 80, dpi).unwrap();
+                spr_buf.pixels_mut().fill(0);
+                let sprite = app.toolbar_highlight_sprite().unwrap();
+                let _ = render::take_cost();
+                {
+                    let batch = render::Batch::new(spr_buf.dc, dpi);
+                    assert!(batch.blit_alpha(sprite, [10.0, 10.0, 40.0, 40.0], 0.5, true));
+                    assert!(batch.blit_scaled_alpha(
+                        sprite,
+                        [10.0, 10.0, 38.5, 38.5],
+                        [24.25, 24.25],
+                        1.0,
+                        0.4,
+                    ));
+                }
+                let blit_cost = render::take_cost();
+                assert_eq!(
+                    [blit_cost[0], blit_cost[1]],
+                    [0, 0],
+                    "dpi={dpi} w={w}: toolbar highlight batch blit must create zero GDI+ graphics"
+                );
+            }
+            // Clear sprite again so full App::paint tests cold sprite generation too.
+            app.toolbar_hl_sprite = None;
+
+            // 2. Hidden baseline paints + fast_header_key / header_key canonical :tbhl:0 parity.
+            set_app_clock_ms(&mut app, 10_000);
+            app.paint(test_hwnd.0);
+            let hidden_key_1 = app.list_base_key.clone();
+            assert!(
+                hidden_key_1.ends_with(":tbhl:0"),
+                "dpi={dpi} w={w}: expected canonical :tbhl:0 on hidden paint, got {hidden_key_1}"
+            );
+            let base_px = crate::compositor::test_capture::get(test_hwnd.0)
+                .expect("captured hidden baseline")
+                .bgra;
+
+            // Warm second Hidden paint hits fast_reused_header with zero GDI+ graphics.
+            set_app_clock_ms(&mut app, 10_050);
+            let _ = render::take_cost();
+            app.paint(test_hwnd.0);
+            let warm_hidden_cost = render::take_cost();
+            assert_eq!(
+                [warm_hidden_cost[0], warm_hidden_cost[1]],
+                [0, 0],
+                "dpi={dpi} w={w}: warm hidden frame created GDI+ graphics: {warm_hidden_cost:?}"
+            );
+            assert_eq!(app.list_base_key, hidden_key_1);
+
+            let c0 = app.toolbar_button_center(w, 0);
+            let c3 = app.toolbar_button_center(w, 3);
+
+            // 3. Enter button 0 -> list_base_key invalidates with :tbhl:1:...
+            set_app_clock_ms(&mut app, 10_100);
+            app.hover_tile(test_hwnd.0, c0);
+            set_app_clock_ms(&mut app, 10_130);
+            app.paint(test_hwnd.0);
+            assert!(app.toolbar_hl_sprite.is_some());
+            let enter_key = app.list_base_key.clone();
+            assert!(enter_key.contains(":tbhl:1:"));
+            assert_ne!(enter_key, hidden_key_1);
+
+            // Settle at button 0, then glide 0 -> 3 and sample two mid-glide frames.
+            set_app_clock_ms(&mut app, 10_300);
+            let now = app.now();
+            app.motion.tick(now);
+            app.hover_tile(test_hwnd.0, c3);
+
+            set_app_clock_ms(&mut app, 10_360);
+            app.paint(test_hwnd.0);
+            let glide_key_1 = app.list_base_key.clone();
+            let glide_s1 = app.motion.toolbar_highlight_sample(10_360.0);
+            let glide_px_1 = crate::compositor::test_capture::get(test_hwnd.0)
+                .expect("captured glide frame 1")
+                .bgra;
+
+            set_app_clock_ms(&mut app, 10_410);
+            app.paint(test_hwnd.0);
+            let glide_key_2 = app.list_base_key.clone();
+            assert!(glide_key_1.contains(":tbhl:1:"));
+            assert!(glide_key_2.contains(":tbhl:1:"));
+            assert_ne!(
+                glide_key_1, glide_key_2,
+                "dpi={dpi} w={w}: list_base_key must invalidate on each active glide frame"
+            );
+
+            // Mid-glide pixel isolation: highlight pixels appear in the inter-button corridor
+            // around glide_s1.center and ZERO pixels change in the app grid below grid_top.
+            let mid_x0 = ((glide_s1.center[0] - 18.0) * dpi).floor().max(0.0) as usize;
+            let mid_x1 = ((glide_s1.center[0] + 18.0) * dpi).ceil().min(px_w as f32) as usize;
+            let mid_y0 = ((glide_s1.center[1] - 18.0) * dpi).floor().max(0.0) as usize;
+            let mid_y1 = ((glide_s1.center[1] + 18.0) * dpi).ceil().min(px_h as f32) as usize;
+            let mut mid_corridor_diffs = 0usize;
+            for y in mid_y0..mid_y1 {
+                for x in mid_x0..mid_x1 {
+                    let i = (y * px_w + x) * 4;
+                    let d = glide_px_1[i].abs_diff(base_px[i]) as u32
+                        + glide_px_1[i + 1].abs_diff(base_px[i + 1]) as u32
+                        + glide_px_1[i + 2].abs_diff(base_px[i + 2]) as u32;
+                    if d > 2 {
+                        mid_corridor_diffs += 1;
+                    }
+                }
+            }
+            assert!(
+                mid_corridor_diffs > 40,
+                "dpi={dpi} w={w}: expected visible gliding highlight circle around {:?}, got {mid_corridor_diffs} diff px",
+                glide_s1.center
+            );
+            let grid_y0 = (app.grid_top() as f32 * dpi).ceil() as usize;
+            assert_eq!(
+                pixel_diff_bbox(
+                    &glide_px_1[grid_y0 * px_w * 4..],
+                    &base_px[grid_y0 * px_w * 4..],
+                    px_w,
+                    px_h - grid_y0,
+                    2,
+                ),
+                None,
+                "dpi={dpi} w={w}: toolbar glide leaked into app grid"
+            );
+
+            // 4. Settle completely (past 600ms icon rotation on button 0 so only button 3 is active):
+            //    fast_header_key stabilizes, warm paint hits fast_reused_header with 0 GDI+,
+            //    and diff pixels are strictly confined inside button 3's 30x30 circle (+3 DIP margin).
+            set_app_clock_ms(&mut app, 11_100);
+            let now = app.now();
+            app.motion.tick(now);
+            app.paint(test_hwnd.0);
+            let settled_key_1 = app.list_base_key.clone();
+            let settled_px = crate::compositor::test_capture::get(test_hwnd.0)
+                .expect("captured settled frame")
+                .bgra;
+            set_app_clock_ms(&mut app, 11_150);
+            let _ = render::take_cost();
+            app.paint(test_hwnd.0);
+            let warm_settled_cost = render::take_cost();
+            assert_eq!(
+                [warm_settled_cost[0], warm_settled_cost[1]],
+                [0, 0],
+                "dpi={dpi} w={w}: warm settled frame created GDI+ graphics: {warm_settled_cost:?}"
+            );
+            assert_eq!(app.list_base_key, settled_key_1);
+
+            let diff_box = pixel_diff_bbox(&settled_px, &base_px, px_w, px_h, 2)
+                .expect("settled toolbar highlight must produce visible pixel diff");
+            let x0_exp = ((c3[0] - 18.0) * dpi).floor().max(0.0) as usize;
+            let y0_exp = ((c3[1] - 18.0) * dpi).floor().max(0.0) as usize;
+            let x1_exp = ((c3[0] + 18.0) * dpi).ceil().min(px_w as f32) as usize;
+            let y1_exp = ((c3[1] + 18.0) * dpi).ceil().min(px_h as f32) as usize;
+            assert!(
+                diff_box[0] >= x0_exp
+                    && diff_box[1] >= y0_exp
+                    && diff_box[2] <= x1_exp
+                    && diff_box[3] <= y1_exp,
+                "dpi={dpi} w={w}: settled toolbar diff {diff_box:?} escaped circle bounds [{x0_exp}, {y0_exp}, {x1_exp}, {y1_exp}]"
+            );
+
+            // 5. Exit -> active :tbhl:1:... during fade, then stabilizes back to exact canonical :tbhl:0.
+            set_app_clock_ms(&mut app, 11_200);
+            app.hover_tile(test_hwnd.0, [100.0, 37.0]);
+            set_app_clock_ms(&mut app, 11_270);
+            app.paint(test_hwnd.0);
+            assert!(app.list_base_key.contains(":tbhl:1:"));
+            assert_ne!(app.list_base_key, settled_key_1);
+
+            set_app_clock_ms(&mut app, 11_900);
+            let now = app.now();
+            app.motion.tick(now);
+            app.paint(test_hwnd.0);
+            assert_eq!(
+                app.list_base_key, hidden_key_1,
+                "dpi={dpi} w={w}: post-exit list_base_key must return to exact canonical hidden token"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

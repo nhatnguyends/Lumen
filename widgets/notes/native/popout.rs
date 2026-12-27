@@ -154,16 +154,19 @@ thread_local! {
 
 pub(super) unsafe fn register_board(hwnd: HWND, root: PathBuf) {
     MANAGER.with(|m| {
-        let mut m = m.borrow_mut();
-        if !m.boards.iter().any(|(h, _)| *h == hwnd) {
-            m.boards.push((hwnd, root));
+        if let Ok(mut m) = m.try_borrow_mut() {
+            if !m.boards.iter().any(|(h, _)| *h == hwnd) {
+                m.boards.push((hwnd, root));
+            }
         }
     });
 }
 
 pub(super) unsafe fn unregister_board(hwnd: HWND, root: &Path, smoke: bool) {
     let to_drop = MANAGER.with(|m| {
-        let mut m = m.borrow_mut();
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return Vec::new();
+        };
         m.boards.retain(|(h, _)| *h != hwnd && IsWindow(*h) != 0);
         m.queues.remove(&(hwnd as usize));
         let has_peer = m.boards.iter().any(|(_, r)| r == root);
@@ -186,20 +189,20 @@ pub(super) unsafe fn unregister_board(hwnd: HWND, root: &Path, smoke: bool) {
 
 pub(super) fn take_commands(hwnd: HWND) -> Vec<Command> {
     MANAGER.with(|m| {
-        m.borrow_mut()
-            .queues
-            .remove(&(hwnd as usize))
+        m.try_borrow_mut()
+            .ok()
+            .and_then(|mut m| m.queues.remove(&(hwnd as usize)))
             .unwrap_or_default()
     })
 }
 
 pub(super) fn is_open(id: &str) -> bool {
-    MANAGER.with(|m| {
-        m.borrow()
-            .windows
-            .get(id)
-            .is_some_and(|w| unsafe { IsWindow(w.hwnd) != 0 })
-    })
+    let hwnd = MANAGER.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|m| m.windows.get(id).map(|w| w.hwnd))
+    });
+    hwnd.is_some_and(|h| !h.is_null() && unsafe { IsWindow(h) != 0 })
 }
 
 pub(super) unsafe fn open(
@@ -209,23 +212,30 @@ pub(super) unsafe fn open(
     inspect: bool,
     _smoke: bool,
 ) -> Result<HWND, String> {
-    if let Some(existing_hwnd) = MANAGER.with(|m| {
-        m.borrow()
-            .windows
-            .get(&note.id)
-            .filter(|w| IsWindow(w.hwnd) != 0)
-            .map(|w| w.hwnd)
-    }) {
+    let existing_hwnd = MANAGER.with(|m| {
+        m.try_borrow().ok().and_then(|m| {
+            m.windows
+                .get(&note.id)
+                .filter(|w| IsWindow(w.hwnd) != 0)
+                .map(|w| w.hwnd)
+        })
+    });
+    if let Some(existing_hwnd) = existing_hwnd {
         ensure_topmost(existing_hwnd);
         ShowWindow(existing_hwnd, SW_SHOW);
         SetForegroundWindow(existing_hwnd);
-        MANAGER.with(|m| {
-            if let Some(w) = m.borrow().windows.get(&note.id) {
-                if let Ok(s) = w.state.try_borrow() {
-                    SetFocus(s.edit);
-                }
-            }
+        let edit_hwnd = MANAGER.with(|m| {
+            m.try_borrow().ok().and_then(|m| {
+                m.windows
+                    .get(&note.id)
+                    .and_then(|w| w.state.try_borrow().ok().map(|s| s.edit))
+            })
         });
+        if let Some(edit_hwnd) = edit_hwnd {
+            if !edit_hwnd.is_null() {
+                SetFocus(edit_hwnd);
+            }
+        }
         return Ok(existing_hwnd);
     }
 
@@ -233,7 +243,9 @@ pub(super) unsafe fn open(
     register(CLASS, Some(popout_proc));
     register(INPUT_CLASS, Some(input_host_proc));
 
-    let open_count = MANAGER.with(|m| m.borrow().windows.len()) as i32;
+    let open_count = MANAGER.with(|m| {
+        m.try_borrow().map(|m| m.windows.len()).unwrap_or(0)
+    }) as i32;
     let saved = note.popout.clone();
     let (pos, dip_size) = if let Some(p) = &saved {
         (
@@ -452,42 +464,51 @@ pub(super) unsafe fn open(
     ensure_topmost(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    {
-        let mut s = state.borrow_mut();
-        s.paint();
-        SetFocus(s.edit);
-        SetTimer(s.hwnd, CARET_TIMER, editor::blink_ms(), None);
-        let bounds = s.current_bounds(true);
-        let root_clone = s.root.clone();
-        let id_clone = s.note.id.clone();
+    PopoutState::paint_and_pace(&state);
+    let post_open = state.try_borrow_mut().ok().map(|s| {
+        (
+            s.edit,
+            s.current_bounds(true),
+            s.root.clone(),
+            s.note.id.clone(),
+        )
+    });
+    if let Some((edit_hwnd, bounds, root_clone, id_clone)) = post_open {
+        SetFocus(edit_hwnd);
+        SetTimer(hwnd, CARET_TIMER, editor::blink_ms(), None);
         MANAGER.with(|m| {
-            let mut m = m.borrow_mut();
-            m.emit(
-                &root_clone,
-                Command::UpdateBounds {
-                    id: id_clone,
-                    bounds,
-                },
-            );
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.emit(
+                    &root_clone,
+                    Command::UpdateBounds {
+                        id: id_clone,
+                        bounds,
+                    },
+                );
+            }
         });
     }
 
     MANAGER.with(|m| {
-        m.borrow_mut().windows.insert(
-            note_id,
-            PopoutWindow {
-                hwnd,
-                root: root.to_path_buf(),
-                state,
-            },
-        );
+        if let Ok(mut m) = m.try_borrow_mut() {
+            m.windows.insert(
+                note_id,
+                PopoutWindow {
+                    hwnd,
+                    root: root.to_path_buf(),
+                    state,
+                },
+            );
+        }
     });
     Ok(hwnd)
 }
 
 pub(super) unsafe fn sync_note(note: &model::Note) {
     let target = MANAGER.with(|m| {
-        let m = m.borrow();
+        let Ok(m) = m.try_borrow() else {
+            return None;
+        };
         m.windows
             .get(&note.id)
             .filter(|w| IsWindow(w.hwnd) != 0)
@@ -537,7 +558,11 @@ pub(super) unsafe fn sync_note(note: &model::Note) {
 }
 
 pub(super) unsafe fn close(id: &str) {
-    let entry = MANAGER.with(|m| m.borrow_mut().windows.remove(id));
+    let entry = MANAGER.with(|m| {
+        m.try_borrow_mut()
+            .ok()
+            .and_then(|mut m| m.windows.remove(id))
+    });
     if let Some(w) = entry {
         if let Ok(mut s) = w.state.try_borrow_mut() {
             s.closing = true;
@@ -546,15 +571,16 @@ pub(super) unsafe fn close(id: &str) {
             let root = s.root.clone();
             drop(s);
             MANAGER.with(|m| {
-                let mut m = m.borrow_mut();
-                m.emit(
-                    &root,
-                    Command::UpdateBounds {
-                        id: id.to_string(),
-                        bounds,
-                    },
-                );
-                m.emit(&root, Command::Closed(id.to_string()));
+                if let Ok(mut m) = m.try_borrow_mut() {
+                    m.emit(
+                        &root,
+                        Command::UpdateBounds {
+                            id: id.to_string(),
+                            bounds,
+                        },
+                    );
+                    m.emit(&root, Command::Closed(id.to_string()));
+                }
             });
         }
         drop(w);
@@ -563,7 +589,11 @@ pub(super) unsafe fn close(id: &str) {
 
 pub(super) fn close_for_delete(board_hwnd: HWND, id: &str) -> Vec<String> {
     let mut images = Vec::new();
-    let entry = MANAGER.with(|m| m.borrow_mut().windows.remove(id));
+    let entry = MANAGER.with(|m| {
+        m.try_borrow_mut()
+            .ok()
+            .and_then(|mut m| m.windows.remove(id))
+    });
     if let Some(w) = entry {
         if let Ok(mut s) = w.state.try_borrow_mut() {
             s.closing = true;
@@ -578,20 +608,21 @@ pub(super) fn close_for_delete(board_hwnd: HWND, id: &str) -> Vec<String> {
         drop(w);
     }
     MANAGER.with(|m| {
-        let mut m = m.borrow_mut();
-        if let Some(queue) = m.queues.get_mut(&(board_hwnd as usize)) {
-            queue.retain(|cmd| match cmd {
-                Command::UpdateNote(n) if n.id == id => {
-                    for img in &n.images {
-                        if !images.contains(img) {
-                            images.push(img.clone());
+        if let Ok(mut m) = m.try_borrow_mut() {
+            if let Some(queue) = m.queues.get_mut(&(board_hwnd as usize)) {
+                queue.retain(|cmd| match cmd {
+                    Command::UpdateNote(n) if n.id == id => {
+                        for img in &n.images {
+                            if !images.contains(img) {
+                                images.push(img.clone());
+                            }
                         }
+                        false
                     }
-                    false
-                }
-                Command::UpdateBounds { id: bid, .. } if bid == id => false,
-                _ => true,
-            });
+                    Command::UpdateBounds { id: bid, .. } if bid == id => false,
+                    _ => true,
+                });
+            }
         }
     });
     images
@@ -651,7 +682,9 @@ unsafe fn ensure_topmost(hwnd: HWND) {
 
 unsafe fn finish_close(id: &str, bounds: model::PopoutBounds) {
     let removed = MANAGER.with(|m| {
-        let mut m = m.borrow_mut();
+        let Ok(mut m) = m.try_borrow_mut() else {
+            return None;
+        };
         let entry = m.windows.remove(id);
         if let Some(root) = entry.as_ref().map(|e| e.root.clone()) {
             m.emit(
@@ -1124,7 +1157,9 @@ impl PopoutState {
         let root = self.root.clone();
         let note = self.note.clone();
         MANAGER.with(|m| {
-            m.borrow_mut().emit(&root, Command::UpdateNote(note));
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.emit(&root, Command::UpdateNote(note));
+            }
         });
     }
 
@@ -1133,8 +1168,9 @@ impl PopoutState {
         let root = self.root.clone();
         let id = self.note.id.clone();
         MANAGER.with(|m| {
-            m.borrow_mut()
-                .emit(&root, Command::UpdateBounds { id, bounds });
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.emit(&root, Command::UpdateBounds { id, bounds });
+            }
         });
     }
 
@@ -1143,12 +1179,14 @@ impl PopoutState {
         GetWindowRect(self.hwnd, &mut r);
         let root = self.root.clone();
         MANAGER.with(|m| {
-            m.borrow_mut().emit(
-                &root,
-                Command::CreateNew {
-                    anchor_rect: [r.left, r.top, r.right, r.bottom],
-                },
-            );
+            if let Ok(mut m) = m.try_borrow_mut() {
+                m.emit(
+                    &root,
+                    Command::CreateNew {
+                        anchor_rect: [r.left, r.top, r.right, r.bottom],
+                    },
+                );
+            }
         });
     }
 
@@ -1368,7 +1406,32 @@ impl PopoutState {
         }
     }
 
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+
+    unsafe fn paint_and_pace(cell: &RefCell<PopoutState>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+
+    unsafe fn paint_inner(&mut self) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let mut ps: PAINTSTRUCT = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -1389,7 +1452,7 @@ impl PopoutState {
             .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, RADIUS))
         else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
 
         let [w, _h] = self.dimensions();
@@ -1420,7 +1483,7 @@ impl PopoutState {
                 .or_else(|| Buffer::plain(r.right, r.bottom, self.dpi))
             else {
                 EndPaint(self.hwnd, &ps);
-                return;
+                return None;
             };
             // Opaque dark base + widget card tint (78/255) + Lumen glass_surface + coating.
             let base_brush = CreateSolidBrush(rgb(36, 40, 46));
@@ -1730,19 +1793,39 @@ impl PopoutState {
             }
         }
 
-        if IsWindowVisible(self.hwnd) != 0 && scrolling && self.drag_move.is_none() {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
-        }
+        (IsWindowVisible(self.hwnd) != 0 && scrolling && self.drag_move.is_none())
+            .then_some(frame_started)
     }
 }
 
+unsafe fn live_state<'a>(
+    hwnd: HWND,
+    ptr: *const RefCell<PopoutState>,
+) -> Option<std::cell::RefMut<'a, PopoutState>> {
+    if hwnd.is_null()
+        || IsWindow(hwnd) == 0
+        || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize
+    {
+        return None;
+    }
+    (*ptr).try_borrow_mut().ok()
+}
+
+unsafe fn live_state_ref<'a>(
+    hwnd: HWND,
+    ptr: *const RefCell<PopoutState>,
+) -> Option<std::cell::Ref<'a, PopoutState>> {
+    if hwnd.is_null()
+        || IsWindow(hwnd) == 0
+        || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize
+    {
+        return None;
+    }
+    (*ptr).try_borrow().ok()
+}
+
 unsafe fn step_drag_move(hwnd: HWND, ptr: *const RefCell<PopoutState>) -> bool {
-    let Ok(mut s) = (*ptr).try_borrow_mut() else {
+    let Some(mut s) = live_state(hwnd, ptr) else {
         return false;
     };
     let Some(d) = s.drag_move.as_mut() else {
@@ -1776,7 +1859,7 @@ unsafe fn step_drag_move(hwnd: HWND, ptr: *const RefCell<PopoutState>) -> bool {
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    if let Ok(mut s) = (*ptr).try_borrow_mut() {
+    if let Some(mut s) = live_state(hwnd, ptr) {
         if s.shadow.is_none() {
             s.shadow = shadow;
         }
@@ -1786,7 +1869,7 @@ unsafe fn step_drag_move(hwnd: HWND, ptr: *const RefCell<PopoutState>) -> bool {
 
 unsafe fn finish_drag_move(hwnd: HWND, ptr: *const RefCell<PopoutState>) {
     let _ = step_drag_move(hwnd, ptr);
-    let Ok(mut s) = (*ptr).try_borrow_mut() else {
+    let Some(mut s) = live_state(hwnd, ptr) else {
         return;
     };
     if s.drag_move.take().is_none() {
@@ -1941,7 +2024,19 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_PAINT => {
-            s.paint();
+            let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+            drop(s);
+            if let Some((frame_started, mut frame_queued)) = pace {
+                crate::motion::pace_vsync(
+                    hwnd,
+                    frame_started,
+                    &mut frame_queued,
+                    crate::motion::VSYNC_FRAME,
+                );
+                if let Some(mut s) = live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+            }
             0
         }
         WM_COMMAND if (w >> 16) as u32 == EN_CHANGE => {
@@ -2050,15 +2145,22 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
-            if s.drag_move.is_some() {
+            let was_drag = s.drag_move.is_some();
+            if was_drag {
                 s.pressed = None;
-                drop(s);
+            }
+            drop(s);
+            ReleaseCapture();
+            if was_drag {
                 finish_drag_move(hwnd, ptr);
                 return 0;
             }
+            let Some(mut s) = live_state(hwnd, ptr) else {
+                return 0;
+            };
             if s.scrollbar_drag.take().is_some() {
                 s.pressed = None;
+                drop(s);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
@@ -2068,6 +2170,7 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if pressed.is_some() && pressed == hit {
                 s.handle_action(pressed.unwrap());
             } else {
+                drop(s);
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -2082,15 +2185,20 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 s.drag_dirty = false;
                 drop(s);
                 let _ = step_drag_move(hwnd, ptr);
-                if let Ok(mut s) = (*ptr).try_borrow_mut() {
-                    if s.drag_move.is_some() {
-                        SetTimer(hwnd, DRAG_TIMER, crate::motion::frame_interval_ms(), None);
-                        crate::motion::pace_vsync(
-                            hwnd,
-                            started,
-                            &mut s.drag_frame_queued,
-                            crate::motion::VSYNC_FRAME,
-                        );
+                let drag_queued = live_state_ref(hwnd, ptr)
+                    .and_then(|s| s.drag_move.is_some().then_some(s.drag_frame_queued));
+                if let Some(mut queued) = drag_queued {
+                    SetTimer(hwnd, DRAG_TIMER, crate::motion::frame_interval_ms(), None);
+                    crate::motion::pace_vsync(
+                        hwnd,
+                        started,
+                        &mut queued,
+                        crate::motion::VSYNC_FRAME,
+                    );
+                    if let Some(mut s) = live_state(hwnd, ptr) {
+                        if s.drag_move.is_some() {
+                            s.drag_frame_queued = queued;
+                        }
                     }
                 }
                 return 0;
@@ -2140,10 +2248,10 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 let st = &mut *s;
                 crate::widget_interaction::exit_size_move(hwnd, &mut st.moving, &mut st.resizing);
             }
+            drop(s);
             if msg == WM_CANCELMODE {
                 ReleaseCapture();
                 InvalidateRect(hwnd, null(), 0);
-                drop(s);
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             InvalidateRect(hwnd, null(), 0);
@@ -2159,11 +2267,17 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             0
         }
         WM_TIMER if w == ANIMATE_TIMER => {
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
+            let Some(mut s) = live_state(hwnd, ptr) else {
+                return 0;
+            };
+            s.frame_queued = frame_queued;
             if !s.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -2193,14 +2307,19 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     s.drag_dirty = false;
                     drop(s);
                     let _ = step_drag_move(hwnd, ptr);
-                    if let Ok(mut s) = (*ptr).try_borrow_mut() {
-                        if s.drag_move.is_some() {
-                            crate::motion::pace_vsync(
-                                hwnd,
-                                started,
-                                &mut s.drag_frame_queued,
-                                crate::motion::VSYNC_FRAME,
-                            );
+                    let drag_queued = live_state_ref(hwnd, ptr)
+                        .and_then(|s| s.drag_move.is_some().then_some(s.drag_frame_queued));
+                    if let Some(mut queued) = drag_queued {
+                        crate::motion::pace_vsync(
+                            hwnd,
+                            started,
+                            &mut queued,
+                            crate::motion::VSYNC_FRAME,
+                        );
+                        if let Some(mut s) = live_state(hwnd, ptr) {
+                            if s.drag_move.is_some() {
+                                s.drag_frame_queued = queued;
+                            }
                         }
                     }
                 }
@@ -2346,7 +2465,7 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            if let Some(mut s) = live_state(hwnd, ptr) {
                 s.recreate_edit_for_dpi(new_dpi);
             }
             InvalidateRect(hwnd, null(), 0);
@@ -2370,54 +2489,109 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 pub(super) unsafe fn test_paint_and_inspect(
     id: &str,
 ) -> Option<(f32, f32, Option<[f32; 4]>, i32, [u8; 4], bool)> {
-    MANAGER.with(|m| {
-        let m = m.borrow();
-        let w = m.windows.get(id)?;
-        let mut s = w.state.borrow_mut();
-        s.layout_edit();
-        s.paint();
-        let now = s.now();
-        let val = s.scroll.value(now);
-        let max = s.scroll.max;
-        let bar = s.scrollbar_rect(val);
-        let mut pt = POINT { x: 0, y: 0 };
-        SendMessageW(s.edit, EM_GETSCROLLPOS, 0, &mut pt as *mut _ as isize);
-        let frame = s.frame.as_ref()?;
-        let px = frame.snapshot();
-        let cx = (frame.width / 2) as usize;
-        let cy = (frame.height / 2) as usize;
-        let idx = (cy * frame.width as usize + cx) * 4;
-        let bgra = [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]];
-        let dragging = s.drag_move.is_some();
-        Some((val, max, bar, pt.y, bgra, dragging))
-    })
+    let state_ptr = MANAGER.with(|m| {
+        m.borrow()
+            .windows
+            .get(id)
+            .map(|w| &*w.state as *const RefCell<PopoutState>)
+    })?;
+    let mut s = (*state_ptr).try_borrow_mut().ok()?;
+    s.layout_edit();
+    s.paint();
+    let now = s.now();
+    let val = s.scroll.value(now);
+    let max = s.scroll.max;
+    let bar = s.scrollbar_rect(val);
+    let mut pt = POINT { x: 0, y: 0 };
+    SendMessageW(s.edit, EM_GETSCROLLPOS, 0, &mut pt as *mut _ as isize);
+    let frame = s.frame.as_ref()?;
+    let px = frame.snapshot();
+    let cx = (frame.width / 2) as usize;
+    let cy = (frame.height / 2) as usize;
+    let idx = (cy * frame.width as usize + cx) * 4;
+    let bgra = [px[idx], px[idx + 1], px[idx + 2], px[idx + 3]];
+    let dragging = s.drag_move.is_some();
+    Some((val, max, bar, pt.y, bgra, dragging))
 }
 
 #[cfg(test)]
 pub(super) fn test_is_dragging(id: &str) -> bool {
-    MANAGER.with(|m| {
+    let state_ptr = MANAGER.with(|m| {
         m.borrow()
             .windows
             .get(id)
-            .is_some_and(|w| w.state.borrow().drag_move.is_some())
-    })
+            .map(|w| &*w.state as *const RefCell<PopoutState>)
+    });
+    state_ptr.is_some_and(|p| unsafe { (*p).try_borrow().is_ok_and(|s| s.drag_move.is_some()) })
 }
 
 #[cfg(test)]
 pub(super) unsafe fn test_scroll_by(id: &str, delta: f32) {
-    MANAGER.with(|m| {
-        let m = m.borrow();
-        if let Some(w) = m.windows.get(id) {
-            let mut s = w.state.borrow_mut();
+    let state_ptr = MANAGER.with(|m| {
+        m.borrow()
+            .windows
+            .get(id)
+            .map(|w| &*w.state as *const RefCell<PopoutState>)
+    });
+    if let Some(ptr) = state_ptr {
+        if let Ok(mut s) = (*ptr).try_borrow_mut() {
             let now = s.now();
             let target = (s.scroll.value(now) + delta).clamp(0., s.scroll.max);
             s.scroll.snap(target);
             s.paint();
         }
-    });
+    }
 }
 
 #[cfg(test)]
 pub(super) fn test_edit_hwnd(id: &str) -> Option<HWND> {
-    MANAGER.with(|m| m.borrow().windows.get(id).map(|w| w.state.borrow().edit))
+    let state_ptr = MANAGER.with(|m| {
+        m.borrow()
+            .windows
+            .get(id)
+            .map(|w| &*w.state as *const RefCell<PopoutState>)
+    })?;
+    unsafe { (*state_ptr).try_borrow().ok().map(|s| s.edit) }
+}
+
+#[cfg(test)]
+pub(super) unsafe fn test_with_state_borrowed(id: &str, f: impl FnOnce()) -> bool {
+    let state_ptr = MANAGER.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|m| m.windows.get(id).map(|w| &*w.state as *const RefCell<PopoutState>))
+    });
+    let Some(ptr) = state_ptr else {
+        return false;
+    };
+    let Ok(_guard) = (*ptr).try_borrow_mut() else {
+        return false;
+    };
+    f();
+    true
+}
+
+#[cfg(test)]
+pub(super) unsafe fn test_trigger_scrolling_paint_and_pace(id: &str) -> bool {
+    let state_ptr = MANAGER.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|m| m.windows.get(id).map(|w| &*w.state as *const RefCell<PopoutState>))
+    });
+    let Some(ptr) = state_ptr else {
+        return false;
+    };
+    if let Ok(mut s) = (*ptr).try_borrow_mut() {
+        let now = s.now();
+        s.scroll.max = 200.;
+        s.scroll.by(60., now);
+        s.frame_queued = true;
+    }
+    let hwnd = MANAGER.with(|m| m.borrow().windows.get(id).map(|w| w.hwnd));
+    if let Some(hwnd) = hwnd {
+        InvalidateRect(hwnd, null(), 0);
+        SendMessageW(hwnd, WM_PAINT, 0, 0);
+        return true;
+    }
+    false
 }

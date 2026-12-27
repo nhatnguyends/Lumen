@@ -89,6 +89,7 @@ struct State {
     ink: Option<u32>,
 }
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 pub fn should_open(root: &Path) -> bool {
@@ -115,10 +116,28 @@ impl Host {
         if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let dpi = GetDpiForSystem() as f32 / 96.;
+        let sys_dpi = GetDpiForSystem() as f32 / 96.;
         if smoke {
-            glass.borrow_mut().refresh();
+            if let Ok(mut g) = glass.try_borrow_mut() {
+                g.refresh();
+            }
         }
+        let mut work: RECT = zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+        let default_w = (config.size[0] as f32 * sys_dpi).round() as i32;
+        let had_position = config.position.is_some();
+        let (bounds, dpi, clamped) = crate::geometry::resolve_startup_rect(
+            config.position,
+            [work.right - default_w - 32, work.top + 60],
+            config.size,
+            [model::MIN_WIDTH, model::MIN_HEIGHT],
+        );
+        let (left, top, cw, ch) = (
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+        );
         let mut state = Box::new(RefCell::new(State {
             #[cfg(test)]
             size_events: 0,
@@ -150,42 +169,6 @@ impl Host {
             drag: None,
             ink: None,
         }));
-        let c = &state.borrow().config.clone();
-        let mut work: RECT = zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
-        let w = (c.size[0] as f32 * dpi).round() as i32;
-        let h = (c.size[1] as f32 * dpi).round() as i32;
-        let p = c.position.unwrap_or([work.right - w - 32, work.top + 60]);
-        let mut bounds = RECT {
-            left: p[0],
-            top: p[1],
-            right: p[0] + w,
-            bottom: p[1] + h,
-        };
-        let monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        let (mut left, mut top, mut cw, mut ch) = (bounds.left, bounds.top, w, h);
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            let min_px = [
-                (model::MIN_WIDTH as f32 * dpi).round() as i32,
-                (model::MIN_HEIGHT as f32 * dpi).round() as i32,
-            ];
-            let clamped = crate::geometry::clamp_rect_to_work(
-                [bounds.left, bounds.top, bounds.right, bounds.bottom],
-                [
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    info.rcWork.right,
-                    info.rcWork.bottom,
-                ],
-                min_px,
-            );
-            left = clamped[0];
-            top = clamped[1];
-            cw = clamped[2] - clamped[0];
-            ch = clamped[3] - clamped[1];
-        }
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style()
                 | if inspect {
@@ -211,7 +194,7 @@ impl Host {
         // WM_NCCREATE installs our state before default title initialization.
         // Set it explicitly so window discovery/accessibility sees the name.
         SetWindowTextW(hwnd, wide("Lumen · Calendar").as_ptr());
-        let (live_dpi, _) = crate::geometry::clamp_window_to_work(
+        let (live_dpi, live_clamped) = crate::geometry::clamp_window_to_work(
             hwnd,
             [model::MIN_WIDTH, model::MIN_HEIGHT],
             dpi,
@@ -220,17 +203,26 @@ impl Host {
             let mut s = state.borrow_mut();
             s.hwnd = hwnd;
             s.dpi = live_dpi;
-            s.bounds();
+            if !had_position
+                || ((clamped || live_clamped)
+                    && !crate::multi_monitor::is_primary_displaced("calendar"))
+            {
+                s.bounds();
+            }
             if !smoke {
-                s.glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
+                if let Ok(mut g) = s.glass.try_borrow_mut() {
+                    g.refresh_async(hwnd, WALLPAPER_READY);
+                }
             }
         }
-        Ok(Self { state })
+        Ok(Self { hwnd, state })
     }
     pub unsafe fn show(&mut self) {
-        let hwnd = self.state.borrow().hwnd;
-        {
-            let mut s = self.state.borrow_mut();
+        let hwnd = self.hwnd;
+        let (floating, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             if !crate::multi_monitor::is_duplicate(hwnd) {
                 s.config.open = true;
                 s.save_local();
@@ -239,73 +231,130 @@ impl Host {
             if s.shadow.is_none() {
                 s.shadow = WindowShadow::new(hwnd);
             }
-        }
+            (s.config.floating, s.inspect)
+        };
         SetTimer(hwnd, 1, 60_000, None);
         ShowWindow(
             hwnd,
-            if self.state.borrow().inspect {
+            if inspect {
                 SW_SHOW
             } else {
                 SW_SHOWNOACTIVATE
             },
         );
-        let (floating, inspect) = {
-            let s = self.state.borrow();
-            (s.config.floating, s.inspect)
-        };
         crate::window::apply_window_mode(hwnd, floating, inspect);
-        self.state.borrow_mut().paint();
+        State::paint_and_pace(&self.state);
         println!(
             "native-calendar-ready pid={} shared_wallpaper=true",
             std::process::id()
         );
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
-        IsWindowVisible(self.hwnd()) != 0
+        IsWindowVisible(self.hwnd) != 0
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().activate(Action::Hide);
+        State::hide_cell(&self.state);
     }
     pub unsafe fn show_settings(&mut self) {
         self.show();
-        let mut s = self.state.borrow_mut();
-        s.open_settings();
+        let (hwnd, glass, rows, surface, light, mut existing) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let rows = s.settings_rows();
+            let accent = s
+                .glass
+                .try_borrow()
+                .map(|g| g.wallpaper_accent_for(s.hwnd))
+                .unwrap_or(0x24201e);
+            let surface = crate::surface::color(&s.config.palette, accent);
+            let light = crate::contrast::luminance(surface) > 0.42;
+            (s.hwnd, s.glass.clone(), rows, surface, light, s.settings_host.take())
+        };
+        if existing.is_none() {
+            match crate::settings_ui::Host::create(
+                hwnd,
+                "Calendar settings",
+                "Changes here apply only to Calendar.",
+                glass,
+                rows.clone(),
+                SETTINGS_CHANGED,
+            ) {
+                Ok(host) => existing = Some(host),
+                Err(e) => {
+                    eprintln!("calendar-settings: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(host) = &mut existing {
+            host.set_rows(rows);
+            host.set_surface(surface, light);
+            host.show();
+        }
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.settings_host.is_none() {
+                s.settings_host = existing;
+            }
+        }
     }
     pub unsafe fn refresh(&mut self) {
-        let mut s = self.state.borrow_mut();
-        s.key.clear();
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
+        let hwnd = self.hwnd;
+        let (surface, light, mut settings) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            s.key.clear();
+            let accent = s
+                .glass
+                .try_borrow()
+                .map(|g| g.wallpaper_accent_for(s.hwnd))
+                .unwrap_or(0x24201e);
+            let surface = crate::surface::color(&s.config.palette, accent);
+            let light = crate::contrast::luminance(surface) > 0.42;
+            (surface, light, s.settings_host.take())
+        };
+        if IsWindowVisible(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
         }
-        let surface = crate::surface::color(
-            &s.config.palette,
-            s.glass.borrow().wallpaper_accent_for(s.hwnd),
-        );
-        if let Some(host) = &mut s.settings_host {
-            host.set_surface(surface, crate::contrast::luminance(surface) > 0.42);
+        if let Some(host) = &mut settings {
+            host.set_surface(surface, light);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings_host.is_none() {
+                    s.settings_host = settings;
+                }
+            }
         }
     }
     /// Apply an explicit General Settings action; absent fields stay unchanged.
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
-        let mut s = self.state.borrow_mut();
-        if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
-            s.config.opacity = opacity.clamp(0., 100.);
-        }
-        if let Some(floating) = floating {
-            s.config.floating = floating;
-        }
-        s.save();
-        s.key.clear();
-        let rows = s.settings_rows();
-        if let Some(host) = &mut s.settings_host {
+        let hwnd = self.hwnd;
+        let (rows, mut settings, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
+                s.config.opacity = opacity.clamp(0., 100.);
+            }
+            if let Some(floating) = floating {
+                s.config.floating = floating;
+            }
+            s.save();
+            s.key.clear();
+            let rows = s.settings_rows();
+            (rows, s.settings_host.take(), s.inspect)
+        };
+        if let Some(host) = &mut settings {
             host.set_rows(rows);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings_host.is_none() {
+                    s.settings_host = settings;
+                }
+            }
         }
-        let hwnd = s.hwnd;
-        let inspect = s.inspect;
-        drop(s);
         if let Some(floating) = floating {
             crate::window::apply_window_mode(hwnd, floating, inspect);
         }
@@ -317,10 +366,12 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
-            self.state.borrow_mut().settings_host.take();
-            let hwnd = self.state.borrow().hwnd;
-            if IsWindow(hwnd) != 0 {
-                DestroyWindow(hwnd);
+            let taken = self.state.try_borrow_mut().ok().map(|mut s| {
+                (s.settings_host.take(), s.shadow.take())
+            });
+            drop(taken);
+            if IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
             }
         }
     }
@@ -385,9 +436,67 @@ impl State {
         ];
         rows
     }
-    unsafe fn open_settings(&mut self) {
-        self.prepare_settings(true);
+    unsafe fn live_state(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+    ) -> Option<std::cell::RefMut<'static, State>> {
+        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            return None;
+        }
+        (*ptr).try_borrow_mut().ok()
     }
+    unsafe fn prepare_settings_cell(hwnd: HWND, ptr: *const RefCell<State>, show: bool) {
+        let Some((glass, rows, surface, light, existing)) =
+            Self::live_state(hwnd, ptr).map(|mut s| {
+                let rows = s.settings_rows();
+                let surface = crate::surface::color(
+                    &s.config.palette,
+                    s_glass_accent(&s.glass, s.hwnd),
+                );
+                let light = crate::contrast::luminance(surface) > 0.42;
+                (
+                    s.glass.clone(),
+                    rows,
+                    surface,
+                    light,
+                    s.settings_host.take(),
+                )
+            })
+        else {
+            return;
+        };
+        let mut host = match existing {
+            Some(host) => host,
+            None => match crate::settings_ui::Host::create(
+                hwnd,
+                "Calendar settings",
+                "Changes here apply only to Calendar.",
+                glass,
+                rows.clone(),
+                SETTINGS_CHANGED,
+            ) {
+                Ok(host) => host,
+                Err(e) => {
+                    eprintln!("calendar-settings: {e}");
+                    return;
+                }
+            },
+        };
+        host.set_rows(rows);
+        host.set_surface(surface, light);
+        if show {
+            host.show();
+        }
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if s.settings_host.is_none() {
+                s.settings_host = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+    }
+    #[cfg(test)]
     unsafe fn prepare_settings(&mut self, show: bool) {
         let rows = self.settings_rows();
         if self.settings_host.is_none() {
@@ -408,7 +517,7 @@ impl State {
         }
         let surface = crate::surface::color(
             &self.config.palette,
-            self.glass.borrow().wallpaper_accent_for(self.hwnd),
+            s_glass_accent(&self.glass, self.hwnd),
         );
         if let Some(host) = &mut self.settings_host {
             host.set_rows(rows);
@@ -418,15 +527,39 @@ impl State {
             }
         }
     }
-    unsafe fn settings_changed(&mut self) {
-        let changes = self
-            .settings_host
-            .as_mut()
-            .map(|h| h.take_changes())
-            .unwrap_or_default();
-        self.apply_settings_changes(changes);
+    unsafe fn settings_changed_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some(mut host) = Self::live_state(hwnd, ptr).and_then(|mut s| s.settings_host.take())
+        else {
+            return;
+        };
+        let changes = host.take_changes();
+        let sync_data = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                drop(host);
+                return;
+            };
+            s.apply_settings_data(changes)
+        };
+        if let Some((rows, surface, light)) = sync_data {
+            if let Some(rows) = rows {
+                host.set_rows(rows);
+            }
+            host.set_surface(surface, light);
+        }
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if s.settings_host.is_none() {
+                s.settings_host = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
     }
-    unsafe fn apply_settings_changes(&mut self, changes: Vec<crate::settings_ui::Change>) {
+    unsafe fn apply_settings_data(
+        &mut self,
+        changes: Vec<crate::settings_ui::Change>,
+    ) -> Option<(Option<Vec<crate::settings_ui::Row>>, u32, bool)> {
         use crate::settings_ui::Value;
         let mut structural = false;
         for change in changes {
@@ -465,13 +598,19 @@ impl State {
         let rows = structural.then(|| self.settings_rows());
         let surface = crate::surface::color(
             &self.config.palette,
-            self.glass.borrow().wallpaper_accent_for(self.hwnd),
+            s_glass_accent(&self.glass, self.hwnd),
         );
-        if let Some(host) = &mut self.settings_host {
-            if let Some(rows) = rows {
-                host.set_rows(rows);
+        Some((rows, surface, crate::contrast::luminance(surface) > 0.42))
+    }
+    #[cfg(test)]
+    unsafe fn apply_settings_changes(&mut self, changes: Vec<crate::settings_ui::Change>) {
+        if let Some((rows, surface, light)) = self.apply_settings_data(changes) {
+            if let Some(host) = &mut self.settings_host {
+                if let Some(rows) = rows {
+                    host.set_rows(rows);
+                }
+                host.set_surface(surface, light);
             }
-            host.set_surface(surface, crate::contrast::luminance(surface) > 0.42);
         }
         InvalidateRect(self.hwnd, null(), 0);
     }
@@ -502,49 +641,65 @@ impl State {
             Err(e) => eprintln!("native-calendar save: {e}"),
         }
     }
-    unsafe fn reload_from_shared(&mut self) {
-        let Ok(mut loaded) = Config::load(&self.root) else {
-            return;
+    unsafe fn reload_from_shared_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let settings_info = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let Ok(mut loaded) = Config::load(&s.root) else {
+                return;
+            };
+            loaded.position = s.config.position;
+            loaded.size = s.config.size;
+            loaded.open = s.config.open;
+            let floating_changed = loaded.floating != s.config.floating;
+            s.config = loaded;
+            s.key.clear();
+            s.backdrop = None;
+            s.artwork.clear();
+            s.typo.clear();
+            if floating_changed {
+                PostMessageW(hwnd, APPLY_MODE, 0, 0);
+            }
+            s.settings_host.take().map(|host| {
+                let rows = s.settings_rows();
+                let surface = crate::surface::color(
+                    &s.config.palette,
+                    s_glass_accent(&s.glass, hwnd),
+                );
+                let light = crate::contrast::luminance(surface) > 0.42;
+                (host, rows, surface, light)
+            })
         };
-        loaded.position = self.config.position;
-        loaded.size = self.config.size;
-        loaded.open = self.config.open;
-        let floating_changed = loaded.floating != self.config.floating;
-        self.config = loaded;
-        self.key.clear();
-        self.backdrop = None;
-        self.artwork.clear();
-        self.typo.clear();
-        if floating_changed {
-            PostMessageW(self.hwnd, APPLY_MODE, 0, 0);
-        }
-        if self.settings_host.is_some() {
-            let rows = self.settings_rows();
-            let surface = crate::surface::color(
-                &self.config.palette,
-                self.glass.borrow().wallpaper_accent_for(self.hwnd),
-            );
-            if let Some(host) = &mut self.settings_host {
-                host.set_rows(rows);
-                host.set_surface(surface, crate::contrast::luminance(surface) > 0.42);
+        if let Some((mut host, rows, surface, light)) = settings_info {
+            host.set_rows(rows);
+            host.set_surface(surface, light);
+            if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                if s.settings_host.is_none() {
+                    s.settings_host = Some(host);
+                } else {
+                    drop(s);
+                    drop(host);
+                }
             }
         }
-        InvalidateRect(self.hwnd, null(), 0);
+        InvalidateRect(hwnd, null(), 0);
     }
     unsafe fn bounds(&mut self) {
-        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi)
-            || crate::multi_monitor::is_primary_displaced("calendar")
-        {
+        self.dpi = crate::geometry::window_dpi(self.hwnd).max(1.);
+        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi) {
             return;
         }
-        let mut r: RECT = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.config.position = Some([r.left, r.top]);
-        self.config.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.save_local();
+        if !crate::multi_monitor::is_primary_displaced("calendar") {
+            let mut r: RECT = zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            self.config.position = Some([r.left, r.top]);
+            self.config.size = [
+                ((r.right - r.left) as f32 / self.dpi).round() as i32,
+                ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
+            ];
+            self.save_local();
+        }
         crate::multi_monitor::record_primary_bounds(self.hwnd, "calendar", self.dpi);
     }
     unsafe fn buttons(&self) -> Vec<Button> {
@@ -617,6 +772,17 @@ impl State {
             .find(|b| contains(b.rect, [p.x as f32 / self.dpi, p.y as f32 / self.dpi]))
             .map(|b| b.action)
     }
+    unsafe fn activate_cell(hwnd: HWND, ptr: *const RefCell<State>, a: Action) {
+        match a {
+            Action::Settings => Self::prepare_settings_cell(hwnd, ptr, true),
+            Action::Hide => Self::hide_cell(&*ptr),
+            other => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.activate(other);
+                }
+            }
+        }
+    }
     unsafe fn activate(&mut self, a: Action) {
         match a {
             Action::Previous | Action::Next => {
@@ -678,7 +844,8 @@ impl State {
                 };
             }
             Action::Settings => {
-                self.open_settings();
+                #[cfg(test)]
+                self.prepare_settings(true);
             }
             Action::Hide => {
                 let was_visible = IsWindowVisible(self.hwnd) != 0;
@@ -716,7 +883,76 @@ impl State {
         self.save();
         InvalidateRect(self.hwnd, null(), 0);
     }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let (hwnd, was_visible, smoke, mut settings, hover_clock, shadow) = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            let hwnd = s.hwnd;
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            let settings = s.settings_host.take();
+            let is_dup = crate::multi_monitor::is_duplicate(hwnd);
+            if !is_dup {
+                s.config.open = false;
+            }
+            let hover_clock = s.hover_clock.take();
+            s.frame_queued = false;
+            s.pressed = None;
+            s.hover = None;
+            s.drag = None;
+            if !is_dup {
+                s.save_local();
+            }
+            s.frame = None;
+            s.artwork.clear();
+            s.typo.clear();
+            s.backdrop = None;
+            let shadow = s.shadow.take();
+            s.key.clear();
+            (hwnd, was_visible, s.smoke, settings, hover_clock, shadow)
+        };
+        if let Some(host) = &mut settings {
+            host.hide();
+        }
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            if s.settings_host.is_none() {
+                s.settings_host = settings;
+            }
+        }
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        crate::glass::set_resizing(hwnd, false);
+        ShowWindow(hwnd, SW_HIDE);
+        drop(hover_clock);
+        drop(shadow);
+        if was_visible && !smoke {
+            crate::multi_monitor::request_hide_widget("calendar");
+        }
+    }
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+    unsafe fn paint_and_pace(cell: &RefCell<State>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+    unsafe fn paint_inner(&mut self) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let mut ps = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -737,11 +973,15 @@ impl State {
             .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, radius))
         else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
         let position = crate::fusion::window_rect(self.hwnd);
         let theme = self.config.theme.as_str();
-        let wallpaper_accent = self.glass.borrow().wallpaper_accent_for(self.hwnd);
+        let (wallpaper_accent, glass_revision) = self
+            .glass
+            .try_borrow()
+            .map(|g| (g.wallpaper_accent_for(self.hwnd), g.revision()))
+            .unwrap_or((0x24201e, 0));
         let accent = if self.config.palette == crate::accent::THEME {
             wallpaper_accent
         } else {
@@ -776,7 +1016,7 @@ impl State {
             theme,
             frosted,
             self.config.tint,
-            self.glass.borrow().revision(),
+            glass_revision,
             crate::fusion::revision(self.hwnd),
             self.config.frost_strength,
             self.config.palette,
@@ -791,13 +1031,15 @@ impl State {
             FillRect(frame.dc, &r, brush);
             DeleteObject(brush);
             if frosted {
-                self.glass.borrow().draw_blended(
-                    frame.dc,
-                    self.hwnd,
-                    r.right,
-                    r.bottom,
-                    (self.config.frost_strength * 2.55).round() as u8,
-                );
+                if let Ok(g) = self.glass.try_borrow() {
+                    g.draw_blended(
+                        frame.dc,
+                        self.hwnd,
+                        r.right,
+                        r.bottom,
+                        (self.config.frost_strength * 2.55).round() as u8,
+                    );
+                }
             }
             // Fill the complete backing. The compositor owns the single rounded
             // contour; independently rounding this material multiplies edge alpha.
@@ -959,15 +1201,14 @@ impl State {
             }
         }
         EndPaint(self.hwnd, &ps);
-        if IsWindowVisible(self.hwnd) != 0 && self.hover_clock.is_some() {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
-        }
+        (IsWindowVisible(self.hwnd) != 0 && self.hover_clock.is_some()).then_some(frame_started)
     }
+}
+unsafe fn s_glass_accent(glass: &RefCell<Glass>, hwnd: HWND) -> u32 {
+    glass
+        .try_borrow()
+        .map(|g| g.wallpaper_accent_for(hwnd))
+        .unwrap_or(0x24201e)
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -980,16 +1221,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    if msg == WM_NCDESTROY {
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        crate::gpu::remove_surface(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
         SETTINGS_CHANGED => {
-            s.settings_changed();
+            drop(s);
+            State::settings_changed_cell(hwnd, ptr);
             0
         }
         m if m == crate::multi_monitor::WIDGET_SYNC_MESSAGE => {
-            s.reload_from_shared();
+            drop(s);
+            State::reload_from_shared_cell(hwnd, ptr);
             0
         }
         WM_GETMINMAXINFO => {
@@ -1009,12 +1259,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_PAINT => {
-            s.paint();
+            let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+            drop(s);
+            if let Some((frame_started, mut frame_queued)) = pace {
+                crate::motion::pace_vsync(
+                    hwnd,
+                    frame_started,
+                    &mut frame_queued,
+                    crate::motion::VSYNC_FRAME,
+                );
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+            }
             0
         }
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
-            s.activate(Action::Hide);
+            drop(s);
+            State::hide_cell(&*ptr);
             0
         }
         WM_NCHITTEST => {
@@ -1110,7 +1373,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         r.bottom - r.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    if let Ok(s) = (*ptr).try_borrow_mut() {
+                    if let Some(s) = State::live_state(hwnd, ptr) {
                         if let Some(shadow) = &s.shadow {
                             shadow.hide();
                         }
@@ -1145,13 +1408,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let a = s.pressed.take();
             let moved = s.drag.take().is_some();
             crate::glass::set_resizing(hwnd, false);
+            drop(s);
             ReleaseCapture();
             if moved {
-                s.key.clear();
-                s.bounds();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.key.clear();
+                    s.bounds();
+                }
             } else if let Some(a) = a {
-                if s.hit(point(lp)) == Some(a) {
-                    s.activate(a);
+                let hit_match = State::live_state(hwnd, ptr).is_some_and(|s| s.hit(point(lp)) == Some(a));
+                if hit_match {
+                    State::activate_cell(hwnd, ptr, a);
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -1165,6 +1432,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             s.pressed = None;
             if msg == WM_CANCELMODE {
+                drop(s);
                 ReleaseCapture();
             }
             InvalidateRect(hwnd, null(), 0);
@@ -1191,12 +1459,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 KillTimer(hwnd, 2);
                 s.hover_clock = None;
             }
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
-            if !s.frame_queued {
+            if let Some(mut s) = State::live_state(hwnd, ptr) {
+                s.frame_queued = frame_queued;
+            }
+            if !frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -1216,8 +1489,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         m if m == WALLPAPER_READY => {
-            if s.glass.borrow_mut().finish_async() {
+            if s.glass.try_borrow_mut().is_ok_and(|mut g| g.finish_async()) {
                 s.key.clear();
+                drop(s);
+                crate::multi_monitor::notify_glass_ready();
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -1230,7 +1505,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.key.clear();
                 InvalidateRect(hwnd, null(), 0);
             }
-            if !s.config.floating && !s.inspect && IsWindowVisible(hwnd) != 0 {
+            let should_pin = !s.config.floating && !s.inspect && IsWindowVisible(hwnd) != 0;
+            drop(s);
+            if should_pin {
                 crate::window::pin_to_desktop(hwnd);
             }
             0
@@ -1295,6 +1572,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_EXITSIZEMOVE => {
+            s.bounds();
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
         WM_KILLFOCUS => {
             s.keyboard_day = false;
             InvalidateRect(hwnd, null(), 0);
@@ -1355,27 +1637,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 [model::MIN_WIDTH, model::MIN_HEIGHT],
                 prev_dpi,
             );
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            let settings_host = if let Some(mut s) = State::live_state(hwnd, ptr) {
                 s.dpi = dpi;
                 if pre_dpi_changed || changed {
                     s.frame = None;
                     s.backdrop = None;
                     s.key.clear();
                 }
-                if let Some(host) = &mut s.settings_host {
-                    host.refit();
+                s.settings_host.take()
+            } else {
+                None
+            };
+            if let Some(mut host) = settings_host {
+                host.refit();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.settings_host.is_none() {
+                        s.settings_host = Some(host);
+                    } else {
+                        drop(s);
+                        drop(host);
+                    }
                 }
             }
             InvalidateRect(hwnd, null(), 0);
             0
-        }
-        WM_NCDESTROY => {
-            KillTimer(hwnd, 1);
-            KillTimer(hwnd, 2);
-            crate::gpu::remove_surface(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => {
             drop(s);

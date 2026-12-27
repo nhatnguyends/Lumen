@@ -27,7 +27,7 @@ use windows_sys::Win32::{
             SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
             SHQUERYRBINFO,
         },
-        WindowsAndMessaging::SW_SHOWNORMAL,
+        WindowsAndMessaging::{IsWindow, SW_SHOWNORMAL},
     },
 };
 
@@ -294,6 +294,7 @@ pub(super) fn parse_recycle_bin_query(hr: i32, num_items: i64, size_bytes: i64) 
 }
 
 pub(super) unsafe fn query_recycle_bin_full() -> Option<bool> {
+    let _com = ComInitGuard::init_apartment();
     let mut info: SHQUERYRBINFO = std::mem::zeroed();
     info.cbSize = size_of::<SHQUERYRBINFO>() as u32;
     let hr = SHQueryRecycleBinW(null(), &mut info);
@@ -306,9 +307,10 @@ pub(super) struct RecycleBinWatch {
 
 impl RecycleBinWatch {
     pub(super) unsafe fn register(hwnd: HWND, msg: u32) -> Option<Self> {
-        if hwnd.is_null() {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
             return None;
         }
+        let _com = ComInitGuard::init_apartment();
         let mut pidl: *mut ITEMIDLIST = null_mut();
         let hr = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, null_mut(), &mut pidl);
         let _pidl_guard = PidlGuard(pidl);

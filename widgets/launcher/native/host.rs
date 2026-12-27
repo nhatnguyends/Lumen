@@ -20,7 +20,7 @@ mod popup;
 mod settings;
 #[path = "shell_ops.rs"]
 mod shell_ops;
-use interactions::{CARET_TIMER, LAUNCH_TIMER, MOTION_TIMER};
+use interactions::{CARET_TIMER, HOVER_REVEAL_TIMER, LAUNCH_TIMER, MOTION_TIMER};
 
 #[derive(Clone, Copy)]
 struct ResizeDrag {
@@ -66,6 +66,7 @@ const DISPLAY_SYNC: u32 = WM_APP + 22;
 const FORWARD_TOGGLE: u32 = WM_APP + 24;
 const FORWARD_OPEN_SETTINGS: u32 = WM_APP + 25;
 const RECYCLE_BIN_NOTIFY: u32 = WM_APP + 26;
+const STARTUP_PRIME: u32 = WM_APP + 27;
 const SEARCH_ID: usize = 100;
 const PIN_TIMER: usize = 1;
 const SMOKE_TIMER: usize = 2;
@@ -156,6 +157,31 @@ pub(super) struct ZoomedLabelKey {
     pub has_shadow: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
+pub(super) struct RevealedLabelKey {
+    pub name: String,
+    pub label_w_q: i32,
+    pub label_h_q: i32,
+    pub font_size_q: i32,
+    pub wrapped: bool,
+    pub dpi_bits: u32,
+    pub text_color: u32,
+    pub has_shadow: bool,
+}
+#[derive(Clone, PartialEq)]
+pub(super) struct HoverLayoutCacheEntry {
+    pub name: String,
+    pub rest_lw_px: u32,
+    pub settled_w_bits: u32,
+    pub settled_h_bits: u32,
+    pub max_window_w_bits: u32,
+    pub icon_size: i32,
+    pub tile_h_bits: u32,
+    pub label_scale_bits: u32,
+    pub dpi_bits: u32,
+    pub seq: u64,
+    pub layout: render::HoverLabelLayout,
+}
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct TileKey {
     pub name: String,
     pub icon_id: usize,
@@ -188,6 +214,8 @@ struct App {
     moving_window: bool,
     accent_color: u32,
     overlay: Option<(String, render::Image)>,
+    revealed_overlay: Option<(String, render::Image)>,
+    pub(super) toolbar_hl_sprite: Option<(u32, u32, render::Image)>,
     search_frost: Option<(String, render::Image)>,
     search_text: Option<(String, render::Image)>,
     list_base: Option<crate::compositor::Buffer>,
@@ -258,6 +286,21 @@ struct App {
             Option<(u32, render::Image)>,
         ),
     >,
+    revealed_labels: HashMap<
+        (String, i32),
+        (
+            RevealedLabelKey,
+            u64,
+            render::Image,
+            Option<render::Image>,
+            Option<(u32, render::Image)>,
+        ),
+    >,
+    hover_layout_cache: HashMap<(String, i32, i32), HoverLayoutCacheEntry>,
+    hover_reveal_timer_target: Option<String>,
+    hover_reveal_suppressed: bool,
+    defer_revealed_tile: bool,
+    pending_revealed_tile: Option<interactions::PendingRevealedTile>,
     zoom_cache_seq: u64,
     pub(super) add_tile: Option<((i32, i32, i32, u32, u32, u32, bool), render::Image)>,
     profile_counts: [u32; 4],
@@ -272,6 +315,7 @@ struct App {
     inspect: bool,
     keyboard_selection: bool,
     glass: std::rc::Rc<RefCell<Glass>>,
+    last_glass_revision: u64,
     packages: crate::widget_packages::Registry,
     general: Option<crate::general::Host>,
     display_watcher: HWND,
@@ -349,6 +393,86 @@ impl App {
             self.overlay = Some((key_str.to_owned(), sprite));
         }
         self.overlay.as_ref().map(|(_, img)| (p_dip, img))
+    }
+    pub(super) unsafe fn revealed_overlay_sprite(
+        &mut self,
+        card_w: f32,
+        card_h: f32,
+        radius: f32,
+        bright: bool,
+    ) -> Option<(f32, &render::Image)> {
+        let dpi = self.dpi;
+        let w_px = render::stable_dim_px(card_w, dpi).max(1) as u32;
+        let h_px = render::stable_dim_px(card_h, dpi).max(1) as u32;
+        let radius_q = (radius * dpi * 16.0).round() as u32;
+        let dpi_bits = dpi.to_bits();
+        let pad = (15.0 * dpi).ceil() as u32;
+        let p_dip = pad as f32 / dpi;
+
+        use std::io::Write;
+        let mut key_buf = [0u8; 96];
+        let mut cur = std::io::Cursor::new(&mut key_buf[..]);
+        let _ = write!(cur, "rhl:{w_px}:{h_px}:{radius_q}:{dpi_bits}:{bright}");
+        let len = cur.position() as usize;
+        let key_str = std::str::from_utf8(&key_buf[..len]).unwrap_or("");
+
+        if self.revealed_overlay.as_ref().is_none_or(|(k, _)| k != key_str) {
+            let width = w_px + pad * 2;
+            let height = h_px + pad * 2;
+            let sprite = Canvas::render_sprite(width, height, dpi, |c| {
+                c.hover_surface(
+                    [
+                        p_dip,
+                        p_dip,
+                        p_dip + w_px as f32 / dpi,
+                        p_dip + h_px as f32 / dpi,
+                    ],
+                    radius,
+                    1.0,
+                    bright,
+                );
+            })?;
+            self.revealed_overlay = Some((key_str.to_owned(), sprite));
+        }
+        self.revealed_overlay.as_ref().map(|(_, img)| (p_dip, img))
+    }
+    pub(super) unsafe fn toolbar_highlight_sprite(&mut self) -> Option<&render::Image> {
+        let dpi = self.dpi;
+        let diameter_px = render::stable_dim_px(30.0, dpi).max(1) as u32;
+        let dpi_bits = dpi.to_bits();
+        if self
+            .toolbar_hl_sprite
+            .as_ref()
+            .is_none_or(|(d, b, _)| *d != diameter_px || *b != dpi_bits)
+        {
+            let side = diameter_px + 2;
+            let center = side as f32 * 0.5;
+            let radius = diameter_px as f32 * 0.5;
+            let mut rgba = vec![0u8; (side * side * 4) as usize];
+            for y in 0..side {
+                let dy = (y as f32 + 0.5) - center;
+                for x in 0..side {
+                    let dx = (x as f32 + 0.5) - center;
+                    let dist = dx.hypot(dy);
+                    let cov = (radius + 0.5 - dist).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    let a = (cov * 255.0).round() as u8;
+                    if a == 0 {
+                        continue;
+                    }
+                    let idx = ((y * side + x) * 4) as usize;
+                    rgba[idx] = a;
+                    rgba[idx + 1] = a;
+                    rgba[idx + 2] = a;
+                    rgba[idx + 3] = a;
+                }
+            }
+            let sprite = render::Image::from_rgba(side, side, rgba)?;
+            self.toolbar_hl_sprite = Some((diameter_px, dpi_bits, sprite));
+        }
+        self.toolbar_hl_sprite.as_ref().map(|(_, _, img)| img)
     }
     unsafe fn widget_visibility(&self) -> Vec<(String, bool)> {
         self.packages
@@ -455,6 +579,8 @@ impl App {
                 } else {
                     self.dock.pinned_widgets.retain(|p| p != id);
                 }
+                let now = self.now();
+                self.sync_toolbar_highlight(self.hwnd, now);
                 self.layout_edit(self.hwnd);
                 self.settings_changed(true, false);
                 self.sync_duplicate_appearance();
@@ -488,6 +614,11 @@ impl App {
                 if id == "launcher" {
                     self.cancel_pointer(self.hwnd);
                     self.motion.dock_highlight_hide();
+                    self.motion.toolbar_highlight_hide();
+                    self.motion.hover_reveal_hide();
+                    self.toolbar_hl_sprite = None;
+                    KillTimer(self.hwnd, HOVER_REVEAL_TIMER);
+                    self.hover_reveal_timer_target = None;
                     ShowWindow(self.hwnd, SW_HIDE);
                     self.window_shadow.take();
                     self.frame = None;
@@ -617,6 +748,10 @@ impl App {
         self.cancel_pointer(hwnd);
         if hwnd == self.hwnd {
             self.motion.dock_highlight_hide();
+            self.motion.toolbar_highlight_hide();
+            self.motion.hover_reveal_hide();
+            KillTimer(hwnd, HOVER_REVEAL_TIMER);
+            self.hover_reveal_timer_target = None;
         }
         let mut bounds: RECT = zeroed();
         GetWindowRect(hwnd, &mut bounds);
@@ -709,17 +844,29 @@ impl App {
         InvalidateRect(hwnd, null(), 0);
         ReleaseCapture();
         if hwnd == self.hwnd {
+            if self.pointer[0] >= 0.0
+                && self.popup.is_none()
+                && self.group_selection.is_none()
+                && self.tile_drag.is_none()
+            {
+                let p = self.pointer;
+                self.hover = self.hit(hwnd, p[0] as i32, p[1] as i32);
+                self.sync_hover_reveal(hwnd, self.now());
+            }
+            self.dpi = crate::geometry::window_dpi(hwnd).max(1.);
             if self.is_duplicate {
                 crate::multi_monitor::record_duplicate_bounds(hwnd, self.dpi);
-            } else if !crate::multi_monitor::is_primary_displaced("launcher") {
-                let mut r: RECT = zeroed();
-                GetWindowRect(hwnd, &mut r);
-                self.dock.position = Some([r.left, r.top]);
-                self.dock.size = Some([
-                    ((r.right - r.left) as f32 / self.dpi).round() as i32,
-                    ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-                ]);
-                self.save_bounds();
+            } else {
+                if !crate::multi_monitor::is_primary_displaced("launcher") {
+                    let mut r: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut r);
+                    self.dock.position = Some([r.left, r.top]);
+                    self.dock.size = Some([
+                        ((r.right - r.left) as f32 / self.dpi).round() as i32,
+                        ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
+                    ]);
+                    self.save_bounds();
+                }
                 crate::multi_monitor::record_primary_bounds(hwnd, "launcher", self.dpi);
             }
         }
@@ -906,7 +1053,7 @@ impl App {
         }
         count
     }
-    fn toolbar_items(&self) -> Vec<Option<String>> {
+    pub(super) fn toolbar_items(&self) -> Vec<Option<String>> {
         let mut items = vec![None];
         for id in &self.dock.pinned_widgets {
             if self.packages.manifests().iter().any(|m| m.id == *id)
@@ -918,10 +1065,77 @@ impl App {
         items.push(None);
         items
     }
-    fn header_layout(&self, w: i32) -> crate::geometry::DockHeader {
+    pub(super) fn toolbar_target_id(&self, button: usize) -> Option<String> {
+        let items = self.toolbar_items();
+        if button >= items.len() {
+            return None;
+        }
+        if button == 0 {
+            Some("__apps".into())
+        } else if button + 1 == items.len() {
+            Some("__settings".into())
+        } else {
+            items[button].as_ref().map(|id| format!("widget:{id}"))
+        }
+    }
+    pub(super) fn header_layout(&self, w: i32) -> crate::geometry::DockHeader {
         crate::geometry::dock_header_with_toolbar(w, !self.query.is_empty(), self.toolbar_count())
     }
-    fn toolbar_hit(&self, w: i32, p: [f32; 2]) -> Option<usize> {
+    pub(super) fn toolbar_button_center(&self, w: i32, button: usize) -> [f32; 2] {
+        let header = self.header_layout(w);
+        [
+            header.toolbar_x + button as f32 * header.toolbar_step,
+            36.0 + (header.toolbar_y - 37.0),
+        ]
+    }
+    pub(super) fn toolbar_corridor_contains(&self, w: i32, p: [f32; 2]) -> bool {
+        if !self.search_visible() || self.group_selection.is_some() {
+            return false;
+        }
+        let count = self.toolbar_count();
+        if count == 0 {
+            return false;
+        }
+        let header = self.header_layout(w);
+        let hit_r = if header.toolbar_step < 39. { 12. } else { 17. };
+        (p[1] - header.toolbar_y).abs() <= 17.0
+            && p[0] >= header.toolbar_x - hit_r
+            && p[0] <= header.toolbar_x + (count - 1) as f32 * header.toolbar_step + hit_r
+    }
+    pub(super) unsafe fn sync_toolbar_highlight(&mut self, hwnd: HWND, now: f64) {
+        if !self.search_visible() || self.group_selection.is_some() {
+            self.motion.toolbar_highlight_hide();
+            return;
+        }
+        let Some(active_id) = self
+            .motion
+            .toolbar_highlight_active_target_id()
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let (w, _) = self.dimensions(hwnd);
+        let count = self.toolbar_count();
+        let prev_phase = self.motion.toolbar_highlight_sample(now).phase;
+        if let Some(button) =
+            (0..count).find(|&i| self.toolbar_target_id(i).as_deref() == Some(active_id.as_str()))
+        {
+            let center = self.toolbar_button_center(w, button);
+            self.motion.toolbar_highlight_sync(&active_id, center, now);
+        } else {
+            self.motion.toolbar_highlight_exit(now);
+        }
+        let next_phase = self.motion.toolbar_highlight_sample(now).phase;
+        if prev_phase != next_phase
+            && matches!(
+                next_phase,
+                crate::motion::HighlightPhase::Exiting | crate::motion::HighlightPhase::Gliding
+            )
+        {
+            self.arm_motion(hwnd);
+        }
+    }
+    pub(super) fn toolbar_hit(&self, w: i32, p: [f32; 2]) -> Option<usize> {
         let count = self.toolbar_count();
         let header = self.header_layout(w);
         if !self.search_visible() || (p[1] - header.toolbar_y).abs() > 17. {
@@ -1104,6 +1318,7 @@ impl App {
         let blur = crate::glass::global_blur();
         let dpi = self.dpi;
         self.glass.borrow_mut().set_blur(blur, dpi);
+        self.last_glass_revision = self.glass.borrow().revision();
         if let Some(host) = &mut self.general {
             host.refresh();
         }
@@ -1157,6 +1372,8 @@ impl App {
                 d.groups_base = None;
                 d.groups_base_key.clear();
                 d.overlay = None;
+                d.revealed_overlay = None;
+                d.toolbar_hl_sprite = None;
                 d.search_frost = None;
                 d.search_text = None;
                 d.add_tile = None;
@@ -1164,9 +1381,13 @@ impl App {
                 d.zoomed_icons.clear();
                 d.zoomed_icons_2x.clear();
                 d.zoomed_labels.clear();
+                d.revealed_labels.clear();
+                d.hover_layout_cache.clear();
                 d.bump_dock_revision();
                 d.layout_edit(d_hwnd);
                 d.rebuild_style(d_hwnd);
+                let now = d.now();
+                d.sync_toolbar_highlight(d_hwnd, now);
             }
             apply_window_mode(d_hwnd, floating, inspect);
             InvalidateRect(d_hwnd, null(), 0);
@@ -1259,6 +1480,10 @@ impl App {
         self.groups_base = None;
         self.groups_base_key.clear();
         self.overlay = None;
+        self.revealed_overlay = None;
+        self.toolbar_hl_sprite = None;
+        self.revealed_labels.clear();
+        self.hover_layout_cache.clear();
         self.search_frost = None;
         self.search_text = None;
         self.add_tile = None;
@@ -1272,6 +1497,22 @@ impl App {
         }
         self.layout_edit(hwnd);
         self.rebuild_style(hwnd);
+        let now = self.now();
+        self.sync_toolbar_highlight(hwnd, now);
+        if self.pointer[0] >= 0.0
+            && self.popup.is_none()
+            && self.group_selection.is_none()
+            && self.tile_drag.is_none()
+            && self.resize_drag.is_none()
+        {
+            let p = self.pointer;
+            self.hover = if self.toolbar_hit(self.dimensions(hwnd).0, p).is_some() {
+                None
+            } else {
+                self.hit(hwnd, p[0] as i32, p[1] as i32)
+            };
+            self.sync_hover_reveal(hwnd, self.now());
+        }
         if floating_changed {
             apply_window_mode(hwnd, self.dock.floating, self.inspect);
         }
@@ -1382,6 +1623,7 @@ impl App {
         smoke: bool,
     ) -> Result<SecondaryDock, String> {
         let floating = dock.floating;
+        let last_glass_revision = glass.borrow().revision();
         let state = Box::new(RefCell::new(App {
             frame: None,
             window_shadow: None,
@@ -1401,6 +1643,8 @@ impl App {
             moving_window: false,
             accent_color,
             overlay: None,
+            revealed_overlay: None,
+            toolbar_hl_sprite: None,
             search_frost: None,
             search_text: None,
             symbols: crate::symbols::Symbols::default(),
@@ -1432,6 +1676,7 @@ impl App {
             resize_drag: None,
             pending_resize: None,
             pending_startup: std::collections::VecDeque::new(),
+            last_glass_revision,
             glass,
             packages: crate::widget_packages::Registry::discover(root),
             general: None,
@@ -1463,6 +1708,12 @@ impl App {
             zoomed_icons: HashMap::new(),
             zoomed_icons_2x: HashMap::new(),
             zoomed_labels: HashMap::new(),
+            revealed_labels: HashMap::new(),
+            hover_layout_cache: HashMap::new(),
+            hover_reveal_timer_target: None,
+            hover_reveal_suppressed: false,
+            defer_revealed_tile: false,
+            pending_revealed_tile: None,
             zoom_cache_seq: 0,
             add_tile: None,
             profile_counts: [0; 4],
@@ -1481,7 +1732,7 @@ impl App {
         }));
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style() | WS_EX_TOOLWINDOW,
-            wide("LumenNativeDockWindow").as_ptr(),
+            wide(dock_window_class_name(test_instance_tag().as_deref())).as_ptr(),
             wide(TITLE).as_ptr(),
             WS_POPUP | WS_CLIPCHILDREN,
             rect[0],
@@ -1508,7 +1759,7 @@ impl App {
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         apply_window_mode(hwnd, floating, inspect);
         UpdateWindow(hwnd);
-        state.borrow_mut().paint(hwnd);
+        paint_and_pace(&state, hwnd);
         Ok(SecondaryDock { hwnd, state })
     }
     pub(super) fn invalidate_item_caches(&mut self, id: &str) {
@@ -1528,6 +1779,9 @@ impl App {
         self.zoomed_icons.retain(|(item_id, _), _| item_id != id);
         self.zoomed_icons_2x.retain(|(item_id, _), _| item_id != id);
         self.zoomed_labels.retain(|(item_id, _), _| item_id != id);
+        self.revealed_labels.retain(|(item_id, _), _| item_id != id);
+        self.hover_layout_cache
+            .retain(|(item_id, _, _), _| item_id != id);
     }
     pub(super) unsafe fn apply_recycle_bin_state(&mut self, hwnd: HWND, full: bool) -> bool {
         if self.recycle_bin_full == full {
@@ -2058,12 +2312,17 @@ impl App {
             );
         }
     }
-    unsafe fn paint(&mut self, hwnd: HWND) {
+    unsafe fn paint(&mut self, hwnd: HWND) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let counts_before = self.profile_counts;
         let now = self.now();
+        let startup_primed = is_startup_primed(hwnd);
         self.label_budget = if self.scroll.moving(now) { 2 } else { 64 };
-        self.icon_budget = if self.scroll.moving(now) { 0 } else { 8 };
+        self.icon_budget = if !startup_primed || self.scroll.moving(now) {
+            0
+        } else {
+            8
+        };
         self.cache_pending = false;
         render::take_cost();
         let mut ps: PAINTSTRUCT = zeroed();
@@ -2112,6 +2371,7 @@ impl App {
         let own_alpha = (self.dock.opacity * 2.55).round() as u8;
         let group_op = crate::fusion::group_opacities(hwnd, own_alpha);
         let moving = self.moving_window || crate::fusion::is_moving(hwnd);
+        self.sync_toolbar_highlight(hwnd, now);
         let toolbar_count = self.toolbar_count();
         let fast_header_key = if bg_cached
             && self.resize_drag.is_none()
@@ -2157,6 +2417,7 @@ impl App {
                     (p * 1000.).round() as i32
                 ));
             }
+            push_toolbar_highlight_key(&mut hk, self.motion.toolbar_highlight_sample(now));
             hk
         } else {
             String::new()
@@ -2327,6 +2588,7 @@ impl App {
                     (p * 1000.).round() as i32
                 ));
             }
+            push_toolbar_highlight_key(&mut hk, self.motion.toolbar_highlight_sample(now));
             hk
         } else {
             String::new()
@@ -2417,6 +2679,57 @@ impl App {
                 .draw_rotated_alpha(dc, self.dpi, 0, 32., 28., 16., p.muted, 0., 0.62);
             let header = self.header_layout(w);
             let toolbar_dy = header.toolbar_y - 37.;
+            let hl_sample = self.motion.toolbar_highlight_sample(now);
+            if hl_sample.visible && hl_sample.opacity > 0.001 {
+                let peak_alpha = if crate::contrast::luminance(p.text) < 0.5 {
+                    128.0 / 255.0
+                } else {
+                    36.0 / 255.0
+                };
+                let alpha = (hl_sample.opacity * peak_alpha).clamp(0.0, 1.0);
+                let dpi = self.dpi;
+                if let Some(sprite) = self.toolbar_highlight_sprite() {
+                    let [spr_w_px, spr_h_px] = sprite.pixel_size();
+                    let spr_w_dip = spr_w_px as f32 / dpi;
+                    let spr_h_dip = spr_h_px as f32 / dpi;
+                    let batch = render::Batch::new(dc, dpi);
+                    if hl_sample.squeeze >= 0.999 {
+                        let snap_x = hl_sample.velocity[0].abs() < 1e-4;
+                        let snap_y = hl_sample.velocity[1].abs() < 1e-4;
+                        let mut sx = hl_sample.center[0] - spr_w_dip * 0.5;
+                        let mut sy = hl_sample.center[1] - spr_h_dip * 0.5;
+                        if snap_x {
+                            sx = (sx * dpi).round() / dpi;
+                        }
+                        if snap_y {
+                            sy = (sy * dpi).round() / dpi;
+                        }
+                        batch.blit_alpha(
+                            sprite,
+                            [sx, sy, sx + spr_w_dip, sy + spr_h_dip],
+                            alpha,
+                            snap_x && snap_y,
+                        );
+                    } else {
+                        let sw = spr_w_dip * hl_sample.squeeze;
+                        let sh = spr_h_dip * hl_sample.squeeze;
+                        let sx = hl_sample.center[0] - sw * 0.5;
+                        let sy = if hl_sample.velocity[1].abs() < 1e-4 {
+                            ((hl_sample.center[1] - sh * 0.5) * dpi).round() / dpi
+                        } else {
+                            hl_sample.center[1] - sh * 0.5
+                        };
+                        let srect = [sx, sy, sx + sw, sy + sh];
+                        batch.blit_scaled_alpha(
+                            sprite,
+                            srect,
+                            [hl_sample.center[0], sy + sh * 0.5],
+                            1.0,
+                            alpha,
+                        );
+                    }
+                }
+            }
             let toolbar_items = self.toolbar_items();
             for (i, item) in toolbar_items.iter().enumerate() {
                 let amount = self
@@ -2425,21 +2738,6 @@ impl App {
                     .get(&i)
                     .map_or(0., |t| t.sample(now));
                 let x = header.toolbar_x + i as f32 * header.toolbar_step;
-                if amount > 0.001 {
-                    Canvas::new(dc, self.dpi).round(
-                        [x - 15., 21. + toolbar_dy, x + 15., 51. + toolbar_dy],
-                        15.,
-                        0xffffff,
-                        (amount
-                            * if crate::contrast::luminance(p.text) < 0.5 {
-                                128.
-                            } else {
-                                36.
-                            }) as u8,
-                        false,
-                        false,
-                    );
-                }
                 let (toolbar_ink, _toolbar_muted) = self.adaptive_ink(
                     dc,
                     [x - 14., 22. + toolbar_dy, x + 14., 50. + toolbar_dy],
@@ -2598,6 +2896,8 @@ impl App {
             self.px(w - 6),
             self.px(h - 14),
         );
+        self.defer_revealed_tile = true;
+        self.pending_revealed_tile = None;
         self.paint_tiles(
             dc,
             hwnd,
@@ -2609,6 +2909,7 @@ impl App {
             groups_cache_eligible,
             groups_key,
         );
+        self.defer_revealed_tile = false;
         render::flush(dc);
         let tiles_ms = frame_started.elapsed().as_secs_f64() * 1000.;
         RestoreDC(dc, clip);
@@ -2622,6 +2923,19 @@ impl App {
                 1.0,
                 1.0,
             );
+        }
+        if let Some(pending) = self.pending_revealed_tile.take() {
+            let fg_clip = SaveDC(dc);
+            IntersectClipRect(
+                dc,
+                self.px(6),
+                self.px(8),
+                self.px(w - 6),
+                self.px(h - 6),
+            );
+            self.paint_revealed_foreground(dc, w, h, pending);
+            render::flush(dc);
+            RestoreDC(dc, fg_clip);
         }
         self.list_base = base;
         self.paint_floating(dc, hwnd, w);
@@ -2662,7 +2976,7 @@ impl App {
             );
         }
         self.paint_popup(dc, hwnd);
-        if self.cache_pending {
+        if self.cache_pending && is_startup_primed(hwnd) {
             self.ensure_motion_timer(hwnd);
         }
         let cpu_ms = frame_started.elapsed().as_secs_f64() * 1000.;
@@ -2684,9 +2998,11 @@ impl App {
         let present_ms = frame_started.elapsed().as_secs_f64() * 1000.;
         self.frame = Some(frame);
         EndPaint(hwnd, &ps);
-        if self.motion.timer_running && !self.moving_window && self.resize_drag.is_none() {
-            crate::motion::pace_vsync(hwnd, frame_started, &mut self.frame_queued, MOTION_FRAME);
-        }
+        let pace_started = if self.motion.timer_running && !self.moving_window && self.resize_drag.is_none() {
+            Some(frame_started)
+        } else {
+            None
+        };
         if std::env::var_os("LUMEN_TRACE_FRAMES").is_some() {
             eprintln!(
                 "native-frame ms={:.2} cpu={:.2} present={:.2} bg={:.2} header={:.2} tiles={:.2} regen={:?} draw_ns={:?} at={:.1}",
@@ -2699,6 +3015,7 @@ impl App {
                 self.now()
             );
         }
+        pace_started
     }
     unsafe fn surface(&self, dc: HDC, rect: [i32; 4], radius: i32, alpha: u8, outline: bool) {
         Canvas::new(dc, self.dpi).round(
@@ -2733,6 +3050,22 @@ impl App {
             } else {
                 0
             },
+        );
+    }
+}
+
+fn push_toolbar_highlight_key(hk: &mut String, sample: crate::motion::HighlightSample) {
+    use std::fmt::Write;
+    if !sample.visible || sample.opacity <= 0.001 {
+        hk.push_str(":tbhl:0");
+    } else {
+        let _ = write!(
+            hk,
+            ":tbhl:1:{}:{}:{}:{}",
+            (sample.center[0] * 256.).round() as i32,
+            (sample.center[1] * 256.).round() as i32,
+            (sample.squeeze * 1000.).round() as i32,
+            (sample.opacity * 1000.).round() as i32,
         );
     }
 }
@@ -3014,6 +3347,237 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static NC_MOUSE_TRACKED: RefCell<std::collections::HashSet<usize>> =
         RefCell::new(std::collections::HashSet::new());
+    static STARTUP_UNPRIMED: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    static TRAY_RETRY_STATE: RefCell<HashMap<usize, u32>> = RefCell::new(HashMap::new());
+    static TRAY_IN_FLIGHT: RefCell<std::collections::HashSet<usize>> =
+        RefCell::new(std::collections::HashSet::new());
+    static PENDING_UPDATE_TOAST: RefCell<HashMap<usize, (String, String)>> =
+        RefCell::new(HashMap::new());
+}
+struct TrayInFlightGuard(HWND);
+impl TrayInFlightGuard {
+    fn enter(hwnd: HWND) -> Option<Self> {
+        let key = hwnd as usize;
+        let entered = TRAY_IN_FLIGHT.with(|set| set.borrow_mut().insert(key));
+        entered.then_some(Self(hwnd))
+    }
+}
+impl Drop for TrayInFlightGuard {
+    fn drop(&mut self) {
+        TRAY_IN_FLIGHT.with(|set| {
+            set.borrow_mut().remove(&(self.0 as usize));
+        });
+    }
+}
+unsafe fn attempt_tray_registration(
+    hwnd: HWND,
+    pointer: *const RefCell<App>,
+    create_if_missing: bool,
+) {
+    let Some(_guard) = TrayInFlightGuard::enter(hwnd) else {
+        return;
+    };
+    let (root, mut tray) = {
+        let Ok(mut app) = (*pointer).try_borrow_mut() else {
+            return;
+        };
+        if app.is_duplicate {
+            return;
+        }
+        (app.root.clone(), app.tray.take())
+    };
+    if tray.is_none() && create_if_missing {
+        tray = crate::tray::Tray::new_deferred(hwnd, &root);
+    }
+    let registered = tray
+        .as_mut()
+        .is_some_and(|t| t.is_registered() || t.add());
+    if registered {
+        clear_tray_retry(hwnd);
+        if let Some((title, body)) =
+            PENDING_UPDATE_TOAST.with(|m| m.borrow_mut().remove(&(hwnd as usize)))
+        {
+            if let Some(t) = &mut tray {
+                t.notify(&title, &body);
+            }
+        }
+    } else if tray.is_some() {
+        schedule_tray_retry(hwnd);
+    }
+    if IsWindow(hwnd) != 0 {
+        if let Ok(mut app) = (*pointer).try_borrow_mut() {
+            if app.tray.is_none() {
+                app.tray = tray;
+            }
+        }
+    }
+}
+unsafe fn sync_tray_update_available(
+    hwnd: HWND,
+    pointer: *const RefCell<App>,
+    has_update: bool,
+) {
+    let Some(_guard) = TrayInFlightGuard::enter(hwnd) else {
+        return;
+    };
+    let mut tray = {
+        let Ok(mut app) = (*pointer).try_borrow_mut() else {
+            return;
+        };
+        if app
+            .tray
+            .as_ref()
+            .is_none_or(|t| t.update_available() == has_update)
+        {
+            return;
+        }
+        app.tray.take()
+    };
+    if let Some(ref mut t) = tray {
+        t.set_update_available(has_update);
+    }
+    if IsWindow(hwnd) != 0 {
+        if let Ok(mut app) = (*pointer).try_borrow_mut() {
+            if app.tray.is_none() {
+                app.tray = tray;
+            }
+        }
+    }
+}
+fn is_startup_primed(hwnd: HWND) -> bool {
+    STARTUP_UNPRIMED.with(|set| !set.borrow().contains(&(hwnd as usize)))
+}
+fn set_startup_primed(hwnd: HWND, primed: bool) {
+    STARTUP_UNPRIMED.with(|set| {
+        let mut set = set.borrow_mut();
+        if primed {
+            set.remove(&(hwnd as usize));
+        } else {
+            set.insert(hwnd as usize);
+        }
+    });
+}
+fn tray_retry_delay_ms(attempt: u32) -> u32 {
+    match attempt {
+        0 => 500,
+        1 => 1000,
+        2 => 2000,
+        3 => 4000,
+        _ => 5000,
+    }
+}
+unsafe fn schedule_tray_retry(hwnd: HWND) {
+    let attempt = TRAY_RETRY_STATE.with(|state| {
+        let mut map = state.borrow_mut();
+        let entry = map.entry(hwnd as usize).or_insert(0);
+        let cur = *entry;
+        *entry = cur.saturating_add(1);
+        cur
+    });
+    if attempt < 24 {
+        SetTimer(hwnd, TRAY_RETRY_TIMER, tray_retry_delay_ms(attempt), None);
+    } else {
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
+    }
+}
+unsafe fn clear_tray_retry(hwnd: HWND) {
+    TRAY_RETRY_STATE.with(|state| {
+        state.borrow_mut().remove(&(hwnd as usize));
+    });
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
+    }
+}
+unsafe fn paint_and_pace(cell: &RefCell<App>, hwnd: HWND) {
+    let pace_info = if let Ok(mut app) = cell.try_borrow_mut() {
+        app.paint(hwnd)
+            .map(|started| (started, app.frame_queued))
+    } else {
+        None
+    };
+    if let Some((frame_started, mut frame_queued)) = pace_info {
+        crate::motion::pace_vsync(hwnd, frame_started, &mut frame_queued, MOTION_FRAME);
+        if frame_queued {
+            if let Ok(mut app) = cell.try_borrow_mut() {
+                app.frame_queued = true;
+            }
+        }
+    }
+}
+fn test_instance_tag_from(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+fn test_instance_tag() -> Option<String> {
+    test_instance_tag_from(std::env::var("LUMEN_TEST_INSTANCE_TAG").ok().as_deref())
+}
+fn instance_mutex_name(smoke: bool, tag: Option<&str>) -> String {
+    if smoke {
+        format!("Local\\LumenNativeDockSmoke-{}", std::process::id())
+    } else if let Some(tag) = tag {
+        format!("Local\\LumenNativeDockPrototype_{tag}")
+    } else {
+        "Local\\LumenNativeDockPrototype".into()
+    }
+}
+fn dock_window_class_name(tag: Option<&str>) -> String {
+    if let Some(tag) = tag {
+        format!("LumenNativeDockWindow_{tag}")
+    } else {
+        "LumenNativeDockWindow".into()
+    }
+}
+fn poll_for_existing_window<F>(
+    mut find: F,
+    max_wait: std::time::Duration,
+    interval: std::time::Duration,
+) -> Option<HWND>
+where
+    F: FnMut() -> HWND,
+{
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
+        let hwnd = find();
+        if !hwnd.is_null() {
+            return Some(hwnd);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        std::thread::sleep(interval.min(deadline - now));
+    }
+}
+fn quit_target_window<F>(
+    mutex_already_exists: bool,
+    mut find: F,
+    max_wait: std::time::Duration,
+    interval: std::time::Duration,
+) -> Option<HWND>
+where
+    F: FnMut() -> HWND,
+{
+    let existing = find();
+    if !existing.is_null() {
+        return Some(existing);
+    }
+    if !mutex_already_exists {
+        return None;
+    }
+    poll_for_existing_window(find, max_wait, interval)
+}
+fn already_exists_timeout_result(inspect: bool) -> Result<(), String> {
+    if inspect {
+        Err("The native dock is already running. Close it from its ··· menu first.".into())
+    } else {
+        crate::logger::warn(
+            "app",
+            "startup mutex is held by another instance, but its window did not appear within 3s; exiting cleanly",
+        );
+        Ok(())
+    }
 }
 fn is_nc_mouse_tracked(hwnd: HWND) -> bool {
     NC_MOUSE_TRACKED.with(|set| set.borrow().contains(&(hwnd as usize)))
@@ -3222,6 +3786,8 @@ unsafe fn sync_display_change(hwnd: HWND, pointer: *const RefCell<App>) {
             app.groups_base = None;
             app.groups_base_key.clear();
             app.overlay = None;
+            app.revealed_overlay = None;
+            app.toolbar_hl_sprite = None;
             app.search_frost = None;
             app.search_text = None;
             app.add_tile = None;
@@ -3234,6 +3800,8 @@ unsafe fn sync_display_change(hwnd: HWND, pointer: *const RefCell<App>) {
             app.zoomed_icons.clear();
             app.zoomed_icons_2x.clear();
             app.zoomed_labels.clear();
+            app.revealed_labels.clear();
+            app.hover_layout_cache.clear();
             app.background_key.clear();
             app.bump_dock_revision();
             app.layout_edit(hwnd);
@@ -3329,11 +3897,6 @@ unsafe extern "system" fn wndproc(
                 app.display_sig = crate::geometry::display_topology_signature();
                 app.display_watcher = create_display_watcher(hwnd);
                 app.dpi = crate::geometry::window_dpi(hwnd);
-                if !app.smoke {
-                    app.recycle_bin_full = shell_ops::query_recycle_bin_full().unwrap_or(false);
-                    app.recycle_bin_watch =
-                        shell_ops::RecycleBinWatch::register(hwnd, RECYCLE_BIN_NOTIFY);
-                }
                 if std::env::args().any(|a| a == "--smoke-test") {
                     app.glass.borrow_mut().refresh();
                 } else {
@@ -3388,10 +3951,7 @@ unsafe extern "system" fn wndproc(
                 }
                 ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, null_mut());
                 ChangeWindowMessageFilterEx(hwnd, 0x0049, MSGFLT_ALLOW, null_mut());
-                app.tray = crate::tray::Tray::new(hwnd, &app.root);
-                if app.tray.as_ref().is_some_and(|t| !t.is_registered()) {
-                    SetTimer(hwnd, TRAY_RETRY_TIMER, 1500, None);
-                }
+                app.tray = crate::tray::Tray::new_deferred(hwnd, &app.root);
             }
             let yes = 1u32;
             DwmSetWindowAttribute(hwnd, 11, &yes as *const _ as _, 4);
@@ -3412,12 +3972,15 @@ unsafe extern "system" fn wndproc(
                         crate::logger::info("update", format!("applied update to v{version}"));
                         app.status = format!("Updated to Lumen v{version}!");
                         app.status_ticks = 0;
-                        if let Some(tray) = &mut app.tray {
-                            tray.notify(
-                                "Lumen Updated",
-                                &format!("Successfully updated to Lumen v{version}."),
+                        PENDING_UPDATE_TOAST.with(|m| {
+                            m.borrow_mut().insert(
+                                hwnd as usize,
+                                (
+                                    "Lumen Updated".into(),
+                                    format!("Successfully updated to Lumen v{version}."),
+                                ),
                             );
-                        }
+                        });
                         if let Some(host) = app.ensure_general() {
                             host.announce_applied_update(&version);
                         }
@@ -3428,16 +3991,8 @@ unsafe extern "system" fn wndproc(
             0
         }
         message if message == app.taskbar_created && message != 0 => {
-            if let Some(tray) = &mut app.tray {
-                if tray.add() {
-                    KillTimer(hwnd, TRAY_RETRY_TIMER);
-                }
-            } else {
-                app.tray = crate::tray::Tray::new(hwnd, &app.root);
-                if app.tray.as_ref().is_some_and(|t| t.is_registered()) {
-                    KillTimer(hwnd, TRAY_RETRY_TIMER);
-                }
-            }
+            drop(app);
+            attempt_tray_registration(hwnd, pointer, true);
             0
         }
         message if message == WM_APP + 31 => {
@@ -3567,7 +4122,8 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_PAINT => {
-            app.paint(hwnd);
+            drop(app);
+            paint_and_pace(&*pointer, hwnd);
             0
         }
         WM_ERASEBKGND => 1,
@@ -3709,7 +4265,12 @@ unsafe extern "system" fn wndproc(
                 InvalidateRect(hwnd, null(), 0);
             }
             app.clear_pressed = false;
-            app.toolbar_pressed = None;
+            if app.toolbar_pressed.take().is_some() {
+                let count = app.toolbar_count();
+                let now = app.now();
+                app.motion.toolbar_press(None, count, now);
+                app.arm_motion(hwnd);
+            }
             app.add_pressed = false;
             app.bar_drag = None;
             if let Some(selection) = &mut app.group_selection {
@@ -3750,6 +4311,7 @@ unsafe extern "system" fn wndproc(
             }
             if !focused_own_child {
                 app.cancel_pointer(hwnd);
+                app.pointer = [-1000.; 2];
             }
             if message == WM_CANCELMODE {
                 ReleaseCapture();
@@ -3814,6 +4376,7 @@ unsafe extern "system" fn wndproc(
         WM_DPICHANGED => {
             let new_dpi = ((wparam as u16) as f32 / 96.0).max(1.0);
             app.dpi = new_dpi;
+            app.toolbar_hl_sprite = None;
             let rect = crate::geometry::clamp_dpi_rect(
                 *(lparam as *const RECT),
                 crate::geometry::DOCK_MIN,
@@ -3830,6 +4393,7 @@ unsafe extern "system" fn wndproc(
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             if let Ok(mut app) = (*pointer).try_borrow_mut() {
+                app.toolbar_hl_sprite = None;
                 app.rebuild_style(hwnd);
             }
             0
@@ -3847,17 +4411,20 @@ unsafe extern "system" fn wndproc(
             if std::env::var_os("LUMEN_TRACE_FRAMES").is_some() {
                 eprintln!("native-move freeze=false");
             }
+            app.dpi = crate::geometry::window_dpi(hwnd).max(1.);
             if app.is_duplicate {
                 crate::multi_monitor::record_duplicate_bounds(hwnd, app.dpi);
-            } else if !crate::multi_monitor::is_primary_displaced("launcher") {
-                let mut rect: RECT = zeroed();
-                GetWindowRect(hwnd, &mut rect);
-                app.dock.position = Some([rect.left, rect.top]);
-                app.dock.size = Some([
-                    ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
-                    ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
-                ]);
-                app.save_bounds();
+            } else {
+                if !crate::multi_monitor::is_primary_displaced("launcher") {
+                    let mut rect: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut rect);
+                    app.dock.position = Some([rect.left, rect.top]);
+                    app.dock.size = Some([
+                        ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
+                        ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
+                    ]);
+                    app.save_bounds();
+                }
                 crate::multi_monitor::record_primary_bounds(hwnd, "launcher", app.dpi);
             }
             let accent = app.glass.borrow().wallpaper_accent_for(hwnd);
@@ -3926,7 +4493,12 @@ unsafe extern "system" fn wndproc(
             if app.group_selection_down(hwnd, p) {
                 return 0;
             }
-            if let Some(button) = app.toolbar_hit(width, p) {
+            if let Some(button) = app
+                .group_selection
+                .is_none()
+                .then(|| app.toolbar_hit(width, p))
+                .flatten()
+            {
                 if !ctrl_held {
                     app.clear_multi_selection(hwnd);
                 }
@@ -3934,6 +4506,12 @@ unsafe extern "system" fn wndproc(
                 app.toolbar_pressed = Some(button);
                 let count = app.toolbar_count();
                 let now = app.now();
+                if let Some(id) = app.toolbar_target_id(button) {
+                    if app.motion.toolbar_highlight_active_target_id() != Some(id.as_str()) {
+                        let center = app.toolbar_button_center(width, button);
+                        app.motion.toolbar_highlight_to(&id, center, now);
+                    }
+                }
                 app.motion.toolbar_press(Some(button), count, now);
                 app.arm_motion(hwnd);
                 SetCapture(hwnd);
@@ -4234,14 +4812,45 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        m if m == crate::multi_monitor::GLASS_READY_MESSAGE => {
+            if !app.is_duplicate && app.glass.borrow().revision() != app.last_glass_revision {
+                app.notify_wallpaper_changed(hwnd);
+            }
+            0
+        }
         STARTUP_WIDGET => {
             if let Some(id) = app.pending_startup.pop_front() {
                 app.show_package(&id);
                 if !app.pending_startup.is_empty() {
                     PostMessageW(hwnd, STARTUP_WIDGET, 0, 0);
-                } else if crate::motion::low_power() {
-                    crate::glass::trim_working_set();
+                } else {
+                    if !app.is_duplicate
+                        && app.glass.borrow().revision() != app.last_glass_revision
+                    {
+                        app.notify_wallpaper_changed(hwnd);
+                    }
+                    if crate::motion::low_power() {
+                        crate::glass::trim_working_set();
+                    }
                 }
+            }
+            0
+        }
+        WM_TIMER if wparam == HOVER_REVEAL_TIMER => {
+            KillTimer(hwnd, HOVER_REVEAL_TIMER);
+            app.hover_reveal_timer_target = None;
+            let now = app.now();
+            if app.motion.hover_reveal_force_if_due(now, 12.0) {
+                app.arm_motion(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            } else if let Some(rem) = app.motion.hover_reveal_pending_remaining_ms(now) {
+                SetTimer(
+                    hwnd,
+                    HOVER_REVEAL_TIMER,
+                    (rem.ceil().max(1.0)) as u32,
+                    None,
+                );
+                app.hover_reveal_timer_target = app.motion.hover_reveal_active_id().map(str::to_owned);
             }
             0
         }
@@ -4286,9 +4895,6 @@ unsafe extern "system" fn wndproc(
             if !updating {
                 KillTimer(hwnd, UPDATE_PROGRESS_TIMER);
             }
-            if let Some(tray) = &mut app.tray {
-                tray.set_update_available(has_update);
-            }
             for action in update_actions {
                 if let Err(error) = app.manage(action) {
                     if let Some(host) = &mut app.general {
@@ -4296,13 +4902,53 @@ unsafe extern "system" fn wndproc(
                     }
                 }
             }
+            let needs_tray_sync = app
+                .tray
+                .as_ref()
+                .is_some_and(|t| t.update_available() != has_update);
+            if needs_tray_sync {
+                drop(app);
+                sync_tray_update_available(hwnd, pointer, has_update);
+            }
             0
         }
         WM_TIMER if wparam == PIN_TIMER => {
-            if !app.is_duplicate {
-                app.sync_recycle_bin_state(hwnd);
+            let check_bin = !app.is_duplicate && app.dock.items.iter().any(|i| i.is_recycle_bin());
+            if check_bin {
+                drop(app);
+                let full = shell_ops::query_recycle_bin_full();
+                if IsWindow(hwnd) == 0 {
+                    return 0;
+                }
+                let Ok(reborrowed) = (*pointer).try_borrow_mut() else {
+                    return 0;
+                };
+                app = reborrowed;
+                if let Some(full) = full {
+                    app.apply_recycle_bin_state(hwnd, full);
+                }
             }
+            let prev_rev_before_desktop = app.dock_revision;
             app.sync_desktop_items(hwnd);
+            if app.dock_revision != prev_rev_before_desktop {
+                let ids: std::collections::HashSet<String> =
+                    app.dock.items.iter().map(|i| i.id.clone()).collect();
+                app.revealed_labels
+                    .retain(|(id, _), _| ids.contains(id));
+                app.hover_layout_cache
+                    .retain(|(id, _, _), _| ids.contains(id));
+                if app.pointer[0] >= 0.0
+                    && app.popup.is_none()
+                    && app.group_selection.is_none()
+                    && app.tile_drag.is_none()
+                    && app.resize_drag.is_none()
+                {
+                    let p = app.pointer;
+                    app.hover = app.hit(hwnd, p[0] as i32, p[1] as i32);
+                    let now = app.now();
+                    app.sync_hover_reveal(hwnd, now);
+                }
+            }
             let (update_actions, has_update, updating) = if let Some(host) = &mut app.general {
                 (host.poll_update(), host.has_update(), host.is_updating())
             } else {
@@ -4311,15 +4957,27 @@ unsafe extern "system" fn wndproc(
             if updating {
                 SetTimer(hwnd, UPDATE_PROGRESS_TIMER, 50, None);
             }
-            if let Some(tray) = &mut app.tray {
-                tray.set_update_available(has_update);
-            }
             for action in update_actions {
                 if let Err(error) = app.manage(action) {
                     if let Some(host) = &mut app.general {
                         host.report_error(&error);
                     }
                 }
+            }
+            if app
+                .tray
+                .as_ref()
+                .is_some_and(|t| t.update_available() != has_update)
+            {
+                drop(app);
+                sync_tray_update_available(hwnd, pointer, has_update);
+                if IsWindow(hwnd) == 0 {
+                    return 0;
+                }
+                let Ok(reborrowed) = (*pointer).try_borrow_mut() else {
+                    return 0;
+                };
+                app = reborrowed;
             }
             app.refresh_manager();
             app.packages.tick();
@@ -4344,6 +5002,17 @@ unsafe extern "system" fn wndproc(
                 }));
                 app.prune_selection();
                 app.bump_dock_revision();
+                if app.pointer[0] >= 0.0
+                    && app.popup.is_none()
+                    && app.group_selection.is_none()
+                    && app.tile_drag.is_none()
+                    && app.resize_drag.is_none()
+                {
+                    let p = app.pointer;
+                    app.hover = app.hit(hwnd, p[0] as i32, p[1] as i32);
+                    let now = app.now();
+                    app.sync_hover_reveal(hwnd, now);
+                }
                 if !app.query.is_empty() {
                     app.arm_motion(hwnd);
                 }
@@ -4375,6 +5044,9 @@ unsafe extern "system" fn wndproc(
                 }
             }
             if !app.is_duplicate {
+                if app.glass.borrow().revision() != app.last_glass_revision {
+                    app.notify_wallpaper_changed(hwnd);
+                }
                 app.wallpaper_poll_ticks = app.wallpaper_poll_ticks.wrapping_add(1);
                 if app.wallpaper_poll_ticks % 3 == 0 {
                     app.glass.borrow_mut().poll_async(hwnd, WALLPAPER_READY);
@@ -4395,16 +5067,8 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_TIMER if wparam == TRAY_RETRY_TIMER => {
-            if let Some(tray) = &mut app.tray {
-                if tray.is_registered() || tray.add() {
-                    KillTimer(hwnd, TRAY_RETRY_TIMER);
-                }
-            } else {
-                app.tray = crate::tray::Tray::new(hwnd, &app.root);
-                if app.tray.as_ref().is_some_and(|t| t.is_registered()) {
-                    KillTimer(hwnd, TRAY_RETRY_TIMER);
-                }
-            }
+            drop(app);
+            attempt_tray_registration(hwnd, pointer, true);
             0
         }
         WM_TIMER if wparam == WALLPAPER_DEBOUNCE_TIMER => {
@@ -4447,15 +5111,18 @@ unsafe extern "system" fn wndproc(
                     app.settings.hwnd = null_mut();
                     DestroyWindow(settings_hwnd);
                 }
-                if !app.smoke && !crate::multi_monitor::is_primary_displaced("launcher") {
-                    let mut rect: RECT = zeroed();
-                    GetWindowRect(hwnd, &mut rect);
-                    app.dock.position = Some([rect.left, rect.top]);
-                    app.dock.size = Some([
-                        ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
-                        ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
-                    ]);
-                    app.save_bounds();
+                if !app.smoke {
+                    if !crate::multi_monitor::is_primary_displaced("launcher") {
+                        let mut rect: RECT = zeroed();
+                        GetWindowRect(hwnd, &mut rect);
+                        app.dock.position = Some([rect.left, rect.top]);
+                        app.dock.size = Some([
+                            ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
+                            ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
+                        ]);
+                        app.save_bounds();
+                    }
+                    crate::multi_monitor::record_primary_bounds(hwnd, "launcher", app.dpi);
                 }
                 drop(app);
                 DestroyWindow(hwnd);
@@ -4463,6 +5130,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_CLOSE => {
+            app.dpi = crate::geometry::window_dpi(hwnd).max(1.);
             if app.is_duplicate {
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
@@ -4476,15 +5144,18 @@ unsafe extern "system" fn wndproc(
                 app.settings.hwnd = null_mut();
                 DestroyWindow(settings_hwnd);
             }
-            if !app.smoke && !crate::multi_monitor::is_primary_displaced("launcher") {
-                let mut rect: RECT = zeroed();
-                GetWindowRect(hwnd, &mut rect);
-                app.dock.position = Some([rect.left, rect.top]);
-                app.dock.size = Some([
-                    ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
-                    ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
-                ]);
-                app.save_bounds();
+            if !app.smoke {
+                if !crate::multi_monitor::is_primary_displaced("launcher") {
+                    let mut rect: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut rect);
+                    app.dock.position = Some([rect.left, rect.top]);
+                    app.dock.size = Some([
+                        ((rect.right - rect.left) as f32 / app.dpi).round() as i32,
+                        ((rect.bottom - rect.top) as f32 / app.dpi).round() as i32,
+                    ]);
+                    app.save_bounds();
+                }
+                crate::multi_monitor::record_primary_bounds(hwnd, "launcher", app.dpi);
             }
             // Drop mutable borrow before destruction, so WM_DESTROY can borrow.
             drop(app);
@@ -4492,8 +5163,15 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_DESTROY => {
+            app.dpi = crate::geometry::window_dpi(hwnd).max(1.);
             if app.is_duplicate {
-                for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER, CUT_FADE_TIMER] {
+                for id in [
+                    MOTION_TIMER,
+                    LAUNCH_TIMER,
+                    CARET_TIMER,
+                    CUT_FADE_TIMER,
+                    HOVER_REVEAL_TIMER,
+                ] {
                     KillTimer(hwnd, id);
                 }
                 return 0;
@@ -4515,7 +5193,13 @@ unsafe extern "system" fn wndproc(
             KillTimer(hwnd, UPDATE_PROGRESS_TIMER);
             KillTimer(hwnd, TRAY_RETRY_TIMER);
             KillTimer(hwnd, WALLPAPER_DEBOUNCE_TIMER);
-            for id in [MOTION_TIMER, LAUNCH_TIMER, CARET_TIMER, CUT_FADE_TIMER] {
+            for id in [
+                MOTION_TIMER,
+                LAUNCH_TIMER,
+                CARET_TIMER,
+                CUT_FADE_TIMER,
+                HOVER_REVEAL_TIMER,
+            ] {
                 KillTimer(hwnd, id);
             }
             request_quit();
@@ -4524,6 +5208,14 @@ unsafe extern "system" fn wndproc(
         }
         WM_NCDESTROY => {
             set_nc_mouse_tracked(hwnd, false);
+            set_startup_primed(hwnd, true);
+            clear_tray_retry(hwnd);
+            TRAY_IN_FLIGHT.with(|set| {
+                set.borrow_mut().remove(&(hwnd as usize));
+            });
+            PENDING_UPDATE_TOAST.with(|m| {
+                m.borrow_mut().remove(&(hwnd as usize));
+            });
             crate::gpu::remove_surface(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DefWindowProcW(hwnd, message, wparam, lparam)
@@ -4572,8 +5264,45 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        STARTUP_PRIME => {
+            let is_dup = app.is_duplicate;
+            let smoke = app.smoke;
+            let root = app.root.clone();
+            drop(app);
+            if !is_dup {
+                set_startup_primed(hwnd, true);
+                crate::general::reconcile_startup_async(root, smoke);
+                attempt_tray_registration(hwnd, pointer, false);
+                if !smoke {
+                    let full = shell_ops::query_recycle_bin_full().unwrap_or(false);
+                    let watch = shell_ops::RecycleBinWatch::register(hwnd, RECYCLE_BIN_NOTIFY);
+                    if IsWindow(hwnd) != 0 {
+                        if let Ok(mut app) = (*pointer).try_borrow_mut() {
+                            app.recycle_bin_watch = watch;
+                            if full {
+                                app.apply_recycle_bin_state(hwnd, true);
+                            }
+                        }
+                    }
+                }
+                if IsWindow(hwnd) != 0 {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            0
+        }
         RECYCLE_BIN_NOTIFY => {
-            app.sync_recycle_bin_state(hwnd);
+            let has_bin = app.dock.items.iter().any(|i| i.is_recycle_bin());
+            drop(app);
+            if has_bin {
+                if let Some(full) = shell_ops::query_recycle_bin_full() {
+                    if IsWindow(hwnd) != 0 {
+                        if let Ok(mut app) = (*pointer).try_borrow_mut() {
+                            app.apply_recycle_bin_state(hwnd, full);
+                        }
+                    }
+                }
+            }
             0
         }
         _ => {
@@ -4687,35 +5416,44 @@ pub fn run() -> Result<(), String> {
         if context != INVALID_HANDLE_VALUE {
             ActivateActCtx(context, &mut activation_cookie);
         }
-        let mutex_name = if smoke {
-            format!("Local\\LumenNativeDockSmoke-{}", std::process::id())
-        } else {
-            "Local\\LumenNativeDockPrototype".into()
-        };
+        let tag = test_instance_tag();
+        let mutex_name = instance_mutex_name(smoke, tag.as_deref());
+        let class_name = dock_window_class_name(tag.as_deref());
+        let class = wide(&class_name);
         let mutex = CreateMutexW(null(), 0, wide(mutex_name).as_ptr());
         if mutex.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
+        let mutex_already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
         // A normal app command for graceful local reloads, preserving all widget
         // state through the same WM_CLOSE path as Quit in the tray.
         if std::env::args().any(|arg| arg == "--quit") {
-            let existing = FindWindowW(wide("LumenNativeDockWindow").as_ptr(), null());
-            let posted = !existing.is_null() && PostMessageW(existing, WM_CLOSE, 0, 0) != 0;
+            let existing = quit_target_window(
+                mutex_already_exists,
+                || FindWindowW(class.as_ptr(), null()),
+                std::time::Duration::from_secs(3),
+                std::time::Duration::from_millis(50),
+            );
+            let posted = existing.is_some_and(|h| PostMessageW(h, WM_CLOSE, 0, 0) != 0);
             crate::logger::info(
                 "app",
                 format!(
-                    "quit requested via --quit (found={}, posted={})",
-                    !existing.is_null(),
-                    posted
+                    "quit requested via --quit (found={}, posted={}, mutex_held={})",
+                    existing.is_some(),
+                    posted,
+                    mutex_already_exists
                 ),
             );
             CloseHandle(mutex);
             return Ok(());
         }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if mutex_already_exists {
             if !smoke {
-                let existing = FindWindowW(wide("LumenNativeDockWindow").as_ptr(), null());
-                if !existing.is_null() {
+                if let Some(existing) = poll_for_existing_window(
+                    || FindWindowW(class.as_ptr(), null()),
+                    std::time::Duration::from_secs(3),
+                    std::time::Duration::from_millis(50),
+                ) {
                     let mut sent = false;
                     let packages = crate::widget_packages::Registry::discover(&root);
                     for id in packages.ids() {
@@ -4739,6 +5477,8 @@ pub fn run() -> Result<(), String> {
                     CloseHandle(mutex);
                     return Ok(());
                 }
+                CloseHandle(mutex);
+                return already_exists_timeout_result(inspect);
             }
             CloseHandle(mutex);
             return Err(
@@ -4746,7 +5486,6 @@ pub fn run() -> Result<(), String> {
             );
         }
         let instance = GetModuleHandleW(null());
-        let class = wide("LumenNativeDockWindow");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
@@ -4761,11 +5500,21 @@ pub fn run() -> Result<(), String> {
         }
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
-        let dpi = GetDpiForSystem() as f32 / 96.0;
+        let sys_dpi = GetDpiForSystem() as f32 / 96.0;
+        let size = dock.size.unwrap_or([746, 370]);
+        let default_w = (size[0] as f32 * sys_dpi).round() as i32;
+        let (bounds, dpi, _) = crate::geometry::resolve_startup_rect(
+            dock.position,
+            [work.right - default_w - 36, work.top + 72],
+            size,
+            crate::geometry::DOCK_MIN,
+        );
         if let Err(error) = crate::general::load_preferences(&root) {
             crate::logger::warn("app", format!("failed to load preferences: {error}"));
             eprintln!("native-general: {error}");
         }
+        let glass = std::rc::Rc::new(RefCell::new(Glass::new(crate::glass::global_blur(), dpi)));
+        let last_glass_revision = glass.borrow().revision();
         let mut app = Box::new(RefCell::new(App {
             frame: None,
             window_shadow: None,
@@ -4785,6 +5534,8 @@ pub fn run() -> Result<(), String> {
             moving_window: false,
             accent_color,
             overlay: None,
+            revealed_overlay: None,
+            toolbar_hl_sprite: None,
             search_frost: None,
             search_text: None,
             symbols: crate::symbols::Symbols::default(),
@@ -4816,7 +5567,8 @@ pub fn run() -> Result<(), String> {
             resize_drag: None,
             pending_resize: None,
             pending_startup: std::collections::VecDeque::new(),
-            glass: std::rc::Rc::new(RefCell::new(Glass::new(crate::glass::global_blur(), dpi))),
+            glass,
+            last_glass_revision,
             packages: crate::widget_packages::Registry::discover(&root),
             general: None,
             display_watcher: null_mut(),
@@ -4847,6 +5599,12 @@ pub fn run() -> Result<(), String> {
             zoomed_icons: HashMap::new(),
             zoomed_icons_2x: HashMap::new(),
             zoomed_labels: HashMap::new(),
+            revealed_labels: HashMap::new(),
+            hover_layout_cache: HashMap::new(),
+            hover_reveal_timer_target: None,
+            hover_reveal_suppressed: false,
+            defer_revealed_tile: false,
+            pending_revealed_tile: None,
             zoom_cache_seq: 0,
             add_tile: None,
             profile_counts: [0; 4],
@@ -4863,41 +5621,11 @@ pub fn run() -> Result<(), String> {
             started: std::time::Instant::now(),
             cpu_start: process_cpu(),
         }));
-        let size = app.borrow().dock.size.unwrap_or([746, 370]);
-        let width = (size[0] as f32 * dpi).round() as i32;
-        let height = (size[1] as f32 * dpi).round() as i32;
-        let saved = app
-            .borrow()
-            .dock
-            .position
-            .unwrap_or([work.right - width - 36, work.top + 72]);
-        // Retain saved positions on any connected monitor, including negative X.
-        let mut rect = RECT {
-            left: saved[0],
-            top: saved[1],
-            right: saved[0] + width,
-            bottom: saved[1] + height,
-        };
-        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(monitor, &mut info);
-        let min_px = crate::geometry::DOCK_MIN.map(|v| (v as f32 * dpi).round() as i32);
-        let clamped = crate::geometry::clamp_rect_to_work(
-            [rect.left, rect.top, rect.right, rect.bottom],
-            [
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            ],
-            min_px,
-        );
         let (left, top, width, height) = (
-            clamped[0],
-            clamped[1],
-            clamped[2] - clamped[0],
-            clamped[3] - clamped[1],
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
         );
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style()
@@ -4922,8 +5650,18 @@ pub fn run() -> Result<(), String> {
             CloseHandle(mutex);
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let (live_dpi, _) =
+        set_startup_primed(hwnd, false);
+        let (_, _) =
             crate::geometry::clamp_window_to_work(hwnd, crate::geometry::DOCK_MIN, dpi);
+        if crate::multi_monitor::is_primary_displaced("launcher") {
+            crate::multi_monitor::restore_primary_window(
+                hwnd,
+                "launcher",
+                crate::geometry::DOCK_MIN,
+            );
+        }
+        crate::multi_monitor::register_widget(hwnd, "launcher");
+        let live_dpi = crate::geometry::window_dpi(hwnd).max(1.);
         if (app.borrow().dpi - live_dpi).abs() > 0.005 {
             let mut a = app.borrow_mut();
             a.dpi = live_dpi;
@@ -4944,7 +5682,7 @@ pub fn run() -> Result<(), String> {
         UpdateWindow(hwnd);
         // A fresh layered window has no backing surface until its first upload.
         // Initialize it explicitly; later frames are driven by WM_PAINT/timers.
-        app.borrow_mut().paint(hwnd);
+        paint_and_pace(&app, hwnd);
         println!(
             "native-dock-ready startup_ms={} items={} pid={} wallpaper_glass={}",
             app.borrow().started.elapsed().as_millis(),
@@ -4985,6 +5723,7 @@ pub fn run() -> Result<(), String> {
         if std::env::args().any(|a| a == "--manage-widgets") {
             app.borrow_mut().show_general();
         }
+        PostMessageW(hwnd, STARTUP_PRIME, 0, 0);
         reset_quit_requested();
         let mut message: MSG = zeroed();
         let mut input_streak = 0u32;
@@ -5558,5 +6297,118 @@ mod tests {
             DestroyWindow(hwnd);
             UnregisterClassW(cls.as_ptr(), hinst);
         }
+    }
+    #[test]
+    fn test_instance_tag_and_isolation_names() {
+        assert_eq!(test_instance_tag_from(None), None);
+        assert_eq!(test_instance_tag_from(Some("")), None);
+        assert_eq!(test_instance_tag_from(Some("   ")), None);
+        assert_eq!(
+            test_instance_tag_from(Some("  ci-42  ")),
+            Some("ci-42".into())
+        );
+
+        assert_eq!(
+            instance_mutex_name(false, None),
+            "Local\\LumenNativeDockPrototype"
+        );
+        assert_eq!(
+            instance_mutex_name(false, Some("ci-42")),
+            "Local\\LumenNativeDockPrototype_ci-42"
+        );
+        assert_eq!(
+            dock_window_class_name(None),
+            "LumenNativeDockWindow"
+        );
+        assert_eq!(
+            dock_window_class_name(Some("ci-42")),
+            "LumenNativeDockWindow_ci-42"
+        );
+    }
+    #[test]
+    fn poll_for_existing_window_handles_delayed_primary_and_timeout() {
+        let mut attempts = 0u32;
+        let fake_hwnd = 0x1234usize as HWND;
+        let found = poll_for_existing_window(
+            || {
+                attempts += 1;
+                if attempts >= 3 {
+                    fake_hwnd
+                } else {
+                    null_mut()
+                }
+            },
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(10),
+        );
+        assert_eq!(found, Some(fake_hwnd));
+        assert_eq!(attempts, 3);
+
+        let mut timeout_attempts = 0u32;
+        let timed_out = poll_for_existing_window(
+            || {
+                timeout_attempts += 1;
+                null_mut()
+            },
+            std::time::Duration::from_millis(45),
+            std::time::Duration::from_millis(15),
+        );
+        assert_eq!(timed_out, None);
+        assert!(timeout_attempts >= 2);
+    }
+    #[test]
+    fn already_exists_timeout_returns_ok_unattended_and_err_when_inspect() {
+        assert!(already_exists_timeout_result(false).is_ok());
+        assert!(already_exists_timeout_result(true).is_err());
+    }
+    #[test]
+    fn quit_target_window_polls_only_when_mutex_is_held() {
+        let mut no_mutex_calls = 0u32;
+        let none_without_mutex = quit_target_window(
+            false,
+            || {
+                no_mutex_calls += 1;
+                null_mut()
+            },
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(10),
+        );
+        assert_eq!(none_without_mutex, None);
+        assert_eq!(no_mutex_calls, 1, "--quit must not poll when no mutex exists");
+
+        let fake_hwnd = 0x5678usize as HWND;
+        let mut held_calls = 0u32;
+        let found_when_held = quit_target_window(
+            true,
+            || {
+                held_calls += 1;
+                if held_calls >= 3 {
+                    fake_hwnd
+                } else {
+                    null_mut()
+                }
+            },
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_millis(10),
+        );
+        assert_eq!(found_when_held, Some(fake_hwnd));
+        assert_eq!(held_calls, 3);
+    }
+    #[test]
+    fn tray_in_flight_guard_prevents_reentrant_take_and_clears_on_drop() {
+        let fake_hwnd = 0x9abcusize as HWND;
+        assert!(TrayInFlightGuard::enter(fake_hwnd).is_some());
+        {
+            let guard = TrayInFlightGuard::enter(fake_hwnd).expect("first enter succeeds");
+            assert!(
+                TrayInFlightGuard::enter(fake_hwnd).is_none(),
+                "reentrant enter must be rejected while first guard is held"
+            );
+            drop(guard);
+        }
+        assert!(
+            TrayInFlightGuard::enter(fake_hwnd).is_some(),
+            "guard drop must release in-flight lock"
+        );
     }
 }

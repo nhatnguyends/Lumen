@@ -1,17 +1,20 @@
 //! Per-user login startup for the portable native edition, without Python.
 use std::{
+    fs::OpenOptions,
+    io::Write,
     mem::{size_of, zeroed},
     os::windows::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     ptr::{null, null_mut},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, HANDLE},
+    Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, HANDLE, HLOCAL},
     Security::{
         DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation,
-        TokenPrimary, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-        TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+        TokenPrimary, TokenUser, PSID, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
     },
     System::{
         Registry::*,
@@ -40,12 +43,88 @@ extern "system" {
         lpStartupInfo: *const STARTUPINFOW,
         lpProcessInformation: *mut PROCESS_INFORMATION,
     ) -> i32;
+    fn ConvertSidToStringSidW(Sid: PSID, StringSid: *mut *mut u16) -> i32;
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TASK_NAME: &str = "Lumen";
+static TEMP_XML_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn exe_path(root: &Path) -> std::path::PathBuf {
+pub(crate) fn is_test_isolated() -> bool {
+    std::env::var("LUMEN_TEST_INSTANCE_TAG")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+pub(crate) fn strip_extended_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    }
+}
+
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("&amp;") {
+            out.push('&');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&lt;") {
+            out.push('<');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&gt;") {
+            out.push('>');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&quot;") {
+            out.push('"');
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(unescape_xml(xml[start..end].trim()))
+}
+
+fn normalize_windows_dir(raw: &str) -> String {
+    let clean = strip_extended_prefix(Path::new(raw.trim()));
+    let mut lower = clean.replace('/', "\\").to_lowercase();
+    while lower.ends_with('\\') && !(lower.len() == 3 && lower.as_bytes()[1] == b':') {
+        lower.pop();
+    }
+    lower
+}
+
+fn exe_path(root: &Path) -> PathBuf {
     let portable = root.join("Lumen.exe");
     if portable.is_file() {
         portable
@@ -54,8 +133,164 @@ fn exe_path(root: &Path) -> std::path::PathBuf {
     }
 }
 
+unsafe fn current_user_sid() -> Option<String> {
+    let mut token: HANDLE = null_mut();
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+        return None;
+    }
+    let mut len = 0u32;
+    GetTokenInformation(token, TokenUser, null_mut(), 0, &mut len);
+    if len == 0 {
+        CloseHandle(token);
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as _, len, &mut len);
+    CloseHandle(token);
+    if ok == 0 || (len as usize) < size_of::<TOKEN_USER>() {
+        return None;
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut sid_ptr: *mut u16 = null_mut();
+    if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while *sid_ptr.add(n) != 0 {
+        n += 1;
+    }
+    let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, n));
+    LocalFree(sid_ptr as HLOCAL);
+    (!sid.is_empty()).then_some(sid)
+}
+
+fn build_task_xml(command: &Path, working_dir: &Path, user_sid: Option<&str>) -> String {
+    let cmd = escape_xml(&strip_extended_prefix(command));
+    let wd = escape_xml(&strip_extended_prefix(working_dir));
+    let user_line = user_sid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sid| format!("      <UserId>{}</UserId>\r\n", escape_xml(sid)))
+        .unwrap_or_default();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Start Lumen automatically at user logon</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+{user_line}\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{cmd}</Command>\r\n\
+      <WorkingDirectory>{wd}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+fn encode_utf16_le_with_bom(xml: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + xml.len() * 2);
+    bytes.extend_from_slice(&0xFEFFu16.to_le_bytes());
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+struct TempXmlFile(PathBuf);
+
+impl TempXmlFile {
+    fn create_in(dir: &Path, xml: &str) -> Result<Self, String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let pid = std::process::id();
+        let bytes = encode_utf16_le_with_bom(xml);
+        for _ in 0..16 {
+            let seq = TEMP_XML_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = dir.join(format!("lumen-task-{pid}-{nanos}-{seq}.xml"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let guard = Self(path);
+                    file.write_all(&bytes)
+                        .and_then(|_| file.flush())
+                        .map_err(|e| e.to_string())?;
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Err("Failed to allocate unique temporary task XML file.".into())
+    }
+
+    fn path_arg(&self) -> String {
+        strip_extended_prefix(&self.0)
+    }
+}
+
+impl Drop for TempXmlFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn decode_schtasks_xml(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 pub fn set_enabled(root: &Path, enabled: bool) -> Result<(), String> {
-    let command = format!("\"{}\"", exe_path(root).display());
+    if is_test_isolated() {
+        return Ok(());
+    }
+    let command = format!("\"{}\"", strip_extended_prefix(&exe_path(root)));
     let path = crate::model::wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     let name = crate::model::wide("Lumen");
     let mut key = null_mut();
@@ -128,6 +363,9 @@ pub fn dispatch() -> bool {
 }
 
 pub fn has_fast_startup_task() -> bool {
+    if is_test_isolated() {
+        return false;
+    }
     Command::new("schtasks.exe")
         .args(["/Query", "/TN", TASK_NAME])
         .creation_flags(CREATE_NO_WINDOW)
@@ -135,7 +373,18 @@ pub fn has_fast_startup_task() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-fn has_elevated_legacy_task() -> bool {
+fn task_xml_needs_migration(xml: &str, root: &Path) -> bool {
+    let expected_wd = normalize_windows_dir(&strip_extended_prefix(root));
+    let actual_wd =
+        extract_xml_tag_text(xml, "WorkingDirectory").map(|s| normalize_windows_dir(&s));
+    xml.contains("<RunLevel>HighestAvailable</RunLevel>")
+        || !xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")
+        || !xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>")
+        || !xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>")
+        || actual_wd.as_deref() != Some(expected_wd.as_str())
+}
+
+fn needs_task_migration(root: &Path) -> bool {
     let Ok(out) = Command::new("schtasks.exe")
         .args(["/Query", "/TN", TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW)
@@ -143,31 +392,31 @@ fn has_elevated_legacy_task() -> bool {
     else {
         return false;
     };
-    out.status.success()
-        && String::from_utf8_lossy(&out.stdout).contains("<RunLevel>HighestAvailable</RunLevel>")
+    if !out.status.success() {
+        return false;
+    }
+    let xml = decode_schtasks_xml(&out.stdout);
+    task_xml_needs_migration(&xml, root)
 }
 
 fn apply_task_scheduler(root: &Path, enabled: bool) -> Result<(), String> {
+    if is_test_isolated() {
+        return Ok(());
+    }
     if enabled {
-        let tr = format!("\"{}\"", exe_path(root).display());
+        let user_sid = unsafe { current_user_sid() };
+        let xml = build_task_xml(&exe_path(root), root, user_sid.as_deref());
+        let temp_xml = TempXmlFile::create_in(&std::env::temp_dir(), &xml)?;
+        let xml_arg = temp_xml.path_arg();
         let out = Command::new("schtasks.exe")
-            .args([
-                "/Create",
-                "/TN",
-                TASK_NAME,
-                "/TR",
-                &tr,
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ])
+            .args(["/Create", "/TN", TASK_NAME, "/XML", &xml_arg, "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return Err(if !stderr.is_empty() { stderr } else { stdout });
         }
         let _ = set_enabled(root, false);
         Ok(())
@@ -188,6 +437,9 @@ fn apply_task_scheduler(root: &Path, enabled: bool) -> Result<(), String> {
 }
 
 pub fn set_fast_startup_elevated(enabled: bool) -> Result<(), String> {
+    if is_test_isolated() {
+        return Ok(());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let verb = crate::model::wide("runas");
     let file = crate::model::wide(exe);
@@ -283,7 +535,8 @@ unsafe fn is_elevated() -> bool {
 }
 
 pub fn de_elevate_if_needed() -> bool {
-    if std::env::args().any(|a| matches!(a.as_str(), "--no-de-elevate" | "--quit" | "--smoke-test"))
+    if is_test_isolated()
+        || std::env::args().any(|a| matches!(a.as_str(), "--no-de-elevate" | "--quit" | "--smoke-test"))
     {
         return false;
     }
@@ -291,29 +544,48 @@ pub fn de_elevate_if_needed() -> bool {
         if !is_elevated() {
             return false;
         }
-        if has_elevated_legacy_task() {
-            match apply_task_scheduler(&crate::model::root(), true) {
+        let root = crate::model::root();
+        if needs_task_migration(&root) {
+            match apply_task_scheduler(&root, true) {
                 Ok(()) => crate::logger::info(
                     "app",
-                    "migrated legacy elevated Lumen startup task to LIMITED run level",
+                    "migrated Lumen startup task to hardened Task Scheduler 1.2 XML",
                 ),
                 Err(err) => crate::logger::warn(
                     "app",
-                    format!("failed to migrate legacy elevated startup task: {err}"),
+                    format!("failed to migrate Lumen startup task: {err}"),
                 ),
             }
         }
+        let wait_started = std::time::Instant::now();
+        let mut waited = false;
         let mut shell_hwnd = GetShellWindow();
         for _ in 0..19 {
             if !shell_hwnd.is_null() {
                 break;
             }
+            waited = true;
             std::thread::sleep(std::time::Duration::from_millis(250));
             shell_hwnd = GetShellWindow();
         }
         if shell_hwnd.is_null() {
-            crate::logger::warn("app", "de-elevation skipped: shell window unavailable");
+            crate::logger::warn(
+                "app",
+                format!(
+                    "de-elevation skipped: shell window unavailable after {}ms",
+                    wait_started.elapsed().as_millis()
+                ),
+            );
             return false;
+        }
+        if waited {
+            crate::logger::info(
+                "app",
+                format!(
+                    "shell window became ready after {}ms",
+                    wait_started.elapsed().as_millis()
+                ),
+            );
         }
         let mut shell_pid = 0u32;
         GetWindowThreadProcessId(shell_hwnd, &mut shell_pid);
@@ -386,8 +658,11 @@ pub fn de_elevate_if_needed() -> bool {
             cmd.push_str(&quote_win_arg(&arg));
         }
         cmd.push_str(" --no-de-elevate");
-        let exe_w = crate::model::wide(exe);
+        let exe_w = crate::model::wide(strip_extended_prefix(&exe));
         let mut cmd_w = crate::model::wide(cmd);
+        let cwd_clean = strip_extended_prefix(&root);
+        let cwd_w = (!cwd_clean.is_empty()).then(|| crate::model::wide(&cwd_clean));
+        let cwd_ptr = cwd_w.as_ref().map_or(null(), |w| w.as_ptr());
         let mut si: STARTUPINFOW = zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
         let mut pi: PROCESS_INFORMATION = zeroed();
@@ -398,7 +673,7 @@ pub fn de_elevate_if_needed() -> bool {
             cmd_w.as_mut_ptr(),
             0,
             null(),
-            null(),
+            cwd_ptr,
             &si,
             &mut pi,
         );
@@ -428,5 +703,146 @@ pub fn de_elevate_if_needed() -> bool {
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_extended_prefix_handles_drive_and_unc_paths() {
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\D:\Apps\Lumen\Lumen.exe")),
+            r"D:\Apps\Lumen\Lumen.exe"
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"\\?\UNC\server\share\Lumen")),
+            r"\\server\share\Lumen"
+        );
+        assert_eq!(
+            strip_extended_prefix(Path::new(r"C:\Tools\Lumen")),
+            r"C:\Tools\Lumen"
+        );
+    }
+
+    #[test]
+    fn task_xml_escapes_special_chars_and_includes_hardened_settings() {
+        let cmd = Path::new(r#"\\?\C:\R&D <Team>\O'Neil's "App"\Lumen.exe"#);
+        let wd = Path::new(r#"\\?\C:\R&D <Team>\O'Neil's "App""#);
+        let xml = build_task_xml(cmd, wd, Some("S-1-5-21-100-200-300-1001"));
+
+        assert!(!xml.contains(r"\\?\"));
+        assert!(xml.contains("<?xml version=\"1.0\" encoding=\"UTF-16\"?>"));
+        assert!(xml.contains("<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"));
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(xml.contains("<UserId>S-1-5-21-100-200-300-1001</UserId>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        assert!(xml.contains(
+            "<Command>C:\\R&amp;D &lt;Team&gt;\\O&apos;Neil&apos;s &quot;App&quot;\\Lumen.exe</Command>"
+        ));
+        assert!(xml.contains(
+            "<WorkingDirectory>C:\\R&amp;D &lt;Team&gt;\\O&apos;Neil&apos;s &quot;App&quot;</WorkingDirectory>"
+        ));
+
+        let xml_no_sid = build_task_xml(Path::new(r"C:\Lumen\Lumen.exe"), Path::new(r"C:\Lumen"), None);
+        assert!(!xml_no_sid.contains("<UserId>"));
+        assert!(xml_no_sid.contains("<LogonType>InteractiveToken</LogonType>"));
+    }
+
+    #[test]
+    fn temp_xml_file_writes_utf16_bom_and_cleans_up_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "lumen-startup-xml-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let xml = build_task_xml(
+            Path::new(r"\\?\C:\Lumen\Lumen.exe"),
+            Path::new(r"\\?\C:\Lumen"),
+            None,
+        );
+        let path = {
+            let guard = TempXmlFile::create_in(&dir, &xml).unwrap();
+            let p = guard.0.clone();
+            assert!(p.is_file());
+            assert!(!guard.path_arg().starts_with(r"\\?\"));
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(bytes.starts_with(&[0xFF, 0xFE]));
+            assert_eq!(decode_schtasks_xml(&bytes), xml);
+            p
+        };
+        assert!(!path.exists(), "TempXmlFile Drop must delete temporary XML");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_user_sid_and_migration_detection_work() {
+        let sid = unsafe { current_user_sid() };
+        assert!(
+            sid.as_deref().is_some_and(|s| s.starts_with("S-1-")),
+            "expected valid current-process TokenUser SID, got {sid:?}"
+        );
+        let root = Path::new(r"C:\Apps\Lumen");
+        let hardened = build_task_xml(&root.join("Lumen.exe"), root, sid.as_deref());
+        assert!(!task_xml_needs_migration(&hardened, root));
+        let legacy = hardened.replace("<RunLevel>LeastPrivilege</RunLevel>", "<RunLevel>HighestAvailable</RunLevel>");
+        assert!(task_xml_needs_migration(&legacy, root));
+        let on_battery = hardened.replace(
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>",
+        );
+        assert!(task_xml_needs_migration(&on_battery, root));
+    }
+
+    #[test]
+    fn working_directory_comparison_handles_prefixes_case_and_quotes() {
+        let root = Path::new(r#"C:\R&D\Lumen"#);
+        let xml = build_task_xml(&root.join("Lumen.exe"), root, None);
+        assert!(!task_xml_needs_migration(&xml, root));
+
+        // Prefix collision: existing task points to C:\R&D\Lumen2 while root is C:\R&D\Lumen.
+        let prefix_other = xml.replace(
+            "<WorkingDirectory>C:\\R&amp;D\\Lumen</WorkingDirectory>",
+            "<WorkingDirectory>C:\\R&amp;D\\Lumen2</WorkingDirectory>",
+        );
+        assert!(
+            task_xml_needs_migration(&prefix_other, root),
+            "prefix-similar WorkingDirectory must trigger migration"
+        );
+
+        // Case-insensitive match and trailing slash normalization.
+        let diff_case = xml.replace(
+            "<WorkingDirectory>C:\\R&amp;D\\Lumen</WorkingDirectory>",
+            "<WorkingDirectory>c:\\r&amp;d\\lumen\\</WorkingDirectory>",
+        );
+        assert!(!task_xml_needs_migration(&diff_case, root));
+
+        // Paths with apostrophes and quotes (both escaped and unescaped as exported by schtasks).
+        let quoted_root = Path::new(r#"C:\O'Neil's "Portable" & Apps\Lumen"#);
+        let quoted_xml = build_task_xml(&quoted_root.join("Lumen.exe"), quoted_root, None);
+        assert!(!task_xml_needs_migration(&quoted_xml, quoted_root));
+
+        let unescaped_quotes_xml = quoted_xml
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"");
+        assert!(
+            !task_xml_needs_migration(&unescaped_quotes_xml, quoted_root),
+            "unescaped quotes/apostrophes in Task Scheduler export must still match"
+        );
+
+        let wrong_quoted_xml = quoted_xml.replace(
+            "Portable",
+            "Other",
+        );
+        assert!(task_xml_needs_migration(&wrong_quoted_xml, quoted_root));
     }
 }

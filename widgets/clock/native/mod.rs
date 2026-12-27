@@ -37,6 +37,7 @@ const TICK: usize = 71;
 const ANIMATION: usize = 72;
 const WALLPAPER_READY: u32 = WM_APP + 61;
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 struct State {
@@ -91,36 +92,18 @@ impl Host {
         if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let dpi = GetDpiForSystem() as f32 / 96.;
-        let size = config.size.map(|v| (v as f32 * dpi).round() as i32);
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
-        let pos = config.position.unwrap_or([work.left + 72, work.top + 72]);
-        let bounds = RECT {
-            left: pos[0],
-            top: pos[1],
-            right: pos[0] + size[0],
-            bottom: pos[1] + size[1],
-        };
-        let monitor = MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(monitor, &mut info);
-        let min_px = [(MIN_SIZE as f32 * dpi).round() as i32; 2];
-        let clamped = crate::geometry::clamp_rect_to_work(
-            [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            [
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            ],
-            min_px,
+        let (bounds, dpi, _) = crate::geometry::resolve_startup_rect(
+            config.position,
+            [work.left + 72, work.top + 72],
+            config.size,
+            [MIN_SIZE, MIN_SIZE],
         );
         let (x, y, size) = (
-            clamped[0],
-            clamped[1],
-            [clamped[2] - clamped[0], clamped[3] - clamped[1]],
+            bounds.left,
+            bounds.top,
+            [bounds.right - bounds.left, bounds.bottom - bounds.top],
         );
         let mut state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
@@ -179,23 +162,63 @@ impl Host {
             std::process::id(),
             state.borrow().config.theme
         );
-        Ok(Self { state })
+        Ok(Self { hwnd, state })
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
-        IsWindowVisible(self.hwnd()) != 0
+        IsWindowVisible(self.hwnd) != 0
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().action(1);
+        State::hide_cell(&self.state);
     }
     pub unsafe fn show_settings(&mut self) {
-        self.state.borrow_mut().open_settings();
+        let (hwnd, glass, rows, color, light, mut existing) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            let rows = s.settings_rows();
+            (s.hwnd, s.glass.clone(), rows, color, light, s.settings.take())
+        };
+        if existing.is_none() {
+            match crate::settings_ui::Host::create(
+                hwnd,
+                "Clock settings",
+                "Changes here apply only to Clock.",
+                glass,
+                rows.clone(),
+                settings::SETTINGS_CHANGED,
+            ) {
+                Ok(host) => existing = Some(host),
+                Err(e) => {
+                    eprintln!("native-clock-settings: {e}");
+                    if let Ok(mut s) = self.state.try_borrow_mut() {
+                        s.error = e;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(host) = &mut existing {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+            host.show();
+        }
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.settings.is_none() {
+                s.settings = existing;
+            }
+        }
     }
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
-        let (hwnd, topmost, inspect) = {
-            let mut s = self.state.borrow_mut();
+        let hwnd = self.hwnd;
+        let (rows, color, light, mut settings, topmost, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             if let Some(v) = opacity.filter(|v| v.is_finite()) {
                 s.config.opacity = v.clamp(0., 100.);
             }
@@ -204,9 +227,27 @@ impl Host {
             }
             s.key.clear();
             s.save();
-            s.sync_settings();
-            (s.hwnd, s.config.floating, s.inspect)
+            let rows = s.settings_rows();
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            (
+                rows,
+                color,
+                light,
+                s.settings.take(),
+                s.config.floating,
+                s.inspect,
+            )
         };
+        if let Some(host) = &mut settings {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings.is_none() {
+                    s.settings = settings;
+                }
+            }
+        }
         if floating.is_some() {
             crate::window::apply_window_mode(hwnd, topmost, inspect);
         }
@@ -215,9 +256,11 @@ impl Host {
         }
     }
     pub unsafe fn show(&mut self) {
-        let hwnd = self.hwnd();
-        {
-            let mut s = self.state.borrow_mut();
+        let hwnd = self.hwnd;
+        let (floating, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             if !crate::multi_monitor::is_duplicate(hwnd) {
                 s.config.open = true;
                 s.save_local();
@@ -225,36 +268,66 @@ impl Host {
             s.pressed = None;
             s.hover = None;
             s.key.clear();
-        }
-        let (floating, inspect) = {
-            let s = self.state.borrow();
             (s.config.floating, s.inspect)
         };
         ShowWindow(hwnd, if inspect { SW_SHOW } else { SW_SHOWNOACTIVATE });
         crate::window::apply_window_mode(hwnd, floating, inspect);
-        let mut s = self.state.borrow_mut();
-        s.arm();
-        s.paint();
+        let pace = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let frame_started = std::time::Instant::now();
+            s.arm();
+            s.paint();
+            s.anim_clock
+                .is_some()
+                .then_some((frame_started, s.frame_queued))
+        };
+        if let Some((frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
     }
     pub unsafe fn refresh(&mut self) {
-        let s = self.state.borrow_mut();
-        if IsWindowVisible(s.hwnd) != 0 {
-            if !s.moving && s.background_key() != s.key {
-                InvalidateRect(s.hwnd, null(), 0);
-            }
-            if !s.config.floating && !s.inspect {
-                crate::window::pin_to_desktop(s.hwnd);
-            }
+        let hwnd = self.hwnd;
+        if IsWindowVisible(hwnd) == 0 {
+            return;
+        }
+        let (should_invalidate, should_pin) = {
+            let Ok(s) = self.state.try_borrow() else {
+                return;
+            };
+            (
+                !s.moving && s.background_key() != s.key,
+                !s.config.floating && !s.inspect,
+            )
+        };
+        if should_invalidate {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        if should_pin {
+            crate::window::pin_to_desktop(hwnd);
         }
     }
 }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
-            self.state.borrow_mut().settings.take();
-            let hwnd = self.hwnd();
-            if IsWindow(hwnd) != 0 {
-                DestroyWindow(hwnd);
+            let taken = self.state.try_borrow_mut().ok().map(|mut s| {
+                let settings = s.settings.take();
+                let shadow = s.shadow.take();
+                (settings, shadow)
+            });
+            drop(taken);
+            if IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
             }
         }
     }
@@ -322,45 +395,61 @@ impl State {
         }
     }
     unsafe fn save_bounds(&mut self) {
-        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi)
-            || crate::multi_monitor::is_primary_displaced("clock")
-        {
+        self.dpi = crate::geometry::window_dpi(self.hwnd).max(1.);
+        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi) {
             return;
         }
-        let mut r = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.config.position = Some([r.left, r.top]);
-        self.config.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.save_local();
+        if !crate::multi_monitor::is_primary_displaced("clock") {
+            let mut r = zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            self.config.position = Some([r.left, r.top]);
+            self.config.size = [
+                ((r.right - r.left) as f32 / self.dpi).round() as i32,
+                ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
+            ];
+            self.save_local();
+        }
         crate::multi_monitor::record_primary_bounds(self.hwnd, "clock", self.dpi);
     }
-    unsafe fn reload_from_shared(&mut self) {
-        let Ok(mut loaded) = Config::load(&self.root) else {
-            return;
-        };
-        loaded.position = self.config.position;
-        loaded.size = self.config.size;
-        loaded.open = self.config.open;
-        if loaded.time_zone != self.config.time_zone {
-            if let Ok(z) = zone(&loaded.time_zone) {
-                self.zone = z;
+    pub(super) unsafe fn live_state(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+    ) -> Option<std::cell::RefMut<'static, State>> {
+        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            return None;
+        }
+        (*ptr).try_borrow_mut().ok()
+    }
+    unsafe fn reload_from_shared_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let mode_sync = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let Ok(mut loaded) = Config::load(&s.root) else {
+                return;
+            };
+            loaded.position = s.config.position;
+            loaded.size = s.config.size;
+            loaded.open = s.config.open;
+            if loaded.time_zone != s.config.time_zone {
+                if let Ok(z) = zone(&loaded.time_zone) {
+                    s.zone = z;
+                }
             }
+            let floating_changed = loaded.floating != s.config.floating;
+            s.config = loaded;
+            s.key.clear();
+            s.background = None;
+            s.theme_texture = None;
+            s.afterglow_content = None;
+            s.arm();
+            floating_changed.then_some((s.config.floating, s.inspect))
+        };
+        if let Some((floating, inspect)) = mode_sync {
+            crate::window::apply_window_mode(hwnd, floating, inspect);
         }
-        let floating_changed = loaded.floating != self.config.floating;
-        self.config = loaded;
-        self.key.clear();
-        self.background = None;
-        self.theme_texture = None;
-        self.afterglow_content = None;
-        self.arm();
-        if floating_changed {
-            crate::window::apply_window_mode(self.hwnd, self.config.floating, self.inspect);
-        }
-        self.sync_settings();
-        InvalidateRect(self.hwnd, null(), 0);
+        Self::sync_settings_cell(hwnd, ptr);
+        InvalidateRect(hwnd, null(), 0);
     }
     unsafe fn arm_animation(&mut self) {
         KillTimer(self.hwnd, ANIMATION);
@@ -395,45 +484,75 @@ impl State {
             SetTimer(self.hwnd, TICK, (period - elapsed).max(10), None);
         }
     }
-    unsafe fn action(&mut self, id: usize) {
+    unsafe fn action_cell(hwnd: HWND, ptr: *const RefCell<State>, id: usize) {
         match id {
             0 => {
-                self.open_settings();
+                Self::open_settings_cell(hwnd, ptr);
                 return;
             }
             1 => {
-                let was_visible = IsWindowVisible(self.hwnd) != 0;
-                if !crate::multi_monitor::is_duplicate(self.hwnd) {
-                    self.config.open = false;
-                }
-                self.save_bounds();
-                KillTimer(self.hwnd, TICK);
-                KillTimer(self.hwnd, ANIMATION);
-                self.anim_clock = None;
-                self.frame_queued = false;
-                self.shadow.take();
-                ShowWindow(self.hwnd, SW_HIDE);
-                self.frame = None;
-                self.background = None;
-                self.theme_texture = None;
-                self.afterglow_content = None;
-                if was_visible && !self.smoke {
-                    crate::multi_monitor::request_hide_widget("clock");
-                }
+                Self::hide_cell(&*ptr);
                 return;
             }
-            10..=18 => self.config.theme = THEMES[id - 10].0.into(),
+            10..=18 => {
+                let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                    return;
+                };
+                s.config.theme = THEMES[id - 10].0.into();
+                s.key.clear();
+                s.arm_animation();
+                s.save();
+            }
             _ => return,
         }
-        self.key.clear();
-        self.arm_animation();
-        self.save();
-        self.sync_settings();
-        InvalidateRect(self.hwnd, null(), 0);
+        Self::sync_settings_cell(hwnd, ptr);
+        InvalidateRect(hwnd, null(), 0);
+    }
+    fn surface_color_safe(&self) -> u32 {
+        if self.config.palette == "theme" {
+            face::color(&self.config.theme)
+        } else {
+            let accent = self
+                .glass
+                .try_borrow()
+                .map(|g| g.wallpaper_accent_for(self.hwnd))
+                .unwrap_or(0x24201e);
+            crate::surface::color(&self.config.palette, accent)
+        }
+    }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let (hwnd, was_visible, smoke, anim_clock, shadow) = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            let hwnd = s.hwnd;
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            if !crate::multi_monitor::is_duplicate(hwnd) {
+                s.config.open = false;
+            }
+            s.save_bounds();
+            let anim_clock = s.anim_clock.take();
+            s.frame_queued = false;
+            let shadow = s.shadow.take();
+            s.frame = None;
+            s.background = None;
+            s.theme_texture = None;
+            s.afterglow_content = None;
+            (hwnd, was_visible, s.smoke, anim_clock, shadow)
+        };
+        KillTimer(hwnd, TICK);
+        KillTimer(hwnd, ANIMATION);
+        ShowWindow(hwnd, SW_HIDE);
+        drop(anim_clock);
+        drop(shadow);
+        if was_visible && !smoke {
+            crate::multi_monitor::request_hide_widget("clock");
+        }
     }
     unsafe fn background_key(&self) -> String {
         let frosted = crate::glass::frosted_glass();
         let r = crate::fusion::window_rect(self.hwnd);
+        let glass_rev = self.glass.try_borrow().map(|g| g.revision()).unwrap_or(0);
         format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             if frosted { r.left } else { 0 },
@@ -446,20 +565,22 @@ impl State {
             frosted,
             self.config.tint,
             self.config.frost_strength,
-            self.glass.borrow().revision(),
+            glass_rev,
             crate::fusion::revision(self.hwnd),
             crate::motion::low_power() && crate::fusion::is_moving(self.hwnd)
         )
     }
     /// Sample the shared wallpaper source via the shared Glass instance.
     unsafe fn draw_frost(&mut self, dc: HDC, w: i32, h: i32) {
-        self.glass.borrow().draw_blended(
-            dc,
-            self.hwnd,
-            w,
-            h,
-            (self.config.frost_strength * 2.55).round() as u8,
-        );
+        if let Ok(g) = self.glass.try_borrow() {
+            g.draw_blended(
+                dc,
+                self.hwnd,
+                w,
+                h,
+                (self.config.frost_strength * 2.55).round() as u8,
+            );
+        }
     }
     /// Cache time/date/typography once per displayed second (or minute).
     /// Animation frames draw only the vector emblem over this native-size sprite.
@@ -557,15 +678,15 @@ impl State {
             .as_ref()
             .is_some_and(|b| b.width == r.right && b.height == r.bottom && b.dpi == self.dpi);
         if !reusable || key != self.key {
-            let brush = CreateSolidBrush(self.surface_color());
+            let surface_color = self.surface_color_safe();
+            let brush = CreateSolidBrush(surface_color);
             FillRect(frame.dc, &r, brush);
             DeleteObject(brush);
             let frosted = crate::glass::frosted_glass();
-            let wallpaper_available = self.glass.borrow().available();
+            let wallpaper_available = self.glass.try_borrow().is_ok_and(|g| g.available());
             if frosted && wallpaper_available {
                 self.draw_frost(frame.dc, r.right, r.bottom);
             }
-            let surface_color = self.surface_color();
             let light = crate::accent::light(surface_color);
             let tint = if frosted {
                 self.config.tint
@@ -744,6 +865,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         };
         return 0;
     }
+    if msg == WM_NCDESTROY {
+        crate::gpu::remove_surface(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
@@ -762,23 +888,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.paint();
             }
             EndPaint(hwnd, &ps);
-            if visible && s.anim_clock.is_some() {
+            let pace = (visible && s.anim_clock.is_some()).then_some(s.frame_queued);
+            drop(s);
+            if let Some(mut frame_queued) = pace {
                 crate::motion::pace_vsync(
                     hwnd,
                     frame_started,
-                    &mut s.frame_queued,
+                    &mut frame_queued,
                     crate::motion::VSYNC_FRAME,
                 );
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
             }
             0
         }
         WM_ERASEBKGND => 1,
         settings::SETTINGS_CHANGED => {
-            s.settings_changed();
+            drop(s);
+            State::settings_changed_cell(hwnd, ptr);
             0
         }
         m if m == crate::multi_monitor::WIDGET_SYNC_MESSAGE => {
-            s.reload_from_shared();
+            drop(s);
+            State::reload_from_shared_cell(hwnd, ptr);
             0
         }
         WM_TIMER if wp == 99 => {
@@ -794,12 +927,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             )
             .is_some()
             {
+                let mut frame_queued = s.frame_queued;
+                drop(s);
                 crate::motion::reclaim_stale_frame(
                     hwnd,
                     crate::motion::VSYNC_FRAME,
-                    &mut s.frame_queued,
+                    &mut frame_queued,
                 );
-                if !s.frame_queued {
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+                if !frame_queued {
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else {
@@ -835,8 +973,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         m if m == WALLPAPER_READY => {
-            if s.glass.borrow_mut().finish_async() {
+            if s.glass.try_borrow_mut().is_ok_and(|mut g| g.finish_async()) {
                 s.key.clear();
+                drop(s);
+                crate::multi_monitor::notify_glass_ready();
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -850,12 +990,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             drop(s);
             let (dpi, changed) =
                 crate::geometry::clamp_window_to_work(hwnd, [MIN_SIZE, MIN_SIZE], prev_dpi);
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            let settings_host = if let Some(mut s) = State::live_state(hwnd, ptr) {
                 s.dpi = dpi;
                 if pre_dpi_changed || (s.dpi - dpi).abs() > 0.005 || changed {
                     s.frame = None;
                     s.background = None;
                     s.key.clear();
+                }
+                s.settings.take()
+            } else {
+                None
+            };
+            if let Some(mut host) = settings_host {
+                host.refit();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.settings.is_none() {
+                        s.settings = Some(host);
+                    } else {
+                        drop(s);
+                        drop(host);
+                    }
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -904,13 +1058,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => {
+            let wp_copy = *(lp as *const WINDOWPOS);
+            let resizing = s.resizing;
+            let mut shadow = s.shadow.take();
+            drop(s);
             crate::widget_interaction::on_window_pos_changed(
-                &*(lp as *const WINDOWPOS),
-                s.resizing,
-                &mut s.shadow,
+                &wp_copy,
+                resizing,
+                &mut shadow,
                 GetDpiForWindow(hwnd) as f32 / 96.,
             );
-            drop(s);
+            if let Some(mut s) = State::live_state(hwnd, ptr) {
+                if s.shadow.is_none() {
+                    s.shadow = shadow;
+                } else {
+                    drop(s);
+                    drop(shadow);
+                }
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_SHOWWINDOW if wp == 0 => {
@@ -999,9 +1164,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (x, y) = xy(lp);
             let pressed = s.pressed.take();
             let hit = s.hit(x as f32 / s.dpi, y as f32 / s.dpi);
+            drop(s);
             ReleaseCapture();
             if let Some(id) = pressed.filter(|p| Some(*p) == hit) {
-                s.action(id);
+                State::action_cell(hwnd, ptr, id);
             }
             InvalidateRect(hwnd, null(), 0);
             0
@@ -1015,20 +1181,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             InvalidateRect(hwnd, null(), 0);
             if msg == WM_CANCELMODE {
-                ReleaseCapture();
                 drop(s);
+                ReleaseCapture();
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             0
         }
         WM_CONTEXTMENU => {
-            s.open_settings();
+            drop(s);
+            State::open_settings_cell(hwnd, ptr);
             0
         }
         WM_KEYDOWN => {
             match wp {
                 0x1b => {
                     s.pressed = None;
+                    drop(s);
                     ReleaseCapture();
                 }
                 0x25 | 0x27 => {
@@ -1036,7 +1204,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .iter()
                         .position(|t| t.0 == s.config.theme)
                         .unwrap_or(0);
-                    s.action(10 + if wp == 0x27 { (i + 1) % 9 } else { (i + 8) % 9 });
+                    let id = 10 + if wp == 0x27 { (i + 1) % 9 } else { (i + 8) % 9 };
+                    drop(s);
+                    State::action_cell(hwnd, ptr, id);
                 }
                 _ => {}
             }
@@ -1044,21 +1214,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_CLOSE => {
-            s.action(1);
+            drop(s);
+            State::hide_cell(&*ptr);
             0
         }
         WM_DESTROY => {
             KillTimer(hwnd, TICK);
             KillTimer(hwnd, ANIMATION);
-            s.settings.take();
-            s.shadow.take();
-            0
-        }
-        WM_NCDESTROY => {
-            crate::gpu::remove_surface(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let settings = s.settings.take();
+            let shadow = s.shadow.take();
             drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
+            drop(settings);
+            drop(shadow);
+            0
         }
         _ => {
             drop(s);

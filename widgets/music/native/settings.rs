@@ -21,10 +21,7 @@ fn missing_browser_notice(selected: &str, installed: &[&str]) -> Option<String> 
 
 impl State {
     pub(super) fn surface_color(&self) -> u32 {
-        crate::surface::color(
-            &self.config.palette,
-            self.glass.borrow().wallpaper_accent_for(self.hwnd),
-        )
+        self.surface_color_safe()
     }
     pub(super) fn settings_rows(&self) -> Vec<Row> {
         let installed = backend::installed_browsers();
@@ -93,6 +90,50 @@ impl State {
         ]);
         rows
     }
+    pub(super) unsafe fn open_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some((glass, rows, color, light, existing)) =
+            State::live_state(hwnd, ptr).map(|mut s| {
+                let rows = s.settings_rows();
+                let color = s.surface_color_safe();
+                let light = crate::accent::light(color);
+                (s.glass.clone(), rows, color, light, s.settings.take())
+            })
+        else {
+            return;
+        };
+        let mut host = match existing {
+            Some(host) => host,
+            None => match SettingsHost::create(
+                hwnd,
+                "Music settings",
+                "Changes here apply only to Music.",
+                glass,
+                rows.clone(),
+                NOTIFY,
+            ) {
+                Ok(host) => host,
+                Err(error) => {
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        s.error = error;
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                    return;
+                }
+            },
+        };
+        host.set_rows(rows);
+        host.set_surface(color, light);
+        host.show();
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+    }
+    #[cfg(test)]
     pub(super) unsafe fn ensure_settings(&mut self) -> bool {
         let rows = self.settings_rows();
         if self.settings.is_none() {
@@ -120,6 +161,7 @@ impl State {
         }
         true
     }
+    #[cfg(test)]
     pub(super) unsafe fn open_settings(&mut self) {
         if self.ensure_settings() {
             self.settings.as_mut().unwrap().show();
@@ -211,6 +253,48 @@ impl State {
         self.settings_dirty = true;
         true
     }
+    pub(super) unsafe fn settings_changed_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some(mut host) = State::live_state(hwnd, ptr).and_then(|mut s| s.settings.take())
+        else {
+            return;
+        };
+        let changes = host.take_changes();
+        let sync_info = {
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                drop(host);
+                return;
+            };
+            let changed = changes
+                .into_iter()
+                .fold(false, |changed, change| s.apply_setting(change) || changed);
+            if changed {
+                let color = s.surface_color_safe();
+                Some((s.settings_rows(), color, crate::accent::light(color)))
+            } else {
+                None
+            }
+        };
+        let has_changes = sync_info.is_some();
+        if let Some((rows, color, light)) = sync_info {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+        }
+        if let Some(mut s) = State::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.settings = Some(host);
+            } else {
+                drop(s);
+                drop(host);
+            }
+        }
+        if has_changes {
+            SetTimer(hwnd, FLUSH_TIMER, 180, None);
+            if IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+    #[cfg(test)]
     pub(super) unsafe fn settings_changed(&mut self) {
         let changes = self
             .settings
@@ -230,6 +314,26 @@ impl State {
             if IsWindowVisible(self.hwnd) != 0 {
                 InvalidateRect(self.hwnd, null(), 0);
             }
+        }
+    }
+    pub(super) unsafe fn flush_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        KillTimer(hwnd, FLUSH_TIMER);
+        let Some(visible) = State::live_state(hwnd, ptr).map(|mut s| {
+            if s.blur_dirty {
+                s.local_glass = None;
+                s.blur_dirty = false;
+                s.background = None;
+            }
+            if s.settings_dirty {
+                s.save();
+                s.settings_dirty = false;
+            }
+            IsWindowVisible(hwnd) != 0
+        }) else {
+            return;
+        };
+        if visible {
+            InvalidateRect(hwnd, null(), 0);
         }
     }
     pub(super) unsafe fn flush_settings(&mut self) {

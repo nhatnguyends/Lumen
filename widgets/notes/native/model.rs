@@ -407,6 +407,8 @@ pub struct Board {
     /// None reuses the shared source; a custom blur owns its own Glass cache.
     pub blur: Option<f32>,
     pub palette: String,
+    #[serde(default)]
+    pub manual_order: bool,
 }
 impl Default for Board {
     fn default() -> Self {
@@ -424,6 +426,7 @@ impl Default for Board {
             frost_strength: 100.,
             blur: Some(8.),
             palette: "custom:#5B848B".into(),
+            manual_order: false,
         }
     }
 }
@@ -614,7 +617,7 @@ impl Board {
         while self.notes.iter().any(|n| n.id == id) {
             id.push('n');
         }
-        self.notes.push(Note {
+        let note = Note {
             id: id.clone(),
             body: String::new(),
             rtf: None,
@@ -624,7 +627,12 @@ impl Board {
             popout: None,
             created_at: stamp,
             updated_at: stamp,
-        });
+        };
+        if self.manual_order {
+            self.notes.insert(0, note);
+        } else {
+            self.notes.push(note);
+        }
         Ok(id)
     }
     pub fn visible(&self, query: &str) -> Vec<usize> {
@@ -636,14 +644,49 @@ impl Board {
             .filter(|(_, n)| n.plain().to_lowercase().contains(&query))
             .map(|(i, _)| i)
             .collect();
-        list.sort_by(|&a, &b| {
-            self.notes[b]
-                .pinned
-                .cmp(&self.notes[a].pinned)
-                .then(self.notes[b].updated_at.cmp(&self.notes[a].updated_at))
-                .then(self.notes[a].id.cmp(&self.notes[b].id))
-        });
+        if self.manual_order {
+            list.sort_by(|&a, &b| {
+                self.notes[b]
+                    .pinned
+                    .cmp(&self.notes[a].pinned)
+                    .then(a.cmp(&b))
+            });
+        } else {
+            list.sort_by(|&a, &b| {
+                self.notes[b]
+                    .pinned
+                    .cmp(&self.notes[a].pinned)
+                    .then(self.notes[b].updated_at.cmp(&self.notes[a].updated_at))
+                    .then(self.notes[a].id.cmp(&self.notes[b].id))
+            });
+        }
         list
+    }
+    pub fn reorder_note(&mut self, id: &str, target_pos: usize) -> bool {
+        let order = self.visible("");
+        let ordered: Vec<Note> = order.into_iter().map(|i| self.notes[i].clone()).collect();
+        self.notes = ordered;
+        self.manual_order = true;
+        let Some(cur_pos) = self.notes.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let pinned = self.notes[cur_pos].pinned;
+        let pinned_count = self.notes.iter().filter(|n| n.pinned).count();
+        let (min_pos, max_pos) = if pinned {
+            (0, pinned_count.saturating_sub(1))
+        } else {
+            (pinned_count, self.notes.len().saturating_sub(1))
+        };
+        if min_pos > max_pos {
+            return false;
+        }
+        let target = target_pos.clamp(min_pos, max_pos);
+        if target == cur_pos {
+            return false;
+        }
+        let note = self.notes.remove(cur_pos);
+        self.notes.insert(target, note);
+        true
     }
 }
 fn read<T: serde::de::DeserializeOwned>(p: &Path) -> Result<T, String> {
@@ -1200,5 +1243,62 @@ mod tests {
         delete_note_file(&root, "native-1");
 
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn reorder_note_preserves_pinned_partition_and_manual_order() {
+        let mut board = Board::default();
+        board.notes = vec![
+            Note {
+                id: "p1".into(),
+                body: "Pinned 1".into(),
+                rtf: None,
+                images: vec![],
+                color: "amber".into(),
+                pinned: true,
+                popout: None,
+                created_at: 1,
+                updated_at: 100,
+            },
+            Note {
+                id: "u1".into(),
+                body: "Unpinned 1".into(),
+                rtf: None,
+                images: vec![],
+                color: "mint".into(),
+                pinned: false,
+                popout: None,
+                created_at: 2,
+                updated_at: 200,
+            },
+            Note {
+                id: "u2".into(),
+                body: "Unpinned 2".into(),
+                rtf: None,
+                images: vec![],
+                color: "sky".into(),
+                pinned: false,
+                popout: None,
+                created_at: 3,
+                updated_at: 300,
+            },
+        ];
+        // Default visible order: p1, u2, u1
+        let ids = |b: &Board| -> Vec<String> {
+            b.visible("")
+                .into_iter()
+                .map(|i| b.notes[i].id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&board), vec!["p1", "u2", "u1"]);
+        // Reorder u1 above u2 (target index 1); pinned p1 stays at 0.
+        assert!(board.reorder_note("u1", 1));
+        assert!(board.manual_order);
+        assert_eq!(ids(&board), vec!["p1", "u1", "u2"]);
+        // Attempting to drag unpinned u2 into pinned slot 0 clamps to slot 1.
+        assert!(board.reorder_note("u2", 0));
+        assert_eq!(ids(&board), vec!["p1", "u2", "u1"]);
+        // Creating a new note inserts at the top of the unpinned section.
+        let new_id = board.create().unwrap();
+        assert_eq!(ids(&board), vec!["p1", &new_id, "u2", "u1"]);
     }
 }

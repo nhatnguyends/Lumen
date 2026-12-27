@@ -4,6 +4,7 @@ use crate::motion::{Drag, Landing, Point};
 pub(super) const MOTION_TIMER: usize = 3;
 pub(super) const LAUNCH_TIMER: usize = 4;
 pub(super) const CARET_TIMER: usize = 5;
+pub(super) const HOVER_REVEAL_TIMER: usize = 11;
 pub(super) const CUT_DIM_OPACITY: f32 = 0.45;
 pub(super) const CUT_HOLD_MS: f64 = 5000.0;
 pub(super) const CUT_FADE_MS: f64 = 350.0;
@@ -13,6 +14,17 @@ pub(super) struct ItemZoom {
     pub icon_steady: f32,
     pub label_scale: f32,
     pub label_steady: f32,
+}
+pub(super) struct PendingRevealedTile {
+    pub item_idx: usize,
+    pub pos: usize,
+    pub r: [f32; 4],
+    pub visual: crate::motion::Visual,
+    pub hl_sample: crate::motion::HighlightSample,
+    pub reveal_sample: crate::motion::HoverRevealSample,
+    pub tile_expand: f32,
+    pub press_factor: f32,
+    pub allow_liquid: bool,
 }
 impl App {
     pub(super) unsafe fn adaptive_ink(
@@ -155,20 +167,52 @@ impl App {
             self.motion.dock_highlight_exit(now);
             self.hover = None;
         }
+        self.sync_hover_reveal(hwnd, now);
     }
     pub(super) unsafe fn hover_tile(&mut self, hwnd: HWND, p: Point) {
         let now = self.now();
-        let hover = self.hit(hwnd, p[0] as i32, p[1] as i32);
         let (width, height) = self.dimensions(hwnd);
-        let prev_toolbar = self.toolbar_hit(width, self.pointer);
-        let next_toolbar = self.toolbar_hit(width, p);
+        let prev_toolbar = if self.group_selection.is_none() {
+            self.toolbar_hit(width, self.pointer)
+        } else {
+            None
+        };
+        let next_toolbar = if self.group_selection.is_none() {
+            self.toolbar_hit(width, p)
+        } else {
+            None
+        };
+        let hover = if next_toolbar.is_some() {
+            None
+        } else {
+            self.hit(hwnd, p[0] as i32, p[1] as i32)
+        };
         let prev_clear = !self.query.is_empty() && self.clear_hit(hwnd, self.pointer);
         let next_clear = !self.query.is_empty() && self.clear_hit(hwnd, p);
+        let inside =
+            crate::compositor::distance(p[0], p[1], width as f32, height as f32, 34., 4.) <= 0.;
+        let toolbar_hl_consistent = if !self.search_visible() || self.group_selection.is_some() {
+            self.motion.toolbar_highlight_active_target_id().is_none()
+                && !self.motion.toolbar_highlight_sample(now).visible
+        } else if let Some(btn) = next_toolbar {
+            self.motion.toolbar_highlight_active_target_id()
+                == self.toolbar_target_id(btn).as_deref()
+        } else if !next_clear
+            && hover.is_none()
+            && inside
+            && self.toolbar_corridor_contains(width, p)
+        {
+            true
+        } else {
+            self.motion.toolbar_highlight_active_target_id().is_none()
+        };
         if self.pointer == p
             && self.hover == hover
             && prev_toolbar == next_toolbar
             && prev_clear == next_clear
+            && toolbar_hl_consistent
         {
+            self.sync_hover_reveal(hwnd, now);
             return;
         }
         let toolbar_changed = prev_toolbar != next_toolbar;
@@ -179,6 +223,34 @@ impl App {
             let toolbar_count = self.toolbar_count();
             self.motion
                 .toolbar_hover_count(next_toolbar, toolbar_count, now);
+        }
+        let mut toolbar_hl_changed = false;
+        if !self.search_visible() || self.group_selection.is_some() {
+            if self.motion.toolbar_highlight_active_target_id().is_some()
+                || self.motion.toolbar_highlight_sample(now).visible
+            {
+                self.motion.toolbar_highlight_hide();
+                toolbar_hl_changed = true;
+            }
+        } else if let Some(btn) = next_toolbar {
+            if let Some(id) = self.toolbar_target_id(btn) {
+                let center = self.toolbar_button_center(width, btn);
+                if self.motion.toolbar_highlight_active_target_id() != Some(id.as_str()) {
+                    self.motion.toolbar_highlight_to(&id, center, now);
+                    toolbar_hl_changed = true;
+                } else {
+                    self.motion.toolbar_highlight_sync(&id, center, now);
+                }
+            }
+        } else {
+            let corridor_coalesce = !next_clear
+                && self.hover.is_none()
+                && inside
+                && self.toolbar_corridor_contains(width, p);
+            if !corridor_coalesce && self.motion.toolbar_highlight_active_target_id().is_some() {
+                self.motion.toolbar_highlight_exit(now);
+                toolbar_hl_changed = true;
+            }
         }
         if clear_changed {
             self.motion.search_clear_hover(next_clear, now);
@@ -193,7 +265,6 @@ impl App {
             .as_ref()
             .and_then(|s| s.hover.clone())
             != prev_gs_hover;
-        let inside = crate::compositor::distance(p[0], p[1], width as f32, height as f32, 34., 4.) <= 0.;
         let suppress_expand = self.scroll.moving(now);
         let mut highlight_retargeted = false;
         if let Some(pos) = self.hover {
@@ -219,12 +290,18 @@ impl App {
                 highlight_retargeted = true;
             }
         }
-        if highlight_retargeted || toolbar_changed || clear_changed || gs_changed {
+        if highlight_retargeted
+            || toolbar_hl_changed
+            || toolbar_changed
+            || clear_changed
+            || gs_changed
+        {
             self.arm_motion(hwnd);
             if !self.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
+        self.sync_hover_reveal(hwnd, now);
     }
     pub(super) unsafe fn pointer_down(&mut self, hwnd: HWND, pos: usize, p: Point, ctrl: bool) {
         let (visible, grid_layout) = self.cached_visible_and_layout(hwnd);
@@ -344,6 +421,10 @@ impl App {
                 let toolbar_count = self.toolbar_count();
                 self.motion.toolbar_hover_count(None, toolbar_count, now);
                 self.motion.dock_highlight_exit(now);
+                self.motion.toolbar_highlight_exit(now);
+                self.motion.hover_reveal_exit(now);
+                KillTimer(hwnd, HOVER_REVEAL_TIMER);
+                self.hover_reveal_timer_target = None;
                 self.motion.press(None, now);
                 self.hover = None;
                 let target = self.group_at(hwnd, p, &id);
@@ -387,6 +468,7 @@ impl App {
     }
     pub(super) unsafe fn cancel_pointer(&mut self, hwnd: HWND) {
         let now = self.now();
+        self.pointer = [-1000.; 2];
         self.clear_pressed = false;
         self.toolbar_pressed = None;
         self.add_pressed = false;
@@ -397,9 +479,16 @@ impl App {
         if self.tile_drag.take().is_some() {
             self.suppress_click_until = now + 500.;
         }
+        let toolbar_count = self.toolbar_count();
+        self.motion.toolbar_hover_count(None, toolbar_count, now);
+        self.motion.toolbar_press(None, toolbar_count, now);
         self.motion.press(None, now);
         self.motion.hover(None, [0.; 2], now);
         self.motion.dock_highlight_exit(now);
+        self.motion.toolbar_highlight_exit(now);
+        self.motion.hover_reveal_exit(now);
+        KillTimer(hwnd, HOVER_REVEAL_TIMER);
+        self.hover_reveal_timer_target = None;
         self.motion.search_clear_hover(false, now);
         self.motion.group_target(None, now);
         self.hover = None;
@@ -542,15 +631,26 @@ impl App {
             }
         }
         let scroll_moving = self.scroll.moving(now);
+        let was_suppressed = self.hover_reveal_suppressed;
         self.motion
             .dock_highlight_set_suppress_expand(scroll_moving, now);
+        if scroll_moving {
+            self.motion.hover_reveal_set_suppress(true, now);
+            if self.hover_reveal_timer_target.take().is_some() {
+                KillTimer(hwnd, HOVER_REVEAL_TIMER);
+            }
+            self.hover_reveal_suppressed = true;
+        }
+        let scroll_settled = !scroll_moving && was_suppressed;
         if self.tile_drag.is_none()
             && self.bar_drag.is_none()
             && self.popup.is_none()
             && self.pointer[0] >= 0.
-            && (scroll_moving || self.hover.is_none())
+            && (scroll_moving || scroll_settled || self.hover.is_none())
         {
             self.hover_tile(hwnd, self.pointer);
+        } else if scroll_settled {
+            self.sync_hover_reveal(hwnd, now);
         }
         let active = self.motion.tick(now)
             || self.scroll.moving(now)
@@ -559,6 +659,12 @@ impl App {
             || self.group_selection_moving(now)
             || self.cut_animating(now)
             || self.cache_pending;
+        if self.hover_reveal_timer_target.is_some()
+            && self.motion.hover_reveal_pending_remaining_ms(now).is_none()
+        {
+            KillTimer(hwnd, HOVER_REVEAL_TIMER);
+            self.hover_reveal_timer_target = None;
+        }
         let timer_active = active;
         if !timer_active {
             KillTimer(hwnd, MOTION_TIMER);
@@ -705,6 +811,268 @@ impl App {
                 .insert(cache_key, (wanted, seq, image, hi_res, shadow));
         }
         font_size_q
+    }
+    fn hover_layout_for(
+        &mut self,
+        id: &str,
+        name: &str,
+        tile_w: f32,
+        tile_h: f32,
+        max_window_w: f32,
+        label_steady: f32,
+    ) -> render::HoverLabelLayout {
+        let dpi = self.dpi;
+        let icon_size = self.dock.icon_size;
+        let rest_px = (icon_size as f32 * dpi).round().max(1.) as u32;
+        let rest_lw_px = Self::same_parity_px(rest_px, (tile_w - 6.).max(1.) * dpi);
+        let rest_label_w = rest_lw_px as f32 / dpi;
+        let settled_w = (tile_w + 12.0).max(icon_size as f32 * 1.25 + 16.0);
+        let settled_h = tile_h + (icon_size as f32 * 0.25).max(12.0) + 2.0;
+        let settled_w_bits = settled_w.to_bits();
+        let settled_h_bits = settled_h.to_bits();
+        let max_window_w_bits = max_window_w.to_bits();
+        let tile_h_bits = tile_h.to_bits();
+        let label_scale_bits = label_steady.to_bits();
+        let dpi_bits = dpi.to_bits();
+        self.zoom_cache_seq = self.zoom_cache_seq.wrapping_add(1);
+        let seq = self.zoom_cache_seq;
+        let key = (
+            id.to_owned(),
+            rest_lw_px as i32,
+            (max_window_w * dpi).round() as i32,
+        );
+        if let Some(entry) = self.hover_layout_cache.get_mut(&key) {
+            if entry.name == name
+                && entry.rest_lw_px == rest_lw_px
+                && entry.settled_w_bits == settled_w_bits
+                && entry.settled_h_bits == settled_h_bits
+                && entry.max_window_w_bits == max_window_w_bits
+                && entry.icon_size == icon_size
+                && entry.tile_h_bits == tile_h_bits
+                && entry.label_scale_bits == label_scale_bits
+                && entry.dpi_bits == dpi_bits
+            {
+                entry.seq = seq;
+                return entry.layout;
+            }
+        }
+        let layout = Canvas::compute_hover_label_layout(
+            name,
+            rest_label_w,
+            settled_w,
+            settled_h,
+            max_window_w,
+            icon_size,
+            tile_h,
+            label_steady,
+            dpi,
+        );
+        self.hover_layout_cache.insert(
+            key,
+            HoverLayoutCacheEntry {
+                name: name.to_owned(),
+                rest_lw_px,
+                settled_w_bits,
+                settled_h_bits,
+                max_window_w_bits,
+                icon_size,
+                tile_h_bits,
+                label_scale_bits,
+                dpi_bits,
+                seq,
+                layout,
+            },
+        );
+        layout
+    }
+    fn ensure_revealed_label(
+        &mut self,
+        id: &str,
+        name: &str,
+        layout: &render::HoverLabelLayout,
+        label_steady: f32,
+        dpi: f32,
+        text_color: u32,
+        text_has_shadow: bool,
+    ) -> i32 {
+        let font_size = 11.0 * label_steady;
+        let font_size_q = (font_size * 32.0).round() as i32;
+        let label_w_q = (layout.label_width_dip * dpi).round().max(1.0) as i32;
+        let label_h_q = (layout.label_height_dip * dpi).round().max(1.0) as i32;
+        let dpi_bits = dpi.to_bits();
+        let wanted = RevealedLabelKey {
+            name: name.to_owned(),
+            label_w_q,
+            label_h_q,
+            font_size_q,
+            wrapped: layout.wrapped,
+            dpi_bits,
+            text_color,
+            has_shadow: text_has_shadow,
+        };
+        self.zoom_cache_seq = self.zoom_cache_seq.wrapping_add(1);
+        let seq = self.zoom_cache_seq;
+        let cache_key = (id.to_owned(), font_size_q);
+        if let Some((old_key, last_seq, _, _, _)) = self.revealed_labels.get_mut(&cache_key) {
+            if *old_key == wanted {
+                *last_seq = seq;
+                return font_size_q;
+            }
+        }
+        self.profile_counts[2] += 1;
+        let hi_res = if layout.wrapped {
+            Canvas::label_wrapped_supersampled(
+                name,
+                layout.label_width_dip,
+                layout.label_height_dip,
+                font_size,
+                dpi,
+                text_color,
+                2,
+            )
+        } else {
+            Canvas::label_scaled_supersampled(
+                name,
+                layout.label_width_dip,
+                layout.label_height_dip,
+                font_size,
+                dpi,
+                text_color,
+                2,
+            )
+        };
+        if let Some(image) = hi_res
+            .as_ref()
+            .and_then(render::Image::downsample_2x)
+            .or_else(|| {
+                if layout.wrapped {
+                    Canvas::label_wrapped_supersampled(
+                        name,
+                        layout.label_width_dip,
+                        layout.label_height_dip,
+                        font_size,
+                        dpi,
+                        text_color,
+                        1,
+                    )
+                } else {
+                    Canvas::label_scaled_exact(
+                        name,
+                        layout.label_width_dip,
+                        layout.label_height_dip,
+                        font_size,
+                        dpi,
+                        text_color,
+                    )
+                }
+            })
+        {
+            let shadow = if text_has_shadow {
+                let pad = (2. * label_steady * dpi).ceil() as u32;
+                image
+                    .shadow(dpi * label_steady * 0.65, 80, pad)
+                    .map(|s| (pad, s))
+            } else {
+                None
+            };
+            self.revealed_labels
+                .insert(cache_key, (wanted, seq, image, hi_res, shadow));
+        }
+        font_size_q
+    }
+    pub(super) unsafe fn sync_hover_reveal(&mut self, hwnd: HWND, now: f64) {
+        let suppress = !self.labels_visible()
+            || self.scroll.moving(now)
+            || self.group_selection.is_some()
+            || self.tile_drag.as_ref().is_some_and(|d| d.active)
+            || self.popup.is_some()
+            || self.resize_drag.is_some();
+        self.hover_reveal_suppressed = suppress;
+
+        let hovered_id: Option<(String, bool)> = if suppress {
+            None
+        } else if let Some(pos) = self.hover {
+            let (visible, _) = self.cached_visible_and_layout(hwnd);
+            visible.get(pos).map(|&idx| {
+                let item = &self.dock.items[idx];
+                let id = item.id.clone();
+                let name = item.name.clone();
+                let (w, _) = self.dimensions(hwnd);
+                let columns = self.columns(hwnd);
+                let cell = (w - 26) / columns as i32;
+                let tile_w = cell as f32 - 6.0;
+                let tile_h = self.row_height() as f32 - 4.0;
+                let settled_w = (tile_w + 12.0).max(self.dock.icon_size as f32 * 1.25 + 16.0);
+                let min_left = 8.0_f32;
+                let max_right = (w as f32 - if self.scroll.max > 0.0 { 16.0 } else { 8.0 })
+                    .max(min_left + settled_w);
+                let max_window_w = (max_right - min_left).max(settled_w);
+                let layout = self.hover_layout_for(
+                    &id,
+                    &name,
+                    tile_w,
+                    tile_h,
+                    max_window_w,
+                    Self::HOVER_STEADY_SCALE,
+                );
+                (id, layout.truncated)
+            })
+        } else {
+            None
+        };
+
+        let prev_sample = self.motion.hover_reveal_sample(now);
+        let was_visible = matches!(
+            prev_sample.phase,
+            crate::motion::HoverRevealPhase::Revealing
+                | crate::motion::HoverRevealPhase::Revealed
+        );
+
+        match hovered_id {
+            Some((id, truncated)) => {
+                self.motion.hover_reveal_to(&id, truncated, suppress, now);
+            }
+            None => {
+                if suppress {
+                    self.motion.hover_reveal_set_suppress(true, now);
+                } else {
+                    self.motion.hover_reveal_set_suppress(false, now);
+                    self.motion.hover_reveal_exit(now);
+                }
+            }
+        }
+
+        let next_sample = self.motion.hover_reveal_sample(now);
+        if next_sample.phase == crate::motion::HoverRevealPhase::Pending {
+            if self.hover_reveal_timer_target.as_deref() != next_sample.target_id.as_deref() {
+                let rem = self
+                    .motion
+                    .hover_reveal_pending_remaining_ms(now)
+                    .unwrap_or(crate::motion::HOVER_REVEAL_DELAY_MS);
+                SetTimer(
+                    hwnd,
+                    HOVER_REVEAL_TIMER,
+                    (rem.ceil().max(1.0)) as u32,
+                    None,
+                );
+                self.hover_reveal_timer_target = next_sample.target_id.clone();
+            }
+        } else if self.hover_reveal_timer_target.take().is_some() {
+            KillTimer(hwnd, HOVER_REVEAL_TIMER);
+        }
+
+        let changed_from_visible = was_visible
+            && (next_sample.phase == crate::motion::HoverRevealPhase::Hidden
+                || next_sample.phase == crate::motion::HoverRevealPhase::Pending
+                || next_sample.target_id != prev_sample.target_id);
+        if next_sample.phase == crate::motion::HoverRevealPhase::Revealing {
+            self.arm_motion(hwnd);
+            if !self.frame_queued {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        } else if changed_from_visible && !self.frame_queued {
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
     pub(super) unsafe fn paint_item(
         &mut self,
@@ -2359,6 +2727,782 @@ impl App {
             }
         }
     }
+    pub(super) unsafe fn paint_revealed_foreground(
+        &mut self,
+        dc: HDC,
+        w: i32,
+        h: i32,
+        pending: PendingRevealedTile,
+    ) {
+        let PendingRevealedTile {
+            item_idx,
+            pos,
+            r,
+            visual,
+            hl_sample,
+            reveal_sample,
+            tile_expand,
+            press_factor,
+            allow_liquid,
+        } = pending;
+        if !self.icons.contains_key(&self.dock.items[item_idx].id) {
+            if self.icon_budget > 0 {
+                self.icon_budget = self.icon_budget.saturating_sub(1);
+                let item = self.dock.items[item_idx].clone();
+                self.cache_icon(&item);
+            } else {
+                self.cache_pending = true;
+            }
+        }
+        let now = self.paint_time;
+        let dpi = self.dpi;
+        let icon_size = self.dock.icon_size;
+        let scrolling = self.scroll.moving(now);
+        let mut p = palette(self.dock.light);
+        p.text = self.search_ink;
+        p.muted = self.search_muted;
+        let accent = self.selection_color();
+        let item_id = self.dock.items[item_idx].id.clone();
+        let item_name = self.dock.items[item_idx].name.clone();
+        let icon_opacity = self.item_icon_opacity(&item_id, now);
+        let rest_px = (icon_size as f32 * dpi).round().max(1.) as u32;
+        if let Some(Icon::Image(source)) = self.icons.get(&item_id) {
+            let key = (source.identity(), rest_px);
+            if self
+                .scaled_icons
+                .get(&item_id)
+                .is_none_or(|(old, _)| *old != key)
+            {
+                if let Some(image) = source.resized(rest_px) {
+                    self.profile_counts[1] += 1;
+                    if let Some((pad, shadow)) = image.icon_shadow() {
+                        self.icon_shadows.insert(item_id.clone(), (pad, shadow));
+                    }
+                    self.icon_glows.remove(&item_id);
+                    self.scaled_icons.insert(item_id.clone(), (key, image));
+                }
+            }
+        }
+        if tile_expand > 0.0001 && !self.icon_glows.contains_key(&item_id) {
+            if let Some((_, image)) = self.scaled_icons.get(&item_id) {
+                if let Some((pad, glow)) = image.icon_glow() {
+                    self.icon_glows.insert(item_id.clone(), (pad, glow));
+                }
+            }
+        }
+        let x_moving = self
+            .motion
+            .nodes
+            .get(&item_id)
+            .is_some_and(|node| node.x.moving(now));
+        let translating = scrolling
+            || x_moving
+            || self
+                .motion
+                .nodes
+                .get(&item_id)
+                .is_some_and(|node| node.y.moving(now));
+        let text_has_shadow = crate::contrast::luminance(p.text) > 0.5;
+        if !text_has_shadow {
+            self.label_shadows.remove(&item_id);
+        }
+
+        let tile_w = r[2] - r[0];
+        let tile_h = r[3] - r[1];
+        let tile_cx = (r[0] + r[2]) * 0.5;
+        let tile_cy = (r[1] + r[3]) * 0.5;
+        let settled_w = (tile_w + 12.0).max(icon_size as f32 * 1.25 + 16.0);
+        let settled_h = tile_h + (icon_size as f32 * 0.25).max(12.0) + 2.0;
+        let settled_radius = 20.0_f32.min(settled_w.min(settled_h) * 0.5);
+        let min_left = 8.0_f32;
+        let max_right =
+            (w as f32 - if self.scroll.max > 0.0 { 16.0 } else { 8.0 }).max(min_left + settled_w);
+        let min_top = 8.0_f32;
+        let max_bottom = (h as f32 - 8.0).max(min_top + settled_h);
+        let max_window_w = (max_right - min_left).max(settled_w);
+
+        let zoom = ItemZoom {
+            icon_scale: (1.0 + 0.25 * tile_expand) * press_factor,
+            icon_steady: 1.25,
+            label_scale: (1.0 + 0.055 * tile_expand) * press_factor,
+            label_steady: 1.055,
+        };
+        let layout = self.hover_layout_for(
+            &item_id,
+            &item_name,
+            tile_w,
+            tile_h,
+            max_window_w,
+            zoom.label_steady,
+        );
+        let reveal = reveal_sample.reveal.clamp(0.0, 1.0);
+        let expanded_left = (tile_cx - layout.card_width_dip * 0.5)
+            .clamp(min_left, (max_right - layout.card_width_dip).max(min_left));
+        let expanded_cx = expanded_left + layout.card_width_dip * 0.5;
+        let cur_cx = tile_cx + (expanded_cx - tile_cx) * reveal;
+        let cur_w = settled_w + (layout.card_width_dip - settled_w) * reveal;
+        let cur_h = settled_h + (layout.card_height_dip - settled_h) * reveal;
+        let cur_radius =
+            (settled_radius + (layout.card_radius_dip - settled_radius) * reveal) * hl_sample.squeeze;
+        let unclamped_hl_top = tile_cy - settled_h * hl_sample.squeeze * 0.5;
+        let hl_left_raw = cur_cx - cur_w * hl_sample.squeeze * 0.5;
+        let hl_top_raw =
+            unclamped_hl_top.min((max_bottom - cur_h * hl_sample.squeeze).max(min_top));
+        let hl_settled = reveal >= 0.999
+            && hl_sample.squeeze >= 0.999
+            && hl_sample.velocity[0].abs() < 1e-4
+            && !translating
+            && !x_moving;
+        let hl_left = if hl_settled {
+            (hl_left_raw * dpi).round() / dpi
+        } else {
+            hl_left_raw
+        };
+        let hl_top = if hl_settled {
+            (hl_top_raw * dpi).round() / dpi
+        } else {
+            hl_top_raw
+        };
+        let dy = if hl_top_raw < unclamped_hl_top - 1e-4 {
+            hl_top - unclamped_hl_top
+        } else {
+            0.0
+        };
+        let hl_rect = [
+            hl_left,
+            hl_top,
+            hl_left + cur_w * hl_sample.squeeze,
+            hl_top + cur_h * hl_sample.squeeze,
+        ];
+
+        if let Some(background) = &self.background {
+            background.restore_glass_card_with_alpha(
+                dc,
+                hl_rect,
+                cur_radius,
+                allow_liquid,
+                hl_sample.opacity,
+            );
+        }
+
+        let batch = render::Batch::new(dc, dpi);
+        let bright = self.dock.light || crate::contrast::luminance(self.search_ink) < 0.5;
+        let card_drawn = if let Some((pad_dip, sprite)) = self.revealed_overlay_sprite(
+            layout.card_width_dip,
+            layout.card_height_dip,
+            layout.card_radius_dip,
+            bright,
+        ) {
+            let [spr_w_px, spr_h_px] = sprite.pixel_size();
+            let inner_w = spr_w_px as f32 / dpi - pad_dip * 2.0;
+            let inner_h = spr_h_px as f32 / dpi - pad_dip * 2.0;
+            if reveal >= 0.999
+                && hl_sample.squeeze >= 0.999
+                && (cur_w - inner_w).abs() < 0.5
+                && (cur_h - inner_h).abs() < 0.5
+            {
+                let sx = hl_left - pad_dip;
+                let sy = hl_top - pad_dip;
+                batch.blit_alpha(
+                    sprite,
+                    [
+                        sx,
+                        sy,
+                        sx + spr_w_px as f32 / dpi,
+                        sy + spr_h_px as f32 / dpi,
+                    ],
+                    hl_sample.opacity,
+                    hl_settled,
+                )
+            } else {
+                let sw = cur_w * hl_sample.squeeze;
+                let sh = cur_h * hl_sample.squeeze;
+                let sp_x = pad_dip * (sw / inner_w.max(1.0));
+                let sp_y = pad_dip * (sh / inner_h.max(1.0));
+                let sx = hl_left - sp_x;
+                let sy = hl_top - sp_y;
+                let srect = [sx, sy, sx + sw + sp_x * 2.0, sy + sh + sp_y * 2.0];
+                batch.blit_scaled_alpha(
+                    sprite,
+                    srect,
+                    [hl_left + sw * 0.5, hl_top + sh * 0.5],
+                    1.0,
+                    hl_sample.opacity,
+                )
+            }
+        } else {
+            false
+        };
+        if !card_drawn {
+            Canvas::new(dc, dpi).hover_surface(hl_rect, cur_radius, hl_sample.opacity, bright);
+        }
+
+        let r_shifted = [r[0], r[1] + dy, r[2], r[3] + dy];
+        let is_multi_selected = self.multi_selected.contains(&item_id);
+        let is_popup_target = self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.targets_item(&item_id));
+        let is_keyboard_focus = self.keyboard_selection && self.selected == pos;
+        let press_t = ((1.0 - press_factor) / (1.0 - Self::PRESS_STEADY_SCALE)).clamp(0.0, 1.0);
+        let click_tint = (visual.launch * 42.0)
+            .max(press_t * 28.0)
+            .max(if is_popup_target && !is_multi_selected {
+                28.0
+            } else {
+                0.0
+            });
+        let click_glow = (visual.launch * 115.0)
+            .max(press_t * 72.0)
+            .max(if is_popup_target && !is_multi_selected {
+                78.0
+            } else {
+                0.0
+            });
+        if (is_keyboard_focus && !is_multi_selected && !is_popup_target)
+            || is_multi_selected
+            || click_tint > 0.5
+            || click_glow > 0.5
+        {
+            let c = Canvas::new(dc, dpi);
+            if is_keyboard_focus && !is_multi_selected && !is_popup_target {
+                c.round(r_shifted, 20., accent, 18, false, false);
+                c.round(r_shifted, 20., accent, 210, true, false);
+            }
+            if is_multi_selected {
+                c.round(r_shifted, 20., accent, 38, false, false);
+                c.round(r_shifted, 20., accent, 205, true, false);
+            }
+            if click_tint > 0.5 {
+                c.round(
+                    hl_rect,
+                    cur_radius,
+                    accent,
+                    click_tint.round().clamp(0.0, 255.0) as u8,
+                    false,
+                    false,
+                );
+            }
+            if click_glow > 0.5 {
+                c.glow(
+                    hl_rect,
+                    cur_radius,
+                    [
+                        (hl_rect[0] + hl_rect[2]) * 0.5,
+                        (hl_rect[1] + hl_rect[3]) * 0.5,
+                    ],
+                    accent,
+                    click_glow.round().clamp(0.0, 255.0) as u8,
+                );
+            }
+        }
+
+        let lift = -1.5 * tile_expand;
+        let rest_icon_left_px = (tile_cx * dpi - rest_px as f32 * 0.5).round();
+        let anchor_cx = if !x_moving {
+            (rest_icon_left_px + rest_px as f32 * 0.5) / dpi
+        } else {
+            tile_cx
+        };
+        let eff_scale =
+            Self::zoomed_eff_scale_for(icon_size, dpi, zoom.icon_scale, zoom.icon_steady);
+        let center_y = r_shifted[1] + lift + 8. + icon_size as f32 * 0.5;
+        let label_top =
+            r_shifted[1] + icon_size as f32 + 14.0 + (0.125 * icon_size as f32).min(7.0) * tile_expand;
+        let draw_icon_shadow =
+            |this: &Self, b: &render::Batch, shadow_center: [f32; 2], opacity: f32| {
+                if let Some((pad, shadow)) = this.icon_shadows.get(&item_id) {
+                    let rest_icon_px = this.scaled_icons.get(&item_id).map_or(
+                        (icon_size as f32 * dpi).round().max(1.),
+                        |(_, img)| img.pixel_size()[0].max(1) as f32,
+                    );
+                    let slot_dip = (icon_size as f32 * dpi).round().max(1.) / dpi;
+                    let spread = *pad as f32 / rest_icon_px * slot_dip;
+                    let bx = shadow_center[0] - slot_dip * 0.5;
+                    let by = shadow_center[1] - slot_dip * 0.5;
+                    b.blit_scaled_alpha(
+                        shadow,
+                        [
+                            bx - spread + 0.65,
+                            by - spread + 1.2,
+                            bx + slot_dip + spread + 0.65,
+                            by + slot_dip + spread + 1.2,
+                        ],
+                        shadow_center,
+                        eff_scale,
+                        opacity,
+                    );
+                }
+            };
+        let draw_icon_glow =
+            |this: &Self, b: &render::Batch, glow_center: [f32; 2], glow_alpha: f32| {
+                if glow_alpha > 0.001 {
+                    if let Some((pad, glow)) = this.icon_glows.get(&item_id) {
+                        let rest_icon_px = this.scaled_icons.get(&item_id).map_or(
+                            (icon_size as f32 * dpi).round().max(1.),
+                            |(_, img)| img.pixel_size()[0].max(1) as f32,
+                        );
+                        let slot_dip = (icon_size as f32 * dpi).round().max(1.) / dpi;
+                        let spread = *pad as f32 / rest_icon_px * slot_dip;
+                        let bx = glow_center[0] - slot_dip * 0.5;
+                        let by = glow_center[1] - slot_dip * 0.5;
+                        b.blit_scaled_alpha(
+                            glow,
+                            [
+                                bx - spread,
+                                by - spread,
+                                bx + slot_dip + spread,
+                                by + slot_dip + spread,
+                            ],
+                            glow_center,
+                            eff_scale,
+                            glow_alpha,
+                        );
+                    }
+                }
+            };
+        let glow_opacity = (tile_expand * icon_opacity * 0.5).clamp(0.0, 1.0);
+        let press_moving = self
+            .motion
+            .nodes
+            .get(&item_id)
+            .is_some_and(|n| n.scale.moving(now));
+        let scale_moving = press_moving
+            || ((zoom.icon_scale - zoom.icon_steady).abs() >= 0.001
+                && (zoom.icon_scale - Self::PRESS_STEADY_SCALE).abs() >= 0.001);
+
+        let mut icon_ok = false;
+        if zoom.icon_scale >= 1.0 {
+            let sprite_scale = if zoom.icon_scale > zoom.icon_steady + 0.001 {
+                zoom.icon_scale
+            } else {
+                zoom.icon_steady
+            };
+            let sprite_eff_scale =
+                Self::zoomed_eff_scale_for(icon_size, dpi, sprite_scale, zoom.icon_steady);
+            let target_px = (icon_size as f32 * sprite_eff_scale * dpi).round().max(1.) as u32;
+            let icon_ready = if !scale_moving {
+                self.ensure_zoomed_icon(&item_id, target_px)
+            } else {
+                self.ensure_zoomed_icon_2x(&item_id, target_px)
+            };
+            if icon_ready {
+                icon_ok = if !scale_moving {
+                    if let Some((_, _, zoomed_icon)) =
+                        self.zoomed_icons.get(&(item_id.clone(), target_px))
+                    {
+                        let side_dip = target_px as f32 / dpi;
+                        let ix = if !x_moving {
+                            (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                        } else {
+                            anchor_cx - side_dip * 0.5
+                        };
+                        let iy = if !translating && dy.abs() < 1e-4 {
+                            (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                        } else if hl_settled {
+                            (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                        } else {
+                            center_y - side_dip * 0.5
+                        };
+                        draw_icon_shadow(
+                            self,
+                            &batch,
+                            [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                            icon_opacity,
+                        );
+                        draw_icon_glow(
+                            self,
+                            &batch,
+                            [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                            glow_opacity,
+                        );
+                        batch.blit_alpha(
+                            zoomed_icon,
+                            [ix, iy, ix + side_dip, iy + side_dip],
+                            icon_opacity,
+                            !translating || hl_settled,
+                        )
+                    } else {
+                        false
+                    }
+                } else if let Some((_, _, zoomed_icon_2x)) =
+                    self.zoomed_icons_2x.get(&(item_id.clone(), target_px))
+                {
+                    let p_interp = ((zoom.icon_scale - 1.0) / (sprite_scale - 1.0).max(1e-4))
+                        .clamp(0.0, 1.0);
+                    let dy0 = if !translating {
+                        let rest_cy = r_shifted[1] + 8. + icon_size as f32 * 0.5;
+                        let rest_snapped_cy = ((r_shifted[1] * dpi).round()
+                            + (8.0 * dpi).round()
+                            + rest_px as f32 * 0.5)
+                            / dpi;
+                        rest_snapped_cy - rest_cy
+                    } else {
+                        0.0
+                    };
+                    let dy1 = if !translating {
+                        let settled_cy = r_shifted[1] - 1.5 + 8. + icon_size as f32 * 0.5;
+                        let settled_snapped_cy = ((settled_cy * dpi - target_px as f32 * 0.5)
+                            .round()
+                            + target_px as f32 * 0.5)
+                            / dpi;
+                        settled_snapped_cy - settled_cy
+                    } else {
+                        0.0
+                    };
+                    let icon_cy = center_y + dy0 + (dy1 - dy0) * p_interp;
+                    let size_dip = (rest_px as f32 / dpi) * eff_scale;
+                    let icon_rect = [
+                        anchor_cx - size_dip * 0.5,
+                        icon_cy - size_dip * 0.5,
+                        anchor_cx + size_dip * 0.5,
+                        icon_cy + size_dip * 0.5,
+                    ];
+                    draw_icon_shadow(self, &batch, [anchor_cx, icon_cy], icon_opacity);
+                    draw_icon_glow(self, &batch, [anchor_cx, icon_cy], glow_opacity);
+                    batch.blit_scaled_smooth_alpha(
+                        zoomed_icon_2x,
+                        icon_rect,
+                        [anchor_cx, icon_cy],
+                        1.0,
+                        icon_opacity,
+                    )
+                } else {
+                    false
+                };
+            }
+        } else if !scale_moving {
+            let target_px = (icon_size as f32 * eff_scale * dpi).round().max(1.) as u32;
+            if self.ensure_zoomed_icon(&item_id, target_px) {
+                if let Some((_, _, zoomed_icon)) =
+                    self.zoomed_icons.get(&(item_id.clone(), target_px))
+                {
+                    let side_dip = target_px as f32 / dpi;
+                    let ix = if !x_moving {
+                        (anchor_cx * dpi - target_px as f32 * 0.5).round() / dpi
+                    } else {
+                        anchor_cx - side_dip * 0.5
+                    };
+                    let iy = if !translating {
+                        (center_y * dpi - target_px as f32 * 0.5).round() / dpi
+                    } else {
+                        center_y - side_dip * 0.5
+                    };
+                    draw_icon_shadow(
+                        self,
+                        &batch,
+                        [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                        icon_opacity,
+                    );
+                    draw_icon_glow(
+                        self,
+                        &batch,
+                        [ix + side_dip * 0.5, iy + side_dip * 0.5],
+                        glow_opacity,
+                    );
+                    icon_ok = batch.blit_alpha(
+                        zoomed_icon,
+                        [ix, iy, ix + side_dip, iy + side_dip],
+                        icon_opacity,
+                        !translating,
+                    );
+                }
+            }
+        } else if self.ensure_zoomed_icon_2x(&item_id, rest_px) {
+            if let Some((_, _, zoomed_icon_2x)) =
+                self.zoomed_icons_2x.get(&(item_id.clone(), rest_px))
+            {
+                let dy0 = if !translating {
+                    let rest_cy = r_shifted[1] + 8. + icon_size as f32 * 0.5;
+                    let rest_snapped_cy = ((r_shifted[1] * dpi).round()
+                        + (8.0 * dpi).round()
+                        + rest_px as f32 * 0.5)
+                        / dpi;
+                    rest_snapped_cy - rest_cy
+                } else {
+                    0.0
+                };
+                let icon_cy = center_y + dy0;
+                draw_icon_shadow(self, &batch, [anchor_cx, icon_cy], icon_opacity);
+                draw_icon_glow(self, &batch, [anchor_cx, icon_cy], glow_opacity);
+                let size_dip = (rest_px as f32 / dpi) * eff_scale;
+                let icon_rect = [
+                    anchor_cx - size_dip * 0.5,
+                    icon_cy - size_dip * 0.5,
+                    anchor_cx + size_dip * 0.5,
+                    icon_cy + size_dip * 0.5,
+                ];
+                icon_ok = batch.blit_scaled_smooth_alpha(
+                    zoomed_icon_2x,
+                    icon_rect,
+                    [anchor_cx, icon_cy],
+                    1.0,
+                    icon_opacity,
+                );
+            }
+        }
+        if !icon_ok {
+            let size = icon_size as f32 * eff_scale;
+            let y = r_shifted[1] + 8. + lift + (icon_size as f32 - size) / 2.;
+            let icon_rect = [tile_cx - size / 2., y, tile_cx + size / 2., y + size];
+            let canvas = Canvas::new(dc, dpi);
+            if let Some((pad, shadow)) = self.icon_shadows.get(&item_id) {
+                let px = self
+                    .scaled_icons
+                    .get(&item_id)
+                    .map_or((icon_size as f32 * dpi).round().max(1.), |(_, img)| {
+                        img.pixel_size()[0].max(1) as f32
+                    });
+                let spread = *pad as f32 / px * size;
+                canvas.image_cpu_alpha(
+                    shadow,
+                    [
+                        icon_rect[0] - spread + 0.65,
+                        icon_rect[1] - spread + 1.2,
+                        icon_rect[2] + spread + 0.65,
+                        icon_rect[3] + spread + 1.2,
+                    ],
+                    icon_opacity,
+                );
+            }
+            if glow_opacity > 0.001 {
+                if let Some((pad, glow)) = self.icon_glows.get(&item_id) {
+                    let px = self
+                        .scaled_icons
+                        .get(&item_id)
+                        .map_or((icon_size as f32 * dpi).round().max(1.), |(_, img)| {
+                            img.pixel_size()[0].max(1) as f32
+                        });
+                    let spread = *pad as f32 / px * size;
+                    canvas.image_cpu_alpha(
+                        glow,
+                        [
+                            icon_rect[0] - spread,
+                            icon_rect[1] - spread,
+                            icon_rect[2] + spread,
+                            icon_rect[3] + spread,
+                        ],
+                        glow_opacity,
+                    );
+                }
+            }
+            match self.icons.get(&item_id) {
+                Some(Icon::Image(image)) => {
+                    let target_px = (icon_size as f32 * eff_scale * dpi).round().max(1.) as u32;
+                    let image = self
+                        .zoomed_icons
+                        .get(&(item_id.clone(), target_px))
+                        .map(|(_, _, img)| img)
+                        .or_else(|| self.scaled_icons.get(&item_id).map(|(_, img)| img))
+                        .unwrap_or(image);
+                    canvas.image_cpu_alpha(image, icon_rect, icon_opacity);
+                }
+                Some(Icon::Shell(handle))
+                    if !handle.is_null() && (!render::has_alpha(dc) || icon_opacity < 0.999) =>
+                {
+                    if let Some(img) = render::Image::from_icon(*handle) {
+                        canvas.image_cpu_alpha(&img, icon_rect, icon_opacity);
+                    } else if !render::has_alpha(dc) {
+                        DrawIconEx(
+                            dc,
+                            (icon_rect[0] * dpi) as i32,
+                            (icon_rect[1] * dpi) as i32,
+                            *handle,
+                            (size * dpi) as i32,
+                            (size * dpi) as i32,
+                            0,
+                            null_mut(),
+                            DI_NORMAL,
+                        );
+                    }
+                }
+                _ => {
+                    canvas.round(
+                        icon_rect,
+                        12. * eff_scale,
+                        p.text,
+                        (25. * icon_opacity).round() as u8,
+                        false,
+                        false,
+                    );
+                    let mut buf = [0u8; 4];
+                    let ch = item_name.chars().next().unwrap_or('·').encode_utf8(&mut buf);
+                    canvas.text_alpha(
+                        ch,
+                        icon_rect,
+                        size * 0.5,
+                        true,
+                        p.text,
+                        1,
+                        (255. * icon_opacity).round() as u8,
+                    );
+                }
+            }
+        }
+
+        if layout.truncated {
+            let fs_q = self.ensure_revealed_label(
+                &item_id,
+                &item_name,
+                &layout,
+                zoom.label_steady,
+                dpi,
+                p.text,
+                text_has_shadow,
+            );
+            if let Some((_, _, revealed_label, revealed_label_2x, revealed_shadow)) =
+                self.revealed_labels.get(&(item_id.clone(), fs_q))
+            {
+                let rel = (zoom.label_scale / zoom.label_steady).max(0.01);
+                let lw_px = revealed_label.pixel_size()[0] as f32;
+                let lh_px = revealed_label.pixel_size()[1] as f32;
+                let lw_dip = lw_px / dpi;
+                let lh_dip = lh_px / dpi;
+                let y_pos = label_top + layout.first_line_offset_dip;
+                let label_settled = reveal >= 0.999
+                    && hl_sample.squeeze >= 0.999
+                    && (rel - 1.0).abs() < 0.001
+                    && !translating
+                    && !x_moving;
+                if label_settled {
+                    let lx = (cur_cx * dpi - lw_px * 0.5).round() / dpi;
+                    let ly = (y_pos * dpi).round() / dpi;
+                    let rect = [lx, ly, lx + lw_dip, ly + lh_dip];
+                    if text_has_shadow {
+                        if let Some((pad, shadow)) = revealed_shadow {
+                            let spread = *pad as f32 / dpi;
+                            let sx = ((rect[0] - spread + 0.2 * zoom.label_steady) * dpi).round()
+                                / dpi;
+                            let sy = rect[1] - spread + 0.65 * zoom.label_steady;
+                            batch.blit(
+                                shadow,
+                                [
+                                    sx,
+                                    sy,
+                                    sx + shadow.pixel_size()[0] as f32 / dpi,
+                                    sy + shadow.pixel_size()[1] as f32 / dpi,
+                                ],
+                                true,
+                            );
+                        }
+                    }
+                    batch.blit(revealed_label, rect, true);
+                } else {
+                    let lx = cur_cx - lw_dip * 0.5;
+                    let ly = y_pos;
+                    let r_steady = [lx, ly, lx + lw_dip, ly + lh_dip];
+                    let clipped = reveal < 0.999;
+                    let clip = [
+                        hl_left + 4.0,
+                        hl_top,
+                        (hl_rect[2] - 4.0).max(hl_left + 4.0),
+                        hl_rect[3],
+                    ];
+                    if text_has_shadow {
+                        if let Some((pad, shadow)) = revealed_shadow {
+                            let spread = *pad as f32 / dpi;
+                            let s_rect = [
+                                lx - spread + 0.2 * zoom.label_steady,
+                                ly - spread + 0.65 * zoom.label_steady,
+                                lx + lw_dip + spread + 0.2 * zoom.label_steady,
+                                ly + lh_dip + spread + 0.65 * zoom.label_steady,
+                            ];
+                            if clipped {
+                                let s_clip = [
+                                    clip[0] - spread,
+                                    clip[1] - spread,
+                                    clip[2] + spread,
+                                    clip[3] + spread,
+                                ];
+                                batch.blit_clipped_transformed(
+                                    shadow,
+                                    s_rect,
+                                    s_clip,
+                                    [cur_cx, ly],
+                                    rel,
+                                    0.0,
+                                    1.0,
+                                );
+                            } else {
+                                batch.blit_scaled(shadow, s_rect, [cur_cx, ly], rel);
+                            }
+                        }
+                    }
+                    if clipped {
+                        let src = if (rel - 1.0).abs() >= 0.001 {
+                            revealed_label_2x.as_ref().unwrap_or(revealed_label)
+                        } else {
+                            revealed_label
+                        };
+                        batch.blit_clipped_transformed(
+                            src,
+                            r_steady,
+                            clip,
+                            [cur_cx, ly],
+                            rel,
+                            0.0,
+                            1.0,
+                        );
+                    } else if let Some(hi_res) = revealed_label_2x {
+                        batch.blit_scaled_smooth(hi_res, r_steady, [cur_cx, ly], rel);
+                    } else {
+                        batch.blit_scaled(revealed_label, r_steady, [cur_cx, ly], rel);
+                    }
+                }
+            }
+        } else {
+            let fs_q = self.ensure_zoomed_label(
+                &item_id,
+                &item_name,
+                tile_w,
+                zoom.label_steady,
+                dpi,
+                p.text,
+                text_has_shadow,
+            );
+            if let Some((_, _, zoomed_label, zoomed_label_2x, zoomed_shadow)) =
+                self.zoomed_labels.get(&(item_id.clone(), fs_q))
+            {
+                let rel = (zoom.label_scale / zoom.label_steady).max(0.01);
+                let lw_px = zoomed_label.pixel_size()[0] as f32;
+                let lh_px = zoomed_label.pixel_size()[1] as f32;
+                let lx = anchor_cx - (lw_px / dpi) * 0.5;
+                let r_steady = [lx, label_top, lx + lw_px / dpi, label_top + lh_px / dpi];
+                if text_has_shadow {
+                    if let Some((pad, shadow)) = zoomed_shadow {
+                        let spread = *pad as f32 / dpi;
+                        batch.blit_scaled(
+                            shadow,
+                            [
+                                r_steady[0] - spread + 0.2 * zoom.label_steady,
+                                r_steady[1] - spread + 0.65 * zoom.label_steady,
+                                r_steady[2] + spread + 0.2 * zoom.label_steady,
+                                r_steady[3] + spread + 0.65 * zoom.label_steady,
+                            ],
+                            [anchor_cx, label_top],
+                            rel,
+                        );
+                    }
+                }
+                if (rel - 1.0).abs() < 0.001 {
+                    batch.blit(zoomed_label, r_steady, !translating && !x_moving);
+                } else if let Some(hi_res) = zoomed_label_2x {
+                    batch.blit_scaled_smooth(hi_res, r_steady, [anchor_cx, label_top], rel);
+                } else {
+                    batch.blit_scaled(zoomed_label, r_steady, [anchor_cx, label_top], rel);
+                }
+            }
+        }
+
+        drop(batch);
+        if is_multi_selected && self.group_selection.is_none() {
+            let c = Canvas::new(dc, dpi);
+            group_selection::paint_circular_checkbox(&c, r_shifted, accent, 235, 0xffffff, 180, 255);
+        }
+        if self.group_selection.is_some() {
+            self.paint_group_checkbox(dc, &item_id, r_shifted);
+        }
+    }
     pub(super) unsafe fn paint_tiles(
         &mut self,
         dc: HDC,
@@ -2384,6 +3528,8 @@ impl App {
             || self.zoomed_icons.len() > 64
             || self.zoomed_icons_2x.len() > 64
             || self.zoomed_labels.len() > 64
+            || self.revealed_labels.len() > 64
+            || self.hover_layout_cache.len() > 64
         {
             let keep: std::collections::HashSet<&str> = self
                 .dock
@@ -2404,13 +3550,21 @@ impl App {
             if self.zoomed_icons.len() > 64
                 || self.zoomed_icons_2x.len() > 64
                 || self.zoomed_labels.len() > 64
+                || self.revealed_labels.len() > 64
+                || self.hover_layout_cache.len() > 64
             {
                 self.zoomed_icons.retain(|(id, _), _| keep.contains(id.as_str()));
                 self.zoomed_icons_2x.retain(|(id, _), _| keep.contains(id.as_str()));
                 self.zoomed_labels.retain(|(id, _), _| keep.contains(id.as_str()));
+                self.revealed_labels
+                    .retain(|(id, _), _| keep.contains(id.as_str()));
+                self.hover_layout_cache
+                    .retain(|(id, _, _), _| keep.contains(id.as_str()));
                 if self.zoomed_icons.len() > 64
                     || self.zoomed_icons_2x.len() > 64
                     || self.zoomed_labels.len() > 64
+                    || self.revealed_labels.len() > 64
+                    || self.hover_layout_cache.len() > 64
                 {
                     let mut active: std::collections::HashSet<&str> =
                         std::collections::HashSet::new();
@@ -2418,6 +3572,9 @@ impl App {
                         active.insert(id);
                     }
                     if let Some(id) = self.motion.dock_highlight_active_target_id() {
+                        active.insert(id);
+                    }
+                    if let Some(id) = self.motion.hover_reveal_active_id() {
                         active.insert(id);
                     }
                     for id in self.motion.dock_highlight_shrinking_ids() {
@@ -2486,6 +3643,32 @@ impl App {
                         let excess = self.zoomed_labels.len() - 64;
                         for (k, _) in victims.into_iter().take(excess) {
                             self.zoomed_labels.remove(&k);
+                        }
+                    }
+                    if self.revealed_labels.len() > 64 {
+                        let mut victims: Vec<((String, i32), u64)> = self
+                            .revealed_labels
+                            .iter()
+                            .filter(|((id, _), _)| !active.contains(id.as_str()))
+                            .map(|(k, (_, seq, _, _, _))| (k.clone(), *seq))
+                            .collect();
+                        victims.sort_by_key(|(_, seq)| *seq);
+                        let excess = self.revealed_labels.len() - 64;
+                        for (k, _) in victims.into_iter().take(excess) {
+                            self.revealed_labels.remove(&k);
+                        }
+                    }
+                    if self.hover_layout_cache.len() > 64 {
+                        let mut victims: Vec<((String, i32, i32), u64)> = self
+                            .hover_layout_cache
+                            .iter()
+                            .filter(|((id, _, _), _)| !active.contains(id.as_str()))
+                            .map(|(k, entry)| (k.clone(), entry.seq))
+                            .collect();
+                        victims.sort_by_key(|(_, seq)| *seq);
+                        let excess = self.hover_layout_cache.len() - 64;
+                        for (k, _) in victims.into_iter().take(excess) {
+                            self.hover_layout_cache.remove(&k);
                         }
                     }
                 }
@@ -2667,11 +3850,41 @@ impl App {
         let settled_radius = 20.0_f32.min(settled_w.min(settled_h) * 0.5);
         let mut active_hl_geom: Option<([f32; 4], f32)> = None;
         let hl_sample = self.motion.dock_highlight_sample(now);
-        if hl_sample.visible && hl_sample.opacity > 0.001 && self.resize_drag.is_none() {
+        let reveal_sample = self.motion.hover_reveal_sample(now);
+        let reveal_target = if self.labels_visible()
+            && self.group_selection.is_none()
+            && self.resize_drag.is_none()
+            && !dragging
+            && reveal_sample.reveal > 0.001
+        {
+            match (
+                reveal_sample.target_id.as_deref(),
+                hl_sample.target_id.as_deref(),
+            ) {
+                (Some(rid), Some(hid))
+                    if rid == hid
+                        && hl_sample.visible
+                        && hl_sample.opacity > 0.001
+                        && !self.motion.landing.as_ref().is_some_and(|l| l.id == rid) =>
+                {
+                    visible
+                        .iter()
+                        .position(|&idx| self.dock.items[idx].id == rid)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if reveal_target.is_none()
+            && hl_sample.visible
+            && hl_sample.opacity > 0.001
+            && self.resize_drag.is_none()
+        {
             let hl_w = settled_w * hl_sample.squeeze;
             let hl_h = settled_h * hl_sample.squeeze;
             let hl_radius = settled_radius * hl_sample.squeeze;
-            let align_x = hl_sample.velocity[0].abs() < 1e-4;
+            let align_x = hl_sample.squeeze >= 0.999 && hl_sample.velocity[0].abs() < 1e-4;
             let hl_left = if align_x {
                 ((hl_sample.center[0] - hl_w * 0.5) * self.dpi).round() / self.dpi
             } else {
@@ -2727,7 +3940,7 @@ impl App {
                         };
                         let sy = hl_sample.center[1] - scroll - sh * 0.5 - sp;
                         let srect = [sx, sy, sx + sw + sp * 2.0, sy + sh + sp * 2.0];
-                        batch.blit_scaled_smooth_alpha(
+                        batch.blit_scaled_alpha(
                             sprite,
                             srect,
                             [sx + sp + sw * 0.5, sy + sp + sh * 0.5],
@@ -2764,6 +3977,7 @@ impl App {
                 DT_CENTER,
             );
         }
+        let mut pending_revealed: Option<PendingRevealedTile> = None;
         for pos in 0..total {
             let id_str: &str = visible
                 .get(pos)
@@ -3014,6 +4228,22 @@ impl App {
                 continue;
             }
             let item_idx = visible[pos];
+            if reveal_target == Some(pos) {
+                if !offscreen {
+                    pending_revealed = Some(PendingRevealedTile {
+                        item_idx,
+                        pos,
+                        r,
+                        visual,
+                        hl_sample: hl_sample.clone(),
+                        reveal_sample: reveal_sample.clone(),
+                        tile_expand,
+                        press_factor,
+                        allow_liquid,
+                    });
+                }
+                continue;
+            }
             if tile_expand > 0.0001 || press_factor < 0.999 {
                 let zoom = ItemZoom {
                     icon_scale: (1.0 + 0.25 * tile_expand) * press_factor,
@@ -3042,6 +4272,14 @@ impl App {
             }
         }
         drop(batch);
+        if let Some(pending) = pending_revealed {
+            let inside_viewport = !scrolling && pending.r[1] >= top as f32 && pending.r[3] <= bottom;
+            if self.defer_revealed_tile && inside_viewport {
+                self.pending_revealed_tile = Some(pending);
+            } else {
+                self.paint_revealed_foreground(dc, w, h, pending);
+            }
+        }
         if self.motion.tick(now)
             || scrolling
             || self.tile_drag.as_ref().is_some_and(|d| d.active)
@@ -3051,6 +4289,12 @@ impl App {
             || self.cache_pending
         {
             self.ensure_motion_timer(hwnd);
+        }
+        if self.hover_reveal_timer_target.is_some()
+            && self.motion.hover_reveal_pending_remaining_ms(now).is_none()
+        {
+            KillTimer(hwnd, HOVER_REVEAL_TIMER);
+            self.hover_reveal_timer_target = None;
         }
         if std::env::var_os("LUMEN_TRACE_FRAMES").is_some() {
             eprintln!(

@@ -271,6 +271,9 @@ impl Registry {
         unsafe {
             crate::fusion::register_widget(host.hwnd());
             crate::multi_monitor::register_widget(host.hwnd(), id);
+            if crate::multi_monitor::is_primary_displaced(id) {
+                crate::multi_monitor::restore_primary_window(host.hwnd(), id, min_dip_for(id));
+            }
         }
         self.hosts.insert(id.into(), host);
         Ok(())
@@ -428,7 +431,7 @@ fn min_dip_for(id: &str) -> [i32; 2] {
         "clock" => [110, 80],
         "calendar" => [210, 190],
         "controls" => [160, 112],
-        "notes" => [180, 160],
+        "notes" => [160, 160],
         "music" => [260, 120],
         _ => [160, 120],
     }

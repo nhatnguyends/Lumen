@@ -1023,13 +1023,13 @@
     {
       "ecosystem": "runtime",
       "name": "Rust standard library",
-      "version": "1.99.1",
+      "version": "1.100.1",
       "license": "MIT OR Apache-2.0; component notices apply",
       "repository": "https://github.com/rust-lang/rust",
       "scope": "compiled standard library",
       "notices": [
-        "runtime/rust-1.99.1/LICENSE-MIT",
-        "runtime/rust-1.99.1/LICENSE-APACHE"
+        "runtime/rust-1.100.1/LICENSE-MIT",
+        "runtime/rust-1.100.1/LICENSE-APACHE"
       ]
     },
     {

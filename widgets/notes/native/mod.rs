@@ -71,8 +71,12 @@ const KEY: u32 = WM_APP + 102;
 const REDRAW: u32 = WM_APP + 103;
 const EDITOR_HOVER: u32 = WM_APP + 105;
 const EDITOR_FOCUS: u32 = WM_APP + 107;
+const WALLPAPER_READY: u32 = WM_APP + 111;
 const SAVE: usize = 101;
 const ANIMATE: usize = 102;
+const DELETE_CRUMPLE_MS: f64 = 720.0;
+const CRUMPLE_COLS: usize = 5;
+const CRUMPLE_ROWS: usize = 5;
 #[derive(Clone, Debug, PartialEq)]
 enum Action {
     New,
@@ -88,7 +92,197 @@ enum Action {
     Pin(String),
     Color(String),
     Delete(String),
+    ConfirmDelete(String),
+    CancelDelete,
     PickColor(String, usize),
+}
+struct ConfirmDelete {
+    note_id: String,
+    open_alpha: crate::motion::Tween,
+    open_scale: crate::motion::Tween,
+}
+struct DeletingNote {
+    sprite: crate::render::Image,
+    rect: [f32; 4],
+    seed: u64,
+    progress: crate::motion::Tween,
+    slide_started: bool,
+}
+struct CrumpleFrame {
+    vertices: Vec<crate::render::MeshVertex>,
+    opacity: f32,
+    crease_strength: f32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    centroid: [f32; 2],
+    shadow_rect: [f32; 4],
+    shadow_radius: f32,
+    shadow_alpha: u8,
+}
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+fn crumple_seed(id: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    splitmix64(h)
+}
+fn crumple_rand01(seed: u64, salt: u64) -> f32 {
+    (splitmix64(seed ^ salt) >> 40) as f32 / ((1u64 << 24) as f32)
+}
+fn crumple_signed(seed: u64, salt: u64) -> f32 {
+    crumple_rand01(seed, salt) * 2.0 - 1.0
+}
+fn new_deleting_tween(now: f64) -> crate::motion::Tween {
+    let mut progress = crate::motion::Tween::default();
+    progress.target(0., now, 0., [0., 0., 1., 1.]);
+    progress.target(1., now, DELETE_CRUMPLE_MS, [0.25, 0.05, 0.75, 1.]);
+    progress
+}
+fn crumple_mesh(rect: [f32; 4], t: f32, seed: u64) -> CrumpleFrame {
+    let t = t.clamp(0.0, 1.0);
+    let w = (rect[2] - rect[0]).max(1.0);
+    let h = (rect[3] - rect[1]).max(1.0);
+    let cx = (rect[0] + rect[2]) * 0.5;
+    let cy = (rect[1] + rect[3]) * 0.5;
+    let dim = w.min(h);
+
+    // Phase 1 (0.00..0.55): asymmetric corner/edge curl, pinch, multi-ridge crinkle, and twist.
+    let p1 = (t / 0.55).clamp(0.0, 1.0);
+    let e1 = p1 * p1 * (3.0 - 2.0 * p1);
+    // Phase 2 (0.45..0.84): wad collapse with irregular radial/angular perturbation and gravity settle.
+    let p2 = ((t - 0.45) / (0.84 - 0.45)).clamp(0.0, 1.0);
+    let e2 = p2 * p2 * (3.0 - 2.0 * p2);
+    // Phase 3 (0.72..1.00): smooth vanish fade while continuing slight inward cinch.
+    let p3 = ((t - 0.72) / 0.28).clamp(0.0, 1.0);
+    let opacity = if t >= 1.0 {
+        0.0
+    } else {
+        (1.0 - p3 * p3).clamp(0.0, 1.0)
+    };
+
+    let ridges: [(f32, f32, f32, f32); 3] = std::array::from_fn(|k| {
+        let angle = k as f32 * 1.047 + crumple_signed(seed, 10 + k as u64) * 0.45;
+        let c = crumple_signed(seed, 20 + k as u64) * 0.24;
+        let sign = if k % 2 == 0 { 1.0 } else { -0.85 };
+        let amp = sign * (0.75 + 0.35 * crumple_rand01(seed, 30 + k as u64));
+        (angle.cos(), angle.sin(), c, amp)
+    });
+    let twist_sign = if (splitmix64(seed ^ 40) & 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    };
+    let twist_deg = twist_sign * (6.0 + 8.0 * crumple_rand01(seed, 41));
+    let gravity = 6.0 + 4.0 * crumple_rand01(seed, 42);
+    let drift_x = crumple_signed(seed, 43) * (w * 0.04);
+    let corner_speed: [f32; 4] =
+        std::array::from_fn(|q| 0.85 + 0.35 * crumple_rand01(seed, 50 + q as u64));
+    let corner_skew: [f32; 4] =
+        std::array::from_fn(|q| crumple_signed(seed, 60 + q as u64) * 0.35);
+
+    let twist = (twist_deg * (0.85 * e1 + 0.15 * e2)).to_radians();
+    let (sin_t, cos_t) = twist.sin_cos();
+
+    let count = (CRUMPLE_COLS + 1) * (CRUMPLE_ROWS + 1);
+    let mut vertices = Vec::with_capacity(count);
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut sum_x = 0.0f32;
+    let mut sum_y = 0.0f32;
+
+    for iy in 0..=CRUMPLE_ROWS {
+        let v = iy as f32 / CRUMPLE_ROWS as f32;
+        let dv = v - 0.5;
+        for ix in 0..=CRUMPLE_COLS {
+            let u = ix as f32 / CRUMPLE_COLS as f32;
+            let du = u - 0.5;
+            let q = usize::from(du >= 0.0) | (usize::from(dv >= 0.0) << 1);
+            let r_norm = ((du * du + dv * dv) * 2.0).sqrt().clamp(0.0, 1.0);
+            let corner_weight = r_norm.powf(2.2);
+            let corner_tip = ((du.abs() * 2.0) * (dv.abs() * 2.0)).powf(1.2);
+
+            let vid = (iy * (CRUMPLE_COLS + 1) + ix) as u64 + 100;
+            let jx = crumple_signed(seed, vid * 3);
+            let jy = crumple_signed(seed, vid * 3 + 1);
+            let jz = crumple_signed(seed, vid * 3 + 2);
+
+            let pinch = e1 * (0.14 * corner_weight + 0.24 * corner_tip * corner_speed[q]);
+            let skew = e1 * corner_tip * corner_skew[q];
+            let du1 = du * (1.0 - pinch) - dv * skew + e1 * 0.045 * jx * (0.35 + 0.65 * r_norm);
+            let dv1 = dv * (1.0 - pinch) + du * skew + e1 * 0.045 * jy * (0.35 + 0.65 * r_norm);
+
+            let px1 = du1 * w;
+            let py1 = dv1 * h;
+            let rx1 = px1 * cos_t - py1 * sin_t;
+            let ry1 = px1 * sin_t + py1 * cos_t;
+
+            let wad_scale = (0.13 + 0.07 * crumple_rand01(seed, vid * 7 + 1)) * (1.0 - 0.22 * p3);
+            let ang_jitter = crumple_signed(seed, vid * 7 + 2) * 0.42;
+            let (sj, cj) = ang_jitter.sin_cos();
+            let wx_rel = (rx1 * cj - ry1 * sj) * wad_scale + jx * dim * 0.045;
+            let wy_rel = (rx1 * sj + ry1 * cj) * wad_scale + jy * dim * 0.045;
+
+            let x = cx + drift_x * e2 + rx1 * (1.0 - e2) + wx_rel * e2;
+            let y = cy + gravity * e2 + ry1 * (1.0 - e2) + wy_rel * e2;
+
+            let mut ridge = 0.0f32;
+            for &(a, b, c, amp) in &ridges {
+                let d = (a * du + b * dv + c).abs();
+                ridge += amp * (0.34 - d);
+            }
+            let crinkle = 0.28 * jz + 0.18 * (0.5 - r_norm);
+            let z_env = e1 * (1.0 - 0.45 * e2) * (1.0 - 0.25 * p3);
+            let z = (ridge + crinkle) * dim * 0.16 * z_env;
+
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            sum_x += x;
+            sum_y += y;
+
+            vertices.push(crate::render::MeshVertex { x, y, z, u, v });
+        }
+    }
+
+    let inv_n = 1.0 / vertices.len() as f32;
+    let centroid = [sum_x * inv_n, sum_y * inv_n];
+    let crease_strength = (0.95 * e1 + 0.85 * e2).clamp(0.0, 1.8);
+
+    let wad_w = (max_x - min_x).max(12.0);
+    let wad_h = (max_y - min_y).max(12.0);
+    let shadow_w = (wad_w * (0.72 + 0.14 * e2)).max(14.0);
+    let shadow_h = (wad_h * 0.14).clamp(6.0, 16.0) * (1.0 - 0.35 * e2);
+    let shadow_cx = centroid[0];
+    let shadow_cy = max_y + shadow_h * 0.15;
+    let shadow_rect = [
+        shadow_cx - shadow_w * 0.5,
+        shadow_cy - shadow_h * 0.5,
+        shadow_cx + shadow_w * 0.5,
+        shadow_cy + shadow_h * 0.5,
+    ];
+    let shadow_radius = shadow_h * 0.5;
+    let shadow_alpha = (38.0 * (t / 0.22).clamp(0.0, 1.0) * opacity)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+
+    CrumpleFrame {
+        vertices,
+        opacity,
+        crease_strength,
+        centroid,
+        shadow_rect,
+        shadow_radius,
+        shadow_alpha,
+    }
 }
 struct ImageDrag {
     note_id: String,
@@ -96,6 +290,16 @@ struct ImageDrag {
     start: [f32; 2],
     current: [f32; 2],
     active: bool,
+}
+struct NoteDrag {
+    note_id: String,
+    pinned: bool,
+    start: [f32; 2],
+    current: [f32; 2],
+    grab_offset: [f32; 2],
+    card_size: [f32; 2],
+    active: bool,
+    auto_scroll: f32,
 }
 struct State {
     hwnd: HWND,
@@ -116,6 +320,7 @@ struct State {
     editor: Option<editor::Editor>,
     edit_order: Option<Vec<String>>,
     palette_note: Option<String>,
+    confirm_delete: Option<ConfirmDelete>,
     events: editor::Events,
     query: String,
     undo: Option<model::Note>,
@@ -124,6 +329,10 @@ struct State {
     pressed: Option<Action>,
     hover: Option<Action>,
     card_hovers: std::collections::HashMap<String, crate::motion::Tween>,
+    card_offsets: std::collections::HashMap<String, [crate::motion::Tween; 2]>,
+    card_scales: std::collections::HashMap<String, crate::motion::Tween>,
+    deleting_notes: Vec<DeletingNote>,
+    drag_lift: crate::motion::Tween,
     editor_hovered: bool,
     scroll: crate::motion::SmoothScroll,
     scroll_clock: Option<crate::motion::FrameClock>,
@@ -148,9 +357,12 @@ struct State {
     layout_cache: Option<(u64, Vec<(String, [f32; 4])>, f32)>,
     selected_image: Option<(String, usize)>,
     image_drag: Option<ImageDrag>,
+    note_drag: Option<NoteDrag>,
     last_opened_folder: Option<PathBuf>,
+    active_settings_hwnd: HWND,
 }
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 pub fn should_open(root: &Path) -> bool {
@@ -268,6 +480,7 @@ impl Host {
             editor: None,
             edit_order: None,
             palette_note: None,
+            confirm_delete: None,
             events: Rc::new(RefCell::new(vec![])),
             query: String::new(),
             undo: None,
@@ -276,6 +489,10 @@ impl Host {
             pressed: None,
             hover: None,
             card_hovers: Default::default(),
+            card_offsets: Default::default(),
+            card_scales: Default::default(),
+            deleting_notes: Vec::new(),
+            drag_lift: Default::default(),
             editor_hovered: false,
             scroll: Default::default(),
             scroll_clock: None,
@@ -300,31 +517,22 @@ impl Host {
             layout_cache: None,
             selected_image: None,
             image_drag: None,
+            note_drag: None,
             last_opened_folder: None,
+            active_settings_hwnd: null_mut(),
         }));
-        let (size, pos) = {
+        let (size, saved_pos) = {
             let state = s.borrow();
-            (state.board.size, state.board.position.unwrap_or([160, 120]))
+            (state.board.size, state.board.position)
         };
-        let [w, h] = size.map(|v| (v as f32 * dpi).round() as i32);
-        let requested = RECT {
-            left: pos[0],
-            top: pos[1],
-            right: pos[0].saturating_add(w),
-            bottom: pos[1].saturating_add(h),
-        };
-        let monitor = MonitorFromRect(&requested, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) == 0
-            || info.rcWork.right <= info.rcWork.left
-            || info.rcWork.bottom <= info.rcWork.top
-        {
-            return Err("Cannot resolve an active monitor work area for Sticky Notes".into());
-        }
-        let r = restored_bounds(pos, [w, h], info.rcWork);
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
+        let (r, mon_dpi, clamped) = crate::geometry::resolve_startup_rect(
+            saved_pos,
+            [160, 120],
+            size,
+            [model::MIN_SIZE, model::MIN_SIZE],
+        );
+        let w = (r.right - r.left).max(1);
+        let h = (r.bottom - r.top).max(1);
         let hwnd = CreateWindowExW(
             crate::gpu::window_ex_style()
                 | if inspect {
@@ -349,19 +557,35 @@ impl Host {
         }
         SetWindowTextW(hwnd, wide("Lumen · Sticky Notes").as_ptr());
         windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd, 1);
-        let (live_dpi, _) = crate::geometry::clamp_window_to_work(
+        let (live_dpi, live_clamped) = crate::geometry::clamp_window_to_work(
             hwnd,
             [model::MIN_SIZE, model::MIN_SIZE],
-            dpi,
+            mon_dpi,
         );
         {
             let mut state = s.borrow_mut();
             state.hwnd = hwnd;
             state.dpi = live_dpi;
-            // Keep the actual restored geometry for the next normal save.
-            state.bounds();
+            if saved_pos.is_none()
+                || ((clamped || live_clamped)
+                    && !crate::multi_monitor::is_primary_displaced("notes"))
+            {
+                // Keep the actual restored geometry for the next normal save.
+                state.bounds();
+            }
             state.shadow = WindowShadow::new(hwnd);
             state.update_local_blur();
+        }
+        if !smoke
+            && !s
+                .borrow()
+                .glass
+                .try_borrow()
+                .is_ok_and(|g| g.available())
+        {
+            if let Ok(mut g) = s.borrow().glass.try_borrow_mut() {
+                g.refresh_async(hwnd, WALLPAPER_READY);
+            }
         }
         popout::register_board(hwnd, root.to_path_buf());
         if !smoke && !crate::multi_monitor::is_duplicate(hwnd) {
@@ -389,107 +613,239 @@ impl Host {
             s.borrow().board.notes.len(),
             std::process::id()
         );
-        Ok(Self { state: s })
+        Ok(Self { hwnd, state: s })
     }
     pub unsafe fn show(&mut self) {
-        let mut s = self.state.borrow_mut();
-        if s.shadow.is_none() {
-            s.shadow = WindowShadow::new(s.hwnd);
+        let hwnd = self.hwnd;
+        let is_dup = crate::multi_monitor::is_duplicate(hwnd);
+        {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if s.shadow.is_none() {
+                s.shadow = WindowShadow::new(hwnd);
+            }
+            if !is_dup {
+                s.board.open = true;
+            }
         }
-        let is_dup = crate::multi_monitor::is_duplicate(s.hwnd);
-        if !is_dup {
-            s.board.open = true;
-        }
+        let on_desktop = crate::desktop_layer::contains(hwnd);
         ShowWindow(
-            s.hwnd,
-            if crate::desktop_layer::contains(s.hwnd) {
+            hwnd,
+            if on_desktop {
                 SW_SHOWNOACTIVATE
             } else {
                 SW_SHOW
             },
         );
-        s.apply_floating();
-        if !crate::desktop_layer::contains(s.hwnd) {
-            SetForegroundWindow(s.hwnd);
+        let app_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0;
+        crate::window::apply_window_mode(hwnd, false, app_window);
+        if let Ok(s) = self.state.try_borrow() {
+            if let Some(e) = &s.editor {
+                e.floating(false);
+            }
         }
-        s.paint();
+        if !crate::desktop_layer::contains(hwnd) {
+            SetForegroundWindow(hwnd);
+        }
+        State::paint_and_pace(&self.state);
         if !is_dup {
-            s.schedule_bounds_only();
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                s.schedule_bounds_only();
+            }
         }
     }
     /// Entry points for the shared widget manager; preserve notes and bounds.
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn is_visible(&self) -> bool {
-        IsWindowVisible(self.hwnd()) != 0
+        IsWindowVisible(self.hwnd) != 0
     }
     pub unsafe fn show_settings(&mut self) {
-        self.state.borrow_mut().open_settings();
+        let (hwnd, glass, color, light, rows, mut existing) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            let rows = settings::rows(&s.board);
+            let existing = s.settings.take();
+            if let Some(host) = &existing {
+                s.active_settings_hwnd = host.hwnd();
+            }
+            (s.hwnd, s.source_glass(), color, light, rows, existing)
+        };
+        if existing.is_none() {
+            match crate::settings_ui::Host::create(
+                hwnd,
+                "Notes settings",
+                "Changes here apply only to Sticky Notes.",
+                glass,
+                rows.clone(),
+                settings::MESSAGE,
+            ) {
+                Ok(host) => {
+                    if let Ok(mut s) = self.state.try_borrow_mut() {
+                        s.active_settings_hwnd = host.hwnd();
+                    }
+                    existing = Some(host);
+                }
+                Err(e) => {
+                    if let Ok(mut s) = self.state.try_borrow_mut() {
+                        s.status = e;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(host) = &mut existing {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+            host.show();
+        }
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.active_settings_hwnd = null_mut();
+            if s.settings.is_none() {
+                s.settings = existing;
+            }
+        }
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().hide();
+        State::hide_cell(&self.state);
     }
     pub unsafe fn refresh(&mut self) {
-        let mut s = self.state.borrow_mut();
-        if let Some(glass) = &s.local_glass {
-            glass.borrow_mut().sync_from(&s.glass.borrow());
+        let hwnd = self.hwnd;
+        let mut settings = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(glass) = &s.local_glass {
+                if let (Ok(mut lg), Ok(g)) = (glass.try_borrow_mut(), s.glass.try_borrow()) {
+                    lg.sync_from(&g);
+                }
+            }
+            s.background_key.clear();
+            s.header_base_key.clear();
+            s.bg_ink = None;
+            s.ink = None;
+            s.overlay = None;
+            s.card_cache.clear();
+            s.text_cache.clear();
+            s.settings.take()
+        };
+        if IsWindowVisible(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
         }
-        s.background_key.clear();
-        s.header_base_key.clear();
-        s.bg_ink = None;
-        s.overlay = None;
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
-        }
-        if s.settings.is_some() {
-            let color = s.surface_color();
+        if let Some(host) = &mut settings {
+            let color = self
+                .state
+                .try_borrow()
+                .map(|s| s.surface_color_safe())
+                .unwrap_or(0x24201e);
             let light = crate::accent::light(color);
-            if let Some(host) = &mut s.settings {
-                host.set_surface(color, light);
+            host.set_surface(color, light);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings.is_none() {
+                    s.settings = settings;
+                }
             }
         }
     }
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
-        let mut s = self.state.borrow_mut();
-        if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
-            s.board.opacity = opacity.clamp(0., 100.);
+        let hwnd = self.hwnd;
+        let (rows, mut settings, has_editor) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
+                s.board.opacity = opacity.clamp(0., 100.);
+            }
+            if let Some(floating) = floating {
+                s.board.floating = floating;
+            }
+            let rows = settings::rows(&s.board);
+            s.schedule();
+            (rows, s.settings.take(), s.editor.is_some())
+        };
+        if floating.is_some() {
+            let app_window = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_APPWINDOW != 0;
+            crate::window::apply_window_mode(hwnd, false, app_window);
+            if has_editor {
+                if let Ok(s) = self.state.try_borrow() {
+                    if let Some(e) = &s.editor {
+                        e.floating(false);
+                    }
+                }
+            }
         }
-        if let Some(floating) = floating {
-            s.board.floating = floating;
-            s.apply_floating();
+        if let Some(host) = &mut settings {
+            host.set_rows(rows);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings.is_none() {
+                    s.settings = settings;
+                }
+            }
         }
-        let rows = settings::rows(&s.board);
-        if let Some(settings) = &mut s.settings {
-            settings.set_rows(rows);
-        }
-        s.schedule();
-        InvalidateRect(s.hwnd, null(), 0);
+        InvalidateRect(hwnd, null(), 0);
     }
 }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
-            let (hwnd, root, smoke) = {
-                let mut s = self.state.borrow_mut();
-                if let Some(e) = s.editor.take() {
+            let hwnd = self.hwnd;
+            let taken = if let Ok(mut s) = self.state.try_borrow_mut() {
+                let editor = s.editor.take();
+                s.consume();
+                s.flush();
+                let settings = s.settings.take();
+                let shadow = s.shadow.take();
+                let rich_raster = s.rich_raster.take();
+                s.text_cache.clear();
+                Some((editor, settings, shadow, rich_raster, s.root.clone(), s.smoke))
+            } else {
+                None
+            };
+            if let Some((editor, settings, shadow, rich_raster, root, smoke)) = taken {
+                if let Some(e) = editor {
                     e.flush();
                     drop(e);
                 }
-                s.consume();
-                s.flush();
-                s.settings.take();
-                s.shadow.take();
-                s.rich_raster.take();
-                s.text_cache.clear();
-                (s.hwnd, s.root.clone(), s.smoke)
-            };
-            popout::unregister_board(hwnd, &root, smoke);
+                drop(settings);
+                drop(shadow);
+                drop(rich_raster);
+                popout::unregister_board(hwnd, &root, smoke);
+            }
             DestroyWindow(hwnd);
         }
     }
 }
 impl State {
+    pub(super) unsafe fn live_state(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+    ) -> Option<std::cell::RefMut<'static, State>> {
+        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            return None;
+        }
+        (*ptr).try_borrow_mut().ok()
+    }
+    pub(super) fn surface_color_safe(&self) -> u32 {
+        let accent = self
+            .glass
+            .try_borrow()
+            .map(|g| g.wallpaper_accent_for(self.hwnd))
+            .unwrap_or(0x24201e);
+        if self.board.palette != crate::accent::THEME {
+            return crate::surface::color(&self.board.palette, accent);
+        }
+        match self.board.design.as_str() {
+            "notebook" => rgb(235, 226, 207),
+            "index" => rgb(15, 41, 42),
+            "honey" => rgb(255, 195, 59),
+            _ => accent,
+        }
+    }
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64() * 1000.
     }
@@ -558,6 +914,117 @@ impl State {
             }
         }
     }
+    unsafe fn reload_from_shared_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let work = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let Ok(mut loaded) = model::Board::load(&s.root) else {
+                return;
+            };
+            loaded.position = s.board.position;
+            loaded.size = s.board.size;
+            loaded.open = s.board.open;
+            let focus = GetFocus();
+            if s.editor.as_ref().is_some_and(|e| focus != e.input_hwnd())
+                && s.board.notes != loaded.notes
+            {
+                s.finish_editor();
+            }
+            if let Some(pid) = &s.palette_note {
+                if !loaded.notes.iter().any(|n| &n.id == pid) {
+                    s.palette_note = None;
+                }
+            }
+            if let Some((nid, idx)) = &s.selected_image {
+                let valid = loaded
+                    .notes
+                    .iter()
+                    .find(|n| &n.id == nid)
+                    .is_some_and(|n| *idx < n.images.len());
+                if !valid {
+                    s.selected_image = None;
+                }
+            }
+            if let Some(drag) = &s.image_drag {
+                let valid = loaded
+                    .notes
+                    .iter()
+                    .find(|n| n.id == drag.note_id)
+                    .is_some_and(|n| drag.index < n.images.len());
+                if !valid {
+                    s.image_drag = None;
+                }
+            }
+            let blur_changed =
+                loaded.blur != s.board.blur || loaded.frosted != s.board.frosted;
+            let floating_changed = loaded.floating != s.board.floating;
+            let removed_ids: Vec<String> = s
+                .board
+                .notes
+                .iter()
+                .filter(|old| !loaded.notes.iter().any(|n| n.id == old.id))
+                .map(|old| old.id.clone())
+                .collect();
+            let sync_notes = loaded.notes.clone();
+            let s = &mut *s;
+            s.board = loaded;
+            s.image_cache.retain(|name, _| {
+                s.board
+                    .notes
+                    .iter()
+                    .any(|n| n.images.iter().any(|img| img == name))
+            });
+            s.card_cache.clear();
+            s.text_cache.clear();
+            s.layout_cache = None;
+            s.background_key.clear();
+            s.header_base_key.clear();
+            s.bg_ink = None;
+            s.overlay = None;
+            s.background = None;
+            s.header_base = None;
+            s.list_base = None;
+            s.rich_raster = None;
+            if blur_changed {
+                s.update_local_blur();
+            }
+            if floating_changed {
+                s.apply_floating();
+            }
+            let settings_host = s.settings.take();
+            let settings_info = settings_host.map(|host| {
+                let color = s.surface_color_safe();
+                let light = crate::accent::light(color);
+                let rows = settings::rows(&s.board);
+                s.active_settings_hwnd = host.hwnd();
+                (host, color, light, rows)
+            });
+            (removed_ids, sync_notes, settings_info)
+        };
+        let (removed_ids, sync_notes, settings_info) = work;
+        for id in removed_ids {
+            popout::close(&id);
+        }
+        for note in &sync_notes {
+            popout::sync_note(note);
+        }
+        if let Some((mut host, color, light, rows)) = settings_info {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+            if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                s.active_settings_hwnd = null_mut();
+                if s.settings.is_none() {
+                    s.settings = Some(host);
+                } else {
+                    drop(s);
+                    drop(host);
+                }
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    #[cfg(test)]
     unsafe fn reload_from_shared(&mut self) {
         let Ok(mut loaded) = model::Board::load(&self.root) else {
             return;
@@ -648,7 +1115,11 @@ impl State {
         InvalidateRect(self.hwnd, null(), 0);
     }
     unsafe fn consume(&mut self) {
-        let events = std::mem::take(&mut *self.events.borrow_mut());
+        let events = self
+            .events
+            .try_borrow_mut()
+            .map(|mut e| std::mem::take(&mut *e))
+            .unwrap_or_default();
         for event in events {
             match event {
                 editor::Event::Note(note) => {
@@ -683,6 +1154,115 @@ impl State {
         }
         InvalidateRect(self.hwnd, null(), 0);
     }
+    unsafe fn process_popout_commands_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let is_dup = crate::multi_monitor::is_duplicate(hwnd);
+        let commands = popout::take_commands(hwnd);
+        if commands.is_empty() {
+            return;
+        }
+        let pending_opens = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let mut need_save = false;
+            let mut need_bounds = false;
+            let mut flush_now = false;
+            let mut pending_opens = Vec::new();
+            for cmd in commands {
+                match cmd {
+                    popout::Command::UpdateNote(mut updated) => {
+                        if s.editor
+                            .as_ref()
+                            .and_then(|e| e.note_id())
+                            .as_deref()
+                            == Some(updated.id.as_str())
+                        {
+                            if let Some(e) = s.editor.take() {
+                                drop(e);
+                            }
+                            s.edit_order = None;
+                        }
+                        if let Some(existing) =
+                            s.board.notes.iter_mut().find(|n| n.id == updated.id)
+                        {
+                            if updated.popout.is_none() {
+                                updated.popout = existing.popout.clone();
+                            }
+                            *existing = updated.clone();
+                            s.card_cache.remove(&updated.id);
+                            s.text_cache.remove(&updated.id);
+                            s.layout_cache = None;
+                            need_save = true;
+                        }
+                    }
+                    popout::Command::UpdateBounds { id, bounds } => {
+                        if let Some(existing) = s.board.notes.iter_mut().find(|n| n.id == id) {
+                            if !bounds.open {
+                                flush_now = true;
+                            }
+                            existing.popout = Some(bounds);
+                            s.card_cache.remove(&id);
+                            need_bounds = true;
+                        }
+                    }
+                    popout::Command::CreateNew { anchor_rect } => {
+                        if !is_dup {
+                            s.finish_editor();
+                            match s.board.create() {
+                                Ok(id) => {
+                                    s.query.clear();
+                                    s.scroll.snap(0.);
+                                    need_save = true;
+                                    if let Some(note) =
+                                        s.board.notes.iter().find(|n| n.id == id).cloned()
+                                    {
+                                        let inspect =
+                                            (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+                                                & WS_EX_APPWINDOW)
+                                                != 0;
+                                        pending_opens.push((
+                                            s.root.clone(),
+                                            note,
+                                            popout::Anchor::Cascade([
+                                                anchor_rect[0],
+                                                anchor_rect[1],
+                                            ]),
+                                            inspect,
+                                            s.smoke,
+                                        ));
+                                    }
+                                }
+                                Err(e) => s.status = e,
+                            }
+                        }
+                    }
+                    popout::Command::Closed(id) => {
+                        s.card_cache.remove(&id);
+                    }
+                }
+            }
+            if !is_dup {
+                if need_save {
+                    s.schedule();
+                } else if need_bounds {
+                    s.schedule_bounds_only();
+                }
+                if flush_now {
+                    s.flush();
+                }
+            }
+            pending_opens
+        };
+        for (root, note, anchor, inspect, smoke) in pending_opens {
+            if let Err(e) = popout::open(&root, note, Some(anchor), inspect, smoke) {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.status = e;
+                }
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    #[cfg(test)]
     unsafe fn process_popout_commands(&mut self) {
         let is_dup = crate::multi_monitor::is_duplicate(self.hwnd);
         let commands = popout::take_commands(self.hwnd);
@@ -1071,20 +1651,78 @@ impl State {
         }
     }
     unsafe fn bounds(&mut self) {
-        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi)
-            || crate::multi_monitor::is_primary_displaced("notes")
-        {
+        self.dpi = crate::geometry::window_dpi(self.hwnd).max(1.);
+        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi) {
             return;
         }
-        let mut r: RECT = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.board.position = Some([r.left, r.top]);
-        self.board.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.schedule_bounds_only();
+        if !crate::multi_monitor::is_primary_displaced("notes") {
+            let mut r: RECT = zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            self.board.position = Some([r.left, r.top]);
+            self.board.size = [
+                ((r.right - r.left) as f32 / self.dpi).round() as i32,
+                ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
+            ];
+            self.dirty = true;
+            self.flush();
+        }
         crate::multi_monitor::record_primary_bounds(self.hwnd, "notes", self.dpi);
+    }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let (hwnd, was_visible, smoke, editor, mut settings, shadow) = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            let hwnd = s.hwnd;
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            let editor = s.editor.take();
+            s.edit_order = None;
+            s.palette_note = None;
+            let settings = s.settings.take();
+            if !crate::multi_monitor::is_duplicate(hwnd) {
+                s.board.open = false;
+                s.schedule_bounds_only();
+                s.flush();
+            }
+            let offset = s.scroll.value(s.now());
+            s.scroll.snap(offset);
+            let shadow = s.shadow.take();
+            s.frame.take();
+            s.background.take();
+            s.header_base.take();
+            s.list_base.take();
+            s.overlay.take();
+            s.typography.clear();
+            s.button_lenses.clear();
+            s.card_cache.clear();
+            s.rich_raster.take();
+            s.text_cache.clear();
+            s.background_key.clear();
+            s.header_base_key.clear();
+            s.bg_ink = None;
+            (hwnd, was_visible, s.smoke, editor, settings, shadow)
+        };
+        if let Some(e) = editor {
+            e.flush();
+            drop(e);
+        }
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            s.consume();
+        }
+        if let Some(host) = &mut settings {
+            host.hide();
+        }
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            if s.settings.is_none() {
+                s.settings = settings;
+            }
+        }
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, ANIMATE);
+        drop(shadow);
+        if was_visible && !smoke {
+            crate::multi_monitor::request_hide_widget("notes");
+        }
     }
     unsafe fn hide(&mut self) {
         let was_visible = IsWindowVisible(self.hwnd) != 0;
@@ -1144,7 +1782,17 @@ impl State {
         typography::Metrics::for_board(&self.board.design, w, h)
     }
     unsafe fn search_rect(&self) -> [f32; 4] {
-        self.chrome().search()
+        let mut r = self.chrome().search();
+        let chrome = self.chrome();
+        if !chrome.tiny() && !chrome.search_icon() && !(chrome.w < 320. && chrome.search_open) {
+            let header_alpha = if self.smoke {
+                1.
+            } else {
+                crate::widget_header::visual(self.hwnd).alpha.clamp(0., 1.)
+            };
+            r[2] = (chrome.w - 18.) - header_alpha * (96. - 18.);
+        }
+        r
     }
     unsafe fn add_rect(&self) -> [f32; 4] {
         self.chrome().add()
@@ -1284,8 +1932,210 @@ impl State {
     fn card_hover(&self, id: &str, now: f64) -> f32 {
         self.card_hovers.get(id).map_or(0., |t| t.sample(now))
     }
+    fn card_offset(&self, id: &str, now: f64) -> [f32; 2] {
+        self.card_offsets
+            .get(id)
+            .map_or([0., 0.], |[tx, ty]| [tx.sample(now), ty.sample(now)])
+    }
+    fn card_scale(&self, id: &str, now: f64) -> f32 {
+        self.card_scales.get(id).map_or(1., |t| t.sample(now))
+    }
     fn animating(&self, now: f64) -> bool {
-        self.scroll.moving(now) || self.card_hovers.values().any(|t| t.moving(now))
+        self.scroll.moving(now)
+            || self.card_hovers.values().any(|t| t.moving(now))
+            || self
+                .card_offsets
+                .values()
+                .any(|[tx, ty]| tx.moving(now) || ty.moving(now))
+            || self.card_scales.values().any(|t| t.moving(now))
+            || !self.deleting_notes.is_empty()
+            || self.drag_lift.moving(now)
+            || self
+                .confirm_delete
+                .as_ref()
+                .is_some_and(|d| d.open_alpha.moving(now) || d.open_scale.moving(now))
+            || self
+                .note_drag
+                .as_ref()
+                .is_some_and(|d| d.active && d.auto_scroll.abs() > 0.01)
+    }
+    unsafe fn step_deleting_notes(&mut self) {
+        if self.deleting_notes.is_empty() {
+            return;
+        }
+        let now = self.now();
+        let mut start_slide = false;
+        for d in &mut self.deleting_notes {
+            if !d.slide_started && d.progress.sample(now) >= 0.42 {
+                d.slide_started = true;
+                start_slide = true;
+            }
+        }
+        if start_slide {
+            for [tx, ty] in self.card_offsets.values_mut() {
+                let cx = tx.sample(now);
+                let cy = ty.sample(now);
+                if cx.abs() > 0.25 {
+                    tx.target(cx, now, 0., [0., 0., 1., 1.]);
+                    tx.target(0., now, 300., [0.22, 1., 0.36, 1.]);
+                }
+                if cy.abs() > 0.25 {
+                    ty.target(cy, now, 0., [0., 0., 1., 1.]);
+                    ty.target(0., now, 300., [0.22, 1., 0.36, 1.]);
+                }
+            }
+        }
+        self.deleting_notes.retain(|d| d.progress.moving(now));
+        self.card_scales.retain(|_, t| t.moving(now));
+        self.card_offsets
+            .retain(|_, [tx, ty]| tx.moving(now) || ty.moving(now));
+    }
+    unsafe fn animate_displaced_cards(
+        &mut self,
+        prev_rects: &std::collections::HashMap<String, [f32; 2]>,
+        skip_id: Option<&str>,
+        hold_only: bool,
+        ms: f64,
+    ) {
+        let now = self.now();
+        let new_layout = self.layout();
+        for (id, nr) in &new_layout {
+            if skip_id == Some(id.as_str()) {
+                continue;
+            }
+            if let Some(pr) = prev_rects.get(id) {
+                let dx = pr[0] - nr[0];
+                let dy = pr[1] - nr[1];
+                if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                    let mut tx = crate::motion::Tween::default();
+                    tx.target(dx, now, 0., [0., 0., 1., 1.]);
+                    if !hold_only {
+                        tx.target(0., now, ms, [0.22, 1., 0.36, 1.]);
+                    }
+                    let mut ty = crate::motion::Tween::default();
+                    ty.target(dy, now, 0., [0., 0., 1., 1.]);
+                    if !hold_only {
+                        ty.target(0., now, ms, [0.22, 1., 0.36, 1.]);
+                    }
+                    self.card_offsets.insert(id.clone(), [tx, ty]);
+                }
+            }
+        }
+    }
+    unsafe fn arm_animation(&mut self) {
+        if self.animating(self.now()) {
+            if self.scroll_clock.is_none() {
+                self.scroll_clock = Some(crate::motion::FrameClock::start());
+            }
+            SetTimer(self.hwnd, ANIMATE, crate::motion::frame_interval_ms(), None);
+            if !self.frame_queued {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+    unsafe fn step_note_drag(&mut self, p: [f32; 2]) {
+        let Some((drag_id, drag_pinned, grab_offset, card_size)) = self.note_drag.as_mut().map(|d| {
+            d.current = p;
+            (d.note_id.clone(), d.pinned, d.grab_offset, d.card_size)
+        }) else {
+            return;
+        };
+        let vp = self.viewport();
+        let now = self.now();
+        let scroll_val = self.scroll.value(now);
+        let auto_scroll = if p[1] < vp[0] + 28. && scroll_val > 0.5 {
+            -((vp[0] + 28. - p[1]) / 28.).clamp(0.15, 1.) * 6.5
+        } else if p[1] > vp[1] - 28. && scroll_val < self.scroll.max - 0.5 {
+            ((p[1] - (vp[1] - 28.)) / 28.).clamp(0.15, 1.) * 6.5
+        } else {
+            0.
+        };
+        if let Some(d) = &mut self.note_drag {
+            d.auto_scroll = auto_scroll;
+        }
+        let cx = p[0] - grab_offset[0] + card_size[0] * 0.5;
+        let cy = p[1] - grab_offset[1] + card_size[1] * 0.5;
+        let cur_layout = self.layout();
+        let Some(cur_pos) = cur_layout.iter().position(|(id, _)| *id == drag_id) else {
+            return;
+        };
+        let mut target_pos = None;
+        for (idx, (id, r)) in cur_layout.iter().enumerate() {
+            if idx == cur_pos {
+                continue;
+            }
+            let same_group = self
+                .board
+                .notes
+                .iter()
+                .find(|n| n.id == *id)
+                .is_some_and(|n| n.pinned == drag_pinned);
+            if !same_group {
+                continue;
+            }
+            if cx >= r[0] && cx <= r[2] && cy >= r[1] && cy <= r[3] {
+                target_pos = Some(idx);
+                break;
+            }
+        }
+        if target_pos.is_none() {
+            let mut best: Option<(usize, f32)> = None;
+            for (idx, (id, r)) in cur_layout.iter().enumerate() {
+                let same_group = self
+                    .board
+                    .notes
+                    .iter()
+                    .find(|n| n.id == *id)
+                    .is_some_and(|n| n.pinned == drag_pinned);
+                if !same_group {
+                    continue;
+                }
+                let mx = (r[0] + r[2]) * 0.5;
+                let my = (r[1] + r[3]) * 0.5;
+                let d2 = (cx - mx) * (cx - mx) + (cy - my) * (cy - my);
+                if best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((idx, d2));
+                }
+            }
+            if let Some((idx, _)) = best {
+                if idx != cur_pos {
+                    target_pos = Some(idx);
+                }
+            }
+        }
+        if let Some(target) = target_pos {
+            if target != cur_pos {
+                let mut prev_rects = std::collections::HashMap::with_capacity(cur_layout.len());
+                for (id, r) in &cur_layout {
+                    let off = self.card_offset(id, now);
+                    prev_rects.insert(id.clone(), [r[0] + off[0], r[1] + off[1]]);
+                }
+                if self.board.reorder_note(&drag_id, target) {
+                    let new_layout = self.layout();
+                    for (id, nr) in &new_layout {
+                        if *id == drag_id {
+                            continue;
+                        }
+                        if let Some(pr) = prev_rects.get(id) {
+                            let dx = pr[0] - nr[0];
+                            let dy = pr[1] - nr[1];
+                            if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                                let mut tx = crate::motion::Tween::default();
+                                tx.target(dx, now, 0., [0., 0., 1., 1.]);
+                                tx.target(0., now, 180., [0.22, 1., 0.36, 1.]);
+                                let mut ty = crate::motion::Tween::default();
+                                ty.target(dy, now, 0., [0., 0., 1., 1.]);
+                                ty.target(0., now, 180., [0.22, 1., 0.36, 1.]);
+                                self.card_offsets.insert(id.clone(), [tx, ty]);
+                            }
+                        }
+                    }
+                    self.dirty = true;
+                    self.dirty_since = Some(std::time::Instant::now());
+                }
+            }
+        }
+        self.arm_animation();
     }
     unsafe fn sync_hover(&mut self) {
         let now = self.now();
@@ -1486,7 +2336,33 @@ impl State {
         let viewport = self.viewport();
         Some((id, layout::palette(r, viewport)))
     }
+    unsafe fn confirm_dialog_rects(&self) -> Option<([f32; 4], [f32; 4], [f32; 4])> {
+        let _ = self.confirm_delete.as_ref()?;
+        let [w, h] = self.dimensions();
+        let dw = (w - 36.).clamp(136., 248.);
+        let dh = if h < 180. { 104. } else { 116. };
+        let dialog = [(w - dw) * 0.5, (h - dh) * 0.5, (w + dw) * 0.5, (h + dh) * 0.5];
+        let by1 = dialog[3] - 12.;
+        let by0 = by1 - 30.;
+        let mid = (dialog[0] + dialog[2]) * 0.5;
+        let cancel = [dialog[0] + 12., by0, mid - 4., by1];
+        let confirm = [mid + 4., by0, dialog[2] - 12., by1];
+        Some((dialog, cancel, confirm))
+    }
     unsafe fn hit(&mut self, p: [f32; 2]) -> Option<Action> {
+        if let Some((dialog, cancel, confirm)) = self.confirm_dialog_rects() {
+            let id = self.confirm_delete.as_ref().unwrap().note_id.clone();
+            if inside(p, cancel) {
+                return Some(Action::CancelDelete);
+            }
+            if inside(p, confirm) {
+                return Some(Action::ConfirmDelete(id));
+            }
+            if inside(p, dialog) {
+                return None;
+            }
+            return Some(Action::CancelDelete);
+        }
         if let Some((id, r)) = self.palette_rect() {
             if inside(p, r) {
                 return layout::palette_hit(r, p).map(|index| Action::PickColor(id, index));
@@ -1552,6 +2428,113 @@ impl State {
         }
         None
     }
+    unsafe fn action_cell(hwnd: HWND, ptr: *const RefCell<State>, a: Action) {
+        match a {
+            Action::Settings => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    if let Some(e) = &s.editor {
+                        e.flush();
+                    }
+                    s.consume();
+                }
+                Self::open_settings_cell(hwnd, ptr);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            Action::Hide => {
+                Self::hide_cell(&*ptr);
+            }
+            Action::PopOut(id) => {
+                let open_req = {
+                    let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                        return;
+                    };
+                    s.finish_editor();
+                    s.board.notes.iter().find(|n| n.id == id).cloned().map(|note| {
+                        let mut wr: RECT = zeroed();
+                        GetWindowRect(hwnd, &mut wr);
+                        let inspect = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32
+                            & WS_EX_APPWINDOW)
+                            != 0;
+                        (
+                            s.root.clone(),
+                            note,
+                            popout::Anchor::Beside([wr.left, wr.top, wr.right, wr.bottom]),
+                            inspect,
+                            s.smoke,
+                        )
+                    })
+                };
+                if let Some((root, note, anchor, inspect, smoke)) = open_req {
+                    let res = popout::open(&root, note, Some(anchor), inspect, smoke);
+                    if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                        match res {
+                            Ok(_) => {
+                                s.card_cache.remove(&id);
+                            }
+                            Err(e) => s.status = e,
+                        }
+                    }
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+            Action::Delete(id) => {
+                let delete_now = {
+                    let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                        return;
+                    };
+                    s.finish_editor();
+                    let has_data = s
+                        .board
+                        .notes
+                        .iter()
+                        .find(|n| n.id == id)
+                        .is_some_and(|n| !n.plain().trim().is_empty() || !n.images.is_empty());
+                    if !cfg!(test) && !s.smoke && has_data {
+                        let now = s.now();
+                        let mut open_alpha = crate::motion::Tween::default();
+                        open_alpha.target(0., now, 0., [0., 0., 1., 1.]);
+                        open_alpha.target(1., now, 140., [0.22, 1., 0.36, 1.]);
+                        let mut open_scale = crate::motion::Tween::default();
+                        open_scale.target(0.94, now, 0., [0., 0., 1., 1.]);
+                        open_scale.target(1., now, 140., [0.22, 1., 0.36, 1.]);
+                        s.confirm_delete = Some(ConfirmDelete {
+                            note_id: id.clone(),
+                            open_alpha,
+                            open_scale,
+                        });
+                        s.hover = None;
+                        s.pressed = None;
+                        s.arm_animation();
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if delete_now {
+                    Self::delete_note_now_cell(hwnd, ptr, &id);
+                }
+                InvalidateRect(hwnd, null(), 0);
+            }
+            Action::ConfirmDelete(id) => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.confirm_delete = None;
+                }
+                Self::delete_note_now_cell(hwnd, ptr, &id);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            other => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.action(other);
+                }
+            }
+        }
+    }
+    unsafe fn delete_note_now_cell(hwnd: HWND, ptr: *const RefCell<State>, id: &str) {
+        let popout_images = popout::close_for_delete(hwnd, id);
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            s.delete_note_now_with_popout_images(id, popout_images);
+        }
+    }
     unsafe fn action(&mut self, a: Action) {
         if !matches!(&a, Action::Color(_) | Action::PickColor(..)) {
             self.palette_note = None;
@@ -1559,10 +2542,30 @@ impl State {
         match a.clone() {
             Action::New => {
                 self.finish_editor();
+                let now = self.now();
+                let prev_rects: std::collections::HashMap<String, [f32; 2]> = if !cfg!(test) && !self.smoke {
+                    self.layout()
+                        .into_iter()
+                        .map(|(id, r)| {
+                            let off = self.card_offset(&id, now);
+                            (id, [r[0] + off[0], r[1] + off[1]])
+                        })
+                        .collect()
+                } else {
+                    Default::default()
+                };
                 match self.board.create() {
                     Ok(id) => {
                         self.query.clear();
                         self.scroll.snap(0.);
+                        if !cfg!(test) && !self.smoke {
+                            let mut grow = crate::motion::Tween::default();
+                            grow.target(0.78, now, 0., [0., 0., 1., 1.]);
+                            grow.target(1., now, 220., [0.22, 1., 0.36, 1.]);
+                            self.card_scales.insert(id.clone(), grow);
+                            self.animate_displaced_cards(&prev_rects, Some(&id), false, 200.);
+                            self.arm_animation();
+                        }
                         self.schedule();
                         self.open_editor(Some(id));
                     }
@@ -1583,9 +2586,40 @@ impl State {
                             n.images
                                 .retain(|img| model::resolve_image_path(&self.root, img).is_some());
                         }
-                        self.board.notes.push(n);
+                        let now = self.now();
+                        let prev_rects: std::collections::HashMap<String, [f32; 2]> =
+                            if !cfg!(test) && !self.smoke {
+                                self.layout()
+                                    .into_iter()
+                                    .map(|(id, r)| {
+                                        let off = self.card_offset(&id, now);
+                                        (id, [r[0] + off[0], r[1] + off[1]])
+                                    })
+                                    .collect()
+                            } else {
+                                Default::default()
+                            };
+                        let restored_id = n.id.clone();
+                        if self.board.manual_order {
+                            self.board.notes.insert(0, n);
+                        } else {
+                            self.board.notes.push(n);
+                        }
                         self.layout_cache = None;
                         self.card_cache.clear();
+                        if !cfg!(test) && !self.smoke {
+                            let mut grow = crate::motion::Tween::default();
+                            grow.target(0.78, now, 0., [0., 0., 1., 1.]);
+                            grow.target(1., now, 220., [0.22, 1., 0.36, 1.]);
+                            self.card_scales.insert(restored_id.clone(), grow);
+                            self.animate_displaced_cards(
+                                &prev_rects,
+                                Some(&restored_id),
+                                false,
+                                200.,
+                            );
+                            self.arm_animation();
+                        }
                         self.schedule();
                         if !self.smoke {
                             self.flush();
@@ -1601,6 +2635,7 @@ impl State {
                     e.flush();
                 }
                 self.consume();
+                #[cfg(test)]
                 self.open_settings();
             }
             Action::Hide => self.hide(),
@@ -1676,61 +2711,198 @@ impl State {
             }
             Action::Delete(id) => {
                 self.finish_editor();
-                let popout_images = popout::close_for_delete(self.hwnd, &id);
-                if let Some(i) = self.board.notes.iter().position(|n| n.id == id) {
-                    let mut removed = self.board.notes.remove(i);
-                    if let Some(p) = &mut removed.popout {
-                        p.open = false;
-                    }
-                    if self
-                        .selected_image
-                        .as_ref()
-                        .is_some_and(|(nid, _)| nid == &id)
-                    {
-                        self.selected_image = None;
-                    }
-                    if self.image_drag.as_ref().is_some_and(|d| d.note_id == id) {
-                        self.image_drag = None;
-                    }
-                    self.card_cache.remove(&id);
-                    self.text_cache.remove(&id);
-                    self.card_hovers.remove(&id);
-                    self.layout_cache = None;
-
-                    let mut candidate_images = removed.images.clone();
-                    for img in popout_images {
-                        if !candidate_images.contains(&img) {
-                            candidate_images.push(img);
-                        }
-                    }
-
-                    self.undo = Some(removed);
-                    self.schedule();
-                    let flushed = self.flush();
-
-                    for name in &candidate_images {
-                        let still_used = self
-                            .board
-                            .notes
-                            .iter()
-                            .any(|n| n.images.iter().any(|img| img == name));
-                        if !still_used {
-                            self.image_cache.remove(name);
-                        }
-                    }
-
-                    if !self.smoke && flushed {
-                        model::delete_note_file(&self.root, &id);
-                        model::delete_unreferenced_note_images(
-                            &self.root,
-                            &candidate_images,
-                            &self.board.notes,
-                        );
-                    }
+                let has_data = self
+                    .board
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .is_some_and(|n| !n.plain().trim().is_empty() || !n.images.is_empty());
+                if !cfg!(test) && !self.smoke && has_data {
+                    let now = self.now();
+                    let mut open_alpha = crate::motion::Tween::default();
+                    open_alpha.target(0., now, 0., [0., 0., 1., 1.]);
+                    open_alpha.target(1., now, 140., [0.22, 1., 0.36, 1.]);
+                    let mut open_scale = crate::motion::Tween::default();
+                    open_scale.target(0.94, now, 0., [0., 0., 1., 1.]);
+                    open_scale.target(1., now, 140., [0.22, 1., 0.36, 1.]);
+                    self.confirm_delete = Some(ConfirmDelete {
+                        note_id: id,
+                        open_alpha,
+                        open_scale,
+                    });
+                    self.hover = None;
+                    self.pressed = None;
+                    self.arm_animation();
+                    InvalidateRect(self.hwnd, null(), 0);
+                    return;
                 }
+                self.delete_note_now(&id);
+            }
+            Action::ConfirmDelete(id) => {
+                self.confirm_delete = None;
+                self.delete_note_now(&id);
+            }
+            Action::CancelDelete => {
+                self.confirm_delete = None;
+                self.hover = None;
+                self.pressed = None;
             }
         }
         InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn delete_note_now(&mut self, id: &str) {
+        let popout_images = popout::close_for_delete(self.hwnd, id);
+        self.delete_note_now_with_popout_images(id, popout_images);
+    }
+    unsafe fn delete_note_now_with_popout_images(
+        &mut self,
+        id: &str,
+        popout_images: Vec<String>,
+    ) {
+        let now = self.now();
+        let animate_delete = !cfg!(test) && !self.smoke;
+        let mut prev_rects: std::collections::HashMap<String, [f32; 2]> = Default::default();
+        let mut deleted_rect: Option<[f32; 4]> = None;
+        if animate_delete {
+            for (nid, r) in self.layout() {
+                let off = self.card_offset(&nid, now);
+                let shifted = [r[0] + off[0], r[1] + off[1], r[2] + off[0], r[3] + off[1]];
+                if nid == id {
+                    deleted_rect = Some(shifted);
+                } else {
+                    prev_rects.insert(nid, [shifted[0], shifted[1]]);
+                }
+            }
+        }
+        if let Some(i) = self.board.notes.iter().position(|n| n.id == id) {
+            let mut removed = self.board.notes.remove(i);
+            if animate_delete {
+                if let Some(rect) = deleted_rect {
+                    let cw_px = ((rect[2] - rect[0]) * self.dpi).round().max(1.) as u32;
+                    let ch_px = ((rect[3] - rect[1]) * self.dpi).round().max(1.) as u32;
+                    let color = Self::color(&removed);
+                    let paper = self.board.design == "notebook";
+                    let index = self.board.design == "index";
+                    let honey = self.board.design == "honey";
+                    let tiny = self.chrome().tiny();
+                    let type_scale = self.type_scale();
+                    let (ink, muted) = self
+                        .bg_ink
+                        .unwrap_or_else(|| crate::contrast::inks(0.2, None));
+                    let card_size = [cw_px as f32 / self.dpi, ch_px as f32 / self.dpi];
+                    let text_w = (card_size[0] - type_scale.left - 16.).max(type_scale.body);
+                    let images_h =
+                        Self::cached_note_images_height(&removed, text_w, &self.image_cache);
+                    let rich_text = if !removed.body.trim().is_empty() {
+                        Self::cached_rich_text(
+                            self.hwnd,
+                            &mut self.rich_raster,
+                            &mut self.text_cache,
+                            &removed,
+                            card_size,
+                            images_h,
+                            self.dpi,
+                            &type_scale,
+                            ink,
+                        )
+                    } else {
+                        None
+                    };
+                    let dpi = self.dpi;
+                    let typography = &mut self.typography;
+                    let image_cache = &self.image_cache;
+                    if let Some(sprite) = Canvas::render_sprite(cw_px, ch_px, dpi, |c| {
+                        Self::draw_card_contents(
+                            c,
+                            &removed,
+                            [0., 0., card_size[0], card_size[1]],
+                            color,
+                            ink,
+                            muted,
+                            paper,
+                            index,
+                            honey,
+                            tiny,
+                            None,
+                            0.,
+                            false,
+                            false,
+                            false,
+                            false,
+                            &type_scale,
+                            typography,
+                            image_cache,
+                            dpi,
+                            true,
+                            rich_text,
+                        );
+                    }) {
+                        let progress = new_deleting_tween(now);
+                        self.deleting_notes.push(DeletingNote {
+                            sprite,
+                            rect,
+                            seed: crumple_seed(&removed.id),
+                            progress,
+                            slide_started: false,
+                        });
+                    }
+                }
+            }
+            if let Some(p) = &mut removed.popout {
+                p.open = false;
+            }
+            if self
+                .selected_image
+                .as_ref()
+                .is_some_and(|(nid, _)| nid == id)
+            {
+                self.selected_image = None;
+            }
+            if self.image_drag.as_ref().is_some_and(|d| d.note_id == id) {
+                self.image_drag = None;
+            }
+                    self.card_cache.remove(id);
+            self.text_cache.remove(id);
+            self.card_hovers.remove(id);
+            self.card_scales.remove(id);
+            self.layout_cache = None;
+
+            if animate_delete {
+                self.animate_displaced_cards(&prev_rects, None, true, 300.);
+                self.arm_animation();
+            }
+
+            let mut candidate_images = removed.images.clone();
+            for img in popout_images {
+                if !candidate_images.contains(&img) {
+                    candidate_images.push(img);
+                }
+            }
+
+            self.undo = Some(removed);
+            self.schedule();
+            let flushed = self.flush();
+
+            for name in &candidate_images {
+                let still_used = self
+                    .board
+                    .notes
+                    .iter()
+                    .any(|n| n.images.iter().any(|img| img == name));
+                if !still_used {
+                    self.image_cache.remove(name);
+                }
+            }
+
+            if !self.smoke && flushed {
+                model::delete_note_file(&self.root, id);
+                model::delete_unreferenced_note_images(
+                    &self.root,
+                    &candidate_images,
+                    &self.board.notes,
+                );
+            }
+        }
     }
     fn cached_note_images_height(
         note: &model::Note,
@@ -2007,7 +3179,30 @@ impl State {
             );
         }
     }
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+    unsafe fn paint_and_pace(cell: &RefCell<State>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+    unsafe fn paint_inner(&mut self) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let mut ps: PAINTSTRUCT = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -2036,7 +3231,7 @@ impl State {
             .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 30.))
         else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
         // Layout, editor placement and palette hit geometry share one scroll
         // position for this frame, even when rendering takes several ms.
@@ -2047,11 +3242,15 @@ impl State {
         let index = self.board.design == "index";
         let honey = self.board.design == "honey";
         let type_scale = self.type_scale();
-        let base = self.surface_color();
+        let base = self.surface_color_safe();
         let frosted = crate::glass::frosted_glass();
         let source_glass = self.source_glass();
+        let (glass_available, glass_revision) = source_glass
+            .try_borrow()
+            .map(|g| (g.available(), g.revision()))
+            .unwrap_or((false, 0));
         let key = format!(
-            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             if frosted { wr.left } else { 0 },
             if frosted { wr.top } else { 0 },
             r.right,
@@ -2062,9 +3261,10 @@ impl State {
             base,
             self.content_top(),
             frosted,
+            glass_available,
             self.board.tint,
             self.board.frost_strength,
-            source_glass.borrow().revision(),
+            glass_revision,
             crate::fusion::revision(self.hwnd),
             crate::motion::low_power() && crate::fusion::is_moving(self.hwnd)
         );
@@ -2131,10 +3331,16 @@ impl State {
             frame.copy_from(self.background.as_ref().unwrap().dc);
         } else {
             self.bg_ink = None;
-            let brush = CreateSolidBrush(base);
+            let solid = theme::solid_material(&self.board.design);
+            let fill_base = if !solid && frosted && !glass_available {
+                rgb(22, 27, 35)
+            } else {
+                base
+            };
+            let brush = CreateSolidBrush(fill_base);
             FillRect(frame.dc, &r, brush);
             DeleteObject(brush);
-            if theme::solid_material(&self.board.design) {
+            if solid {
                 theme::backdrop(
                     frame.dc,
                     [r.right, r.bottom],
@@ -2156,14 +3362,16 @@ impl State {
                 drop(c);
                 frame.bevel_for(self.hwnd);
             } else {
-                if frosted {
-                    source_glass.borrow().draw_blended(
-                        frame.dc,
-                        self.hwnd,
-                        r.right,
-                        r.bottom,
-                        (self.board.frost_strength * 2.55).round() as u8,
-                    );
+                if frosted && glass_available {
+                    if let Ok(g) = source_glass.try_borrow() {
+                        g.draw_blended(
+                            frame.dc,
+                            self.hwnd,
+                            r.right,
+                            r.bottom,
+                            (self.board.frost_strength * 2.55).round() as u8,
+                        );
+                    }
                 }
                 let tint = if frosted {
                     self.board.tint / 100.
@@ -2173,29 +3381,33 @@ impl State {
                 let fused = crate::fusion::fused(self.hwnd);
                 let pane = [0., 0., w, h];
                 let paint_r = if fused { 0. } else { 30. };
-                frame.paint_frosted_chrome_for(self.hwnd, frosted, |chrome_dc| {
-                    let c = Canvas::new(chrome_dc, self.dpi);
-                    if !crate::surface::managed(&self.board.palette) {
-                        c.round(
-                            pane,
-                            paint_r,
-                            base,
-                            (tint * 255.).round() as u8,
-                            false,
-                            false,
+                frame.paint_frosted_chrome_for(
+                    self.hwnd,
+                    frosted && glass_available,
+                    |chrome_dc| {
+                        let c = Canvas::new(chrome_dc, self.dpi);
+                        if !crate::surface::managed(&self.board.palette) {
+                            c.round(
+                                pane,
+                                paint_r,
+                                base,
+                                (tint * 255.).round() as u8,
+                                false,
+                                false,
+                            );
+                        }
+                        crate::surface::paint(&c, pane, &self.board.palette, tint);
+                        c.coating(pane, paint_r);
+                        c.draw_pane_overlay(
+                            [r.right as u32, r.bottom as u32],
+                            self.dpi,
+                            tint,
+                            paper,
+                            [0., 0., w, h],
                         );
-                    }
-                    crate::surface::paint(&c, pane, &self.board.palette, tint);
-                    c.coating(pane, paint_r);
-                    c.draw_pane_overlay(
-                        [r.right as u32, r.bottom as u32],
-                        self.dpi,
-                        tint,
-                        paper,
-                        [0., 0., w, h],
-                    );
-                    c.widget_corner_reflection_for(self.hwnd, [0., 0., w, h], paint_r, paper);
-                });
+                        c.widget_corner_reflection_for(self.hwnd, [0., 0., w, h], paint_r, paper);
+                    },
+                );
             }
             if let Some(b) = self
                 .background
@@ -2317,7 +3529,10 @@ impl State {
             }
             let search = self.search_rect();
             let search_radius = (search[3] - search[1]) * 0.5;
-            let search_accent = source_glass.borrow().raw_wallpaper_accent_for(self.hwnd);
+            let search_accent = source_glass
+                .try_borrow()
+                .map(|g| g.raw_wallpaper_accent_for(self.hwnd))
+                .unwrap_or(base);
             let search_light = paper || crate::contrast::luminance(ink) < 0.5;
             crate::widget_interaction::draw_search_glass(
                 frame.dc,
@@ -2520,6 +3735,11 @@ impl State {
         );
         let now = self.now();
         let scrolling = self.scroll.moving(now);
+        let dragging_id = self
+            .note_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|d| d.note_id.clone());
         let tiny = self.chrome().tiny();
         if self.card_cache.len() > 128 {
             self.card_cache
@@ -2531,16 +3751,54 @@ impl State {
         }
         let mut batch = Some(crate::render::Batch::new(frame.dc, self.dpi));
         {
+            let mut dragged_slot: Option<(usize, [f32; 4])> = None;
             for (pos, (id, rect)) in layout.iter().enumerate() {
-                if rect[3] < self.viewport()[0] || rect[1] > self.viewport()[1] {
+                if dragging_id.as_deref() == Some(id.as_str()) {
+                    dragged_slot = Some((pos, *rect));
+                    let card_r = if paper {
+                        14.
+                    } else if index {
+                        0.
+                    } else {
+                        18.
+                    };
+                    if rect[3] >= self.viewport()[0] && rect[1] <= self.viewport()[1] {
+                        batch.take();
+                        let c = Canvas::new(frame.dc, self.dpi);
+                        c.round(*rect, card_r, ink, 36, false, true);
+                    }
+                    continue;
+                }
+                let off = self.card_offset(id, now);
+                let scale = self.card_scale(id, now);
+                let base_rect = [
+                    rect[0] + off[0],
+                    rect[1] + off[1],
+                    rect[2] + off[0],
+                    rect[3] + off[1],
+                ];
+                let card_rect = if scale < 0.999 {
+                    let cx = (base_rect[0] + base_rect[2]) * 0.5;
+                    let cy = (base_rect[1] + base_rect[3]) * 0.5;
+                    let hw = (base_rect[2] - base_rect[0]) * 0.5 * scale;
+                    let hh = (base_rect[3] - base_rect[1]) * 0.5 * scale;
+                    [cx - hw, cy - hh, cx + hw, cy + hh]
+                } else {
+                    base_rect
+                };
+                if card_rect[3] < self.viewport()[0] || card_rect[1] > self.viewport()[1] {
                     continue;
                 }
                 let Some(note_idx) = self.board.notes.iter().position(|n| n.id == *id) else {
                     continue;
                 };
-                let hover_t = if scrolling { 0. } else { self.card_hover(id, now) };
+                let hover_t = if scrolling || dragging_id.is_some() {
+                    0.
+                } else {
+                    self.card_hover(id, now)
+                };
                 let note = &self.board.notes[note_idx];
-                let [x, y, right, bottom] = *rect;
+                let [x, y, right, bottom] = card_rect;
                 let color = Self::color(note);
                 let has_editor = self
                     .editor
@@ -2553,7 +3811,13 @@ impl State {
                 let delete_hover =
                     !scrolling && self.hover.as_ref() == Some(&Action::Delete(id.clone()));
                 let number = (index && !tiny).then_some(pos + 1);
-                if !has_editor && hover_t <= 0.001 && !popout_hover && !pin_hover && !delete_hover {
+                if !has_editor
+                    && hover_t <= 0.001
+                    && !popout_hover
+                    && !pin_hover
+                    && !delete_hover
+                    && scale >= 0.999
+                {
                     use std::hash::{Hash, Hasher};
                     let pad_px = if honey {
                         (3. * self.dpi).ceil() as u32
@@ -2661,14 +3925,14 @@ impl State {
                             } else {
                                 18.
                             };
-                            if scrolling {
-                                backing.restore_glass_card_fast(frame.dc, *rect, card_r);
+                            if scrolling || off[0].abs() > 0.01 || off[1].abs() > 0.01 {
+                                backing.restore_glass_card_fast(frame.dc, card_rect, card_r);
                             } else {
-                                backing.restore_glass_card(frame.dc, *rect, card_r);
+                                backing.restore_glass_card(frame.dc, card_rect, card_r);
                             }
                         }
                         let [sw, sh] = sprite.pixel_size();
-                        let ay = if scrolling {
+                        let ay = if scrolling || off[1].abs() > 0.01 {
                             y
                         } else {
                             (y * self.dpi).round() / self.dpi
@@ -2695,10 +3959,10 @@ impl State {
                     } else {
                         18.
                     };
-                    if scrolling {
-                        backing.restore_glass_card_fast(frame.dc, *rect, card_r);
+                    if scrolling || off[0].abs() > 0.01 || off[1].abs() > 0.01 {
+                        backing.restore_glass_card_fast(frame.dc, card_rect, card_r);
                     } else {
-                        backing.restore_glass_card(frame.dc, *rect, card_r);
+                        backing.restore_glass_card(frame.dc, card_rect, card_r);
                     }
                 }
                 let cw_px = ((right - x) * self.dpi).round().max(1.) as u32;
@@ -2725,7 +3989,7 @@ impl State {
                 Self::draw_card_contents(
                     &c,
                     note,
-                    *rect,
+                    card_rect,
                     color,
                     ink,
                     muted,
@@ -2753,6 +4017,156 @@ impl State {
                     .filter(|e| e.note_id().as_deref() == Some(id.as_str()))
                 {
                     e.draw(frame.dc, ink);
+                }
+            }
+            if !self.deleting_notes.is_empty() {
+                let vp = self.viewport();
+                let b = batch.get_or_insert_with(|| crate::render::Batch::new(frame.dc, self.dpi));
+                for d in &self.deleting_notes {
+                    let t = d.progress.sample(now).clamp(0., 1.);
+                    let crumple = crumple_mesh(d.rect, t, d.seed);
+                    if crumple.opacity <= 0.01 {
+                        continue;
+                    }
+                    let sr = crumple.shadow_rect;
+                    if crumple.shadow_alpha > 0 && sr[3] > vp[0] && sr[1] < vp[1] {
+                        if sr[1] >= vp[0] && sr[3] <= vp[1] {
+                            frame.fill_round(
+                                sr,
+                                crumple.shadow_radius,
+                                rgb(0, 0, 0),
+                                crumple.shadow_alpha,
+                            );
+                        } else {
+                            fill_round_clipped_y(
+                                &mut frame,
+                                sr,
+                                crumple.shadow_radius,
+                                rgb(0, 0, 0),
+                                crumple.shadow_alpha,
+                                vp,
+                            );
+                        }
+                    }
+                    if self.board.opacity < 100. {
+                        let scope = crate::render::AlphaTargetScope::new(frame.dc, self.dpi);
+                        if let Some(ab) = scope.batch() {
+                            ab.blit_crumpled_paper(
+                                &d.sprite,
+                                &crumple.vertices,
+                                CRUMPLE_COLS,
+                                CRUMPLE_ROWS,
+                                crumple.opacity,
+                                crumple.crease_strength,
+                            );
+                        }
+                    } else {
+                        b.blit_crumpled_paper(
+                            &d.sprite,
+                            &crumple.vertices,
+                            CRUMPLE_COLS,
+                            CRUMPLE_ROWS,
+                            crumple.opacity,
+                            crumple.crease_strength,
+                        );
+                    }
+                }
+            }
+            if let (Some(drag), Some((pos, slot_rect))) = (
+                self.note_drag.as_ref().filter(|d| d.active),
+                dragged_slot,
+            ) {
+                if let Some(note) = self.board.notes.iter().find(|n| n.id == drag.note_id) {
+                    let lift = self.drag_lift.sample(now);
+                    let drag_rect = [
+                        drag.current[0] - drag.grab_offset[0],
+                        drag.current[1] - drag.grab_offset[1],
+                        drag.current[0] - drag.grab_offset[0] + (slot_rect[2] - slot_rect[0]),
+                        drag.current[1] - drag.grab_offset[1] + (slot_rect[3] - slot_rect[1]),
+                    ];
+                    let card_r = if paper {
+                        14.
+                    } else if index {
+                        0.
+                    } else {
+                        18.
+                    };
+                    let color = Self::color(note);
+                    let popped_out = popout::is_open(&drag.note_id);
+                    let number = (index && !tiny).then_some(pos + 1);
+                    let cw_px = ((drag_rect[2] - drag_rect[0]) * self.dpi).round().max(1.) as u32;
+                    let ch_px = ((drag_rect[3] - drag_rect[1]) * self.dpi).round().max(1.) as u32;
+                    let card_size = [cw_px as f32 / self.dpi, ch_px as f32 / self.dpi];
+                    let text_w = (card_size[0] - type_scale.left - 16.).max(type_scale.body);
+                    let images_h =
+                        Self::cached_note_images_height(note, text_w, &self.image_cache);
+                    let rich_text = if !note.body.trim().is_empty() {
+                        Self::cached_rich_text(
+                            self.hwnd,
+                            &mut self.rich_raster,
+                            &mut self.text_cache,
+                            note,
+                            card_size,
+                            images_h,
+                            self.dpi,
+                            &type_scale,
+                            ink,
+                        )
+                    } else {
+                        None
+                    };
+                    batch.take();
+                    if self.board.opacity < 100. {
+                        backing.restore_glass_card_fast(frame.dc, drag_rect, card_r);
+                    }
+                    let c = Canvas::new(frame.dc, self.dpi);
+                    c.round(
+                        [
+                            drag_rect[0] - 1.5 * lift,
+                            drag_rect[1] + 4. * lift,
+                            drag_rect[2] + 1.5 * lift,
+                            drag_rect[3] + 8. * lift,
+                        ],
+                        card_r + 2.,
+                        rgb(0, 0, 0),
+                        (46. * lift).round() as u8,
+                        false,
+                        false,
+                    );
+                    Self::draw_card_contents(
+                        &c,
+                        note,
+                        drag_rect,
+                        color,
+                        ink,
+                        muted,
+                        paper,
+                        index,
+                        honey,
+                        tiny,
+                        number,
+                        lift,
+                        popped_out,
+                        false,
+                        false,
+                        false,
+                        &type_scale,
+                        &mut self.typography,
+                        &self.image_cache,
+                        self.dpi,
+                        true,
+                        rich_text,
+                    );
+                    if lift > 0.02 {
+                        c.round(
+                            drag_rect,
+                            card_r,
+                            ink,
+                            (90. * lift).round() as u8,
+                            false,
+                            true,
+                        );
+                    }
                 }
             }
             if let Some((sel_id, sel_idx)) = self.selected_image.clone() {
@@ -2873,6 +4287,81 @@ impl State {
                 frame.fill_round(bar, 2., ink, 120);
             }
         }
+        if let Some((raw, _, _)) = self.confirm_dialog_rects() {
+            let confirm = self.confirm_delete.as_ref().unwrap();
+            let now = self.now();
+            let open_a = confirm.open_alpha.sample(now).clamp(0., 1.);
+            if open_a > 0.001 {
+                let open_s = confirm.open_scale.sample(now);
+                let cx = (raw[0] + raw[2]) * 0.5;
+                let cy = (raw[1] + raw[3]) * 0.5;
+                let hw = (raw[2] - raw[0]) * 0.5 * open_s;
+                let hh = (raw[3] - raw[1]) * 0.5 * open_s;
+                let r = [cx - hw, cy - hh, cx + hw, cy + hh];
+                let c = Canvas::new(frame.dc, self.dpi);
+                c.soft_shadow(r, 18., 84. * open_a, 14., 6.);
+                c.soft_shadow(r, 18., 44. * open_a, 24., 8.);
+                c.round(
+                    r,
+                    18.,
+                    rgb(30, 32, 36),
+                    (255. * open_a).round() as u8,
+                    false,
+                    false,
+                );
+                c.round(r, 18., 0xffffff, (22. * open_a).round() as u8, true, false);
+                let text = rgb(241, 242, 248);
+                let muted = rgb(172, 188, 199);
+                c.text(
+                    "Delete note?",
+                    [r[0] + 16., r[1] + 14., r[2] - 16., r[1] + 34.],
+                    12.,
+                    true,
+                    text,
+                    0,
+                );
+                c.text(
+                    "This note has content.",
+                    [r[0] + 16., r[1] + 36., r[2] - 16., r[1] + 54.],
+                    10.5,
+                    false,
+                    muted,
+                    0,
+                );
+                let by1 = r[3] - 12.;
+                let by0 = by1 - 30.;
+                let mid = (r[0] + r[2]) * 0.5;
+                let cancel_r = [r[0] + 12., by0, mid - 4., by1];
+                let del_r = [mid + 4., by0, r[2] - 12., by1];
+                let cancel_hover = self.hover.as_ref() == Some(&Action::CancelDelete);
+                let cancel_down =
+                    cancel_hover && self.pressed.as_ref() == Some(&Action::CancelDelete);
+                let cancel_alpha = if cancel_down {
+                    28
+                } else if cancel_hover {
+                    18
+                } else {
+                    0
+                };
+                if cancel_alpha > 0 {
+                    c.round(cancel_r, 9., text, cancel_alpha, false, false);
+                }
+                c.text("Cancel", cancel_r, 11.5, true, text, 1);
+
+                let del_hover = matches!(self.hover.as_ref(), Some(Action::ConfirmDelete(_)));
+                let del_down = del_hover
+                    && matches!(self.pressed.as_ref(), Some(Action::ConfirmDelete(_)));
+                let del_alpha = if del_down {
+                    64
+                } else if del_hover {
+                    42
+                } else {
+                    22
+                };
+                c.round(del_r, 9., rgb(239, 68, 68), del_alpha, false, false);
+                c.text("Delete", del_r, 11.5, true, rgb(248, 113, 113), 1);
+            }
+        }
         self.paint_scroll = None;
         frame.present_with_alpha(self.hwnd, true);
         self.frame = Some(frame);
@@ -2884,14 +4373,7 @@ impl State {
         } else if let Some(shadow) = &mut self.shadow {
             shadow.sync_with_radius(self.hwnd, self.dpi, (self.board.opacity * 2.55) as u8, 30.);
         }
-        if IsWindowVisible(self.hwnd) != 0 && self.animating(self.now()) {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
-        }
+        (IsWindowVisible(self.hwnd) != 0 && self.animating(self.now())).then_some(frame_started)
     }
 }
 fn draw_secondary_pill(
@@ -2933,6 +4415,54 @@ unsafe fn open_folder_in_shell(folder: &Path) -> Result<(), String> {
 fn inside(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[0] < r[2] && p[1] >= r[1] && p[1] < r[3]
 }
+unsafe fn fill_round_clipped_y(
+    frame: &mut Buffer,
+    r: [f32; 4],
+    radius: f32,
+    color: u32,
+    alpha: u8,
+    vp: [f32; 2],
+) {
+    if alpha == 0 || r[3] <= vp[0] || r[1] >= vp[1] {
+        return;
+    }
+    GdiFlush();
+    let dpi = frame.dpi;
+    let [l, t, right, b] = r.map(|v| v * dpi);
+    let rad = radius * dpi;
+    let vp_top = (vp[0] * dpi).ceil() as i32;
+    let vp_bot = (vp[1] * dpi).floor() as i32;
+    let x0 = (l.floor() as i32 - 1).max(0);
+    let y0 = (t.floor() as i32 - 1).max(vp_top).max(0);
+    let x1 = (right.ceil() as i32 + 1).min(frame.width);
+    let y1 = (b.ceil() as i32 + 1).min(vp_bot).min(frame.height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let cr = (color & 0xff) as u32;
+    let cg = ((color >> 8) & 0xff) as u32;
+    let cb = ((color >> 16) & 0xff) as u32;
+    let fw = frame.width;
+    let pixels = frame.pixels_mut();
+    let w = right - l;
+    let h = b - t;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - t;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - l;
+            let cov = (0.5 - crate::compositor::distance(px, py, w, h, rad, 0.)).clamp(0., 1.);
+            let a = (alpha as f32 * cov).round() as u32;
+            if a == 0 {
+                continue;
+            }
+            let i = ((y * fw + x) * 4) as usize;
+            let inv = 255 - a;
+            pixels[i] = ((cb * a + pixels[i] as u32 * inv + 127) / 255).min(255) as u8;
+            pixels[i + 1] = ((cg * a + pixels[i + 1] as u32 * inv + 127) / 255).min(255) as u8;
+            pixels[i + 2] = ((cr * a + pixels[i + 2] as u32 * inv + 127) / 255).min(255) as u8;
+        }
+    }
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // These responses must also hold during synchronous callbacks from
     // UpdateLayeredWindow/SetWindowPos while paint owns the state borrow.
@@ -2963,7 +4493,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     };
     match msg {
         WM_PAINT => {
-            s.paint();
+            let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+            drop(s);
+            if let Some((frame_started, mut frame_queued)) = pace {
+                crate::motion::pace_vsync(
+                    hwnd,
+                    frame_started,
+                    &mut frame_queued,
+                    crate::motion::VSYNC_FRAME,
+                );
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+            }
             0
         }
         WM_NCHITTEST => {
@@ -3069,6 +4611,24 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 return 0;
             }
             let hit = s.hit(p);
+            s.note_drag = None;
+            if let Some(Action::Card(ref id)) = hit {
+                if s.query.is_empty() {
+                    if let Some(card_rect) = s.layout().into_iter().find(|(cid, _)| cid == id).map(|(_, r)| r) {
+                        let pinned = s.board.notes.iter().find(|n| n.id == *id).is_some_and(|n| n.pinned);
+                        s.note_drag = Some(NoteDrag {
+                            note_id: id.clone(),
+                            pinned,
+                            start: p,
+                            current: p,
+                            grab_offset: [p[0] - card_rect[0], p[1] - card_rect[1]],
+                            card_size: [card_rect[2] - card_rect[0], card_rect[3] - card_rect[1]],
+                            active: false,
+                            auto_scroll: 0.,
+                        });
+                    }
+                }
+            }
             s.pressed = hit.clone();
             if hit != s.hover {
                 s.hover = hit;
@@ -3079,17 +4639,73 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_LBUTTONUP => {
-            ReleaseCapture();
             let dpi = s.dpi;
             let p = point(l).map(|v| v / dpi);
-            if let Some(drag) = s.image_drag.take() {
+            let image_drag = s.image_drag.take();
+            let note_drag = if image_drag.is_none() {
+                s.note_drag.take()
+            } else {
+                None
+            };
+            let scrollbar_drag =
+                if image_drag.is_none() && !note_drag.as_ref().is_some_and(|d| d.active) {
+                    s.scrollbar_drag.take()
+                } else {
+                    None
+                };
+            let a = if image_drag.is_none()
+                && !note_drag.as_ref().is_some_and(|d| d.active)
+                && scrollbar_drag.is_none()
+            {
+                s.pressed.take()
+            } else {
+                None
+            };
+            let hit = s.hit(p);
+            drop(s);
+            ReleaseCapture();
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return 0;
+            };
+            if let Some(drag) = image_drag {
                 if drag.active {
                     s.move_image(&drag.note_id, drag.index, p);
                 }
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
-            if s.scrollbar_drag.take().is_some() {
+            if let Some(drag) = note_drag {
+                if drag.active {
+                    s.pressed = None;
+                    let now = s.now();
+                    s.drag_lift.target(0., now, 160., [0.22, 1., 0.36, 1.]);
+                    if let Some(target_rect) = s
+                        .layout()
+                        .into_iter()
+                        .find(|(id, _)| *id == drag.note_id)
+                        .map(|(_, r)| r)
+                    {
+                        let cur_x = drag.current[0] - drag.grab_offset[0];
+                        let cur_y = drag.current[1] - drag.grab_offset[1];
+                        let dx = cur_x - target_rect[0];
+                        let dy = cur_y - target_rect[1];
+                        if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                            let mut tx = crate::motion::Tween::default();
+                            tx.target(dx, now, 0., [0., 0., 1., 1.]);
+                            tx.target(0., now, 180., [0.22, 1., 0.36, 1.]);
+                            let mut ty = crate::motion::Tween::default();
+                            ty.target(dy, now, 0., [0., 0., 1., 1.]);
+                            ty.target(0., now, 180., [0.22, 1., 0.36, 1.]);
+                            s.card_offsets.insert(drag.note_id.clone(), [tx, ty]);
+                        }
+                    }
+                    s.flush();
+                    s.arm_animation();
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+            }
+            if scrollbar_drag.is_some() {
                 s.pressed = None;
                 if !s.cursor_in_widget() {
                     s.handle_mouse_leave(false);
@@ -3098,10 +4714,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 0;
             }
-            let a = s.pressed.take();
-            let hit = s.hit(p);
             if a.is_some() && a == hit {
-                s.action(a.unwrap());
+                drop(s);
+                State::action_cell(hwnd, ptr, a.unwrap());
             } else if a.is_some() {
                 if hit != s.hover {
                     s.hover = hit;
@@ -3119,15 +4734,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             s.pressed = None;
             s.scrollbar_drag = None;
             s.image_drag = None;
+            s.note_drag = None;
             if s.moving || s.resizing {
                 let st = &mut *s;
                 crate::widget_interaction::exit_size_move(hwnd, &mut st.moving, &mut st.resizing);
                 st.background_key.clear();
             }
             if msg == WM_CANCELMODE {
+                drop(s);
                 ReleaseCapture();
                 InvalidateRect(hwnd, null(), 0);
-                drop(s);
                 return DefWindowProcW(hwnd, msg, w, l);
             }
             InvalidateRect(hwnd, null(), 0);
@@ -3137,9 +4753,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let dpi = s.dpi;
             let p = point(l).map(|v| v / dpi);
             if let Some(id) = s.hit_card_header_strip(p) {
-                s.action(Action::PopOut(id));
+                drop(s);
+                State::action_cell(hwnd, ptr, Action::PopOut(id));
             } else if s.hit(p).is_none() {
-                s.action(Action::New);
+                drop(s);
+                State::action_cell(hwnd, ptr, Action::New);
             }
             0
         }
@@ -3150,6 +4768,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if (p[0] - drag.start[0]).hypot(p[1] - drag.start[1]) > 4. {
                     drag.active = true;
                 }
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            let start_note_drag = s.note_drag.as_mut().map(|drag| {
+                drag.current = p;
+                let moved = (p[0] - drag.start[0]).hypot(p[1] - drag.start[1]) > 5.;
+                let newly_activated = !drag.active && moved;
+                if moved {
+                    drag.active = true;
+                }
+                (drag.active, newly_activated)
+            });
+            if let Some((true, newly_activated)) = start_note_drag {
+                if newly_activated {
+                    s.pressed = None;
+                    s.palette_note = None;
+                    s.finish_editor();
+                    let now = s.now();
+                    s.drag_lift.target(1., now, 120., [0.22, 1., 0.36, 1.]);
+                }
+                s.step_note_drag(p);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
@@ -3224,6 +4863,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_KEYDOWN => {
+            if let Some(id) = s.confirm_delete.as_ref().map(|d| d.note_id.clone()) {
+                if w == VK_ESCAPE as usize {
+                    drop(s);
+                    State::action_cell(hwnd, ptr, Action::CancelDelete);
+                    return 0;
+                }
+                if w == VK_RETURN as usize {
+                    drop(s);
+                    State::action_cell(hwnd, ptr, Action::ConfirmDelete(id));
+                    return 0;
+                }
+                return 0;
+            }
             if (w == VK_DELETE as usize || w == VK_BACK as usize)
                 && s.selected_image.is_some()
             {
@@ -3254,11 +4906,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_TIMER if w == ANIMATE => {
+            s.step_deleting_notes();
+            if let Some((delta, cur)) = s
+                .note_drag
+                .as_ref()
+                .filter(|d| d.active && d.auto_scroll.abs() > 0.01)
+                .map(|d| (d.auto_scroll, d.current))
+            {
+                let now = s.now();
+                let next = (s.scroll.value(now) + delta).clamp(0., s.scroll.max);
+                s.scroll.snap(next);
+                s.step_note_drag(cur);
+            }
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return 0;
+            };
+            s.frame_queued = frame_queued;
             if !s.frame_queued {
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -3270,12 +4940,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         m if m == crate::motion::VSYNC_FRAME => {
             s.frame_queued = false;
-            if s.animating(s.now()) {
-                InvalidateRect(hwnd, null(), 0);
-            } else {
+            s.step_deleting_notes();
+            if let Some((delta, cur)) = s
+                .note_drag
+                .as_ref()
+                .filter(|d| d.active && d.auto_scroll.abs() > 0.01)
+                .map(|d| (d.auto_scroll, d.current))
+            {
+                let now = s.now();
+                let next = (s.scroll.value(now) + delta).clamp(0., s.scroll.max);
+                s.scroll.snap(next);
+                s.step_note_drag(cur);
+            }
+            if !s.animating(s.now()) {
                 KillTimer(hwnd, ANIMATE);
                 s.scroll_clock = None;
             }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_TIMER if w == SAVE => {
@@ -3288,15 +4969,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         popout::POPOUT_SYNC => {
-            s.process_popout_commands();
+            drop(s);
+            State::process_popout_commands_cell(hwnd, ptr);
             0
         }
         settings::MESSAGE => {
-            s.settings_changed();
+            drop(s);
+            State::settings_changed_cell(hwnd, ptr);
+            0
+        }
+        WALLPAPER_READY => {
+            if s.glass.try_borrow_mut().is_ok_and(|mut g| g.finish_async()) {
+                s.background_key.clear();
+                s.header_base_key.clear();
+                s.bg_ink = None;
+                s.ink = None;
+                s.overlay = None;
+                s.card_cache.clear();
+                s.text_cache.clear();
+                drop(s);
+                crate::multi_monitor::notify_glass_ready();
+                InvalidateRect(hwnd, null(), 0);
+            }
             0
         }
         m if m == crate::multi_monitor::WIDGET_SYNC_MESSAGE => {
-            s.reload_from_shared();
+            drop(s);
+            State::reload_from_shared_cell(hwnd, ptr);
             0
         }
         REDRAW => {
@@ -3305,9 +5004,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         KEY => {
             match w {
-                0x4e => s.action(Action::New),
-                0x46 => s.action(Action::Search),
-                0x57 => s.hide(),
+                0x4e => {
+                    drop(s);
+                    State::action_cell(hwnd, ptr, Action::New);
+                }
+                0x46 => {
+                    drop(s);
+                    State::action_cell(hwnd, ptr, Action::Search);
+                }
+                0x57 => {
+                    drop(s);
+                    State::hide_cell(&*ptr);
+                }
                 0x1b => {
                     s.finish_editor();
                     s.query.clear();
@@ -3382,7 +5090,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             if let Some(glass) = &s.local_glass {
-                glass.borrow_mut().sync_from(&s.glass.borrow());
+                if let (Ok(mut lg), Ok(g)) = (glass.try_borrow_mut(), s.glass.try_borrow()) {
+                    lg.sync_from(&g);
+                }
             }
             s.background_key.clear();
             s.overlay = None;
@@ -3396,7 +5106,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 [model::MIN_SIZE, model::MIN_SIZE],
                 prev_dpi,
             );
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            let settings_host = if let Some(mut s) = State::live_state(hwnd, ptr) {
                 if pre_dpi_changed || (s.dpi - dpi).abs() > 0.005 || clamped {
                     s.dpi = dpi;
                     s.finish_editor();
@@ -3410,8 +5120,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     s.card_cache.clear();
                     s.update_local_blur();
                 }
-                if let Some(host) = &mut s.settings {
-                    host.refit();
+                s.settings.take()
+            } else {
+                None
+            };
+            if let Some(mut host) = settings_host {
+                host.refit();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.settings.is_none() {
+                        s.settings = Some(host);
+                    } else {
+                        drop(s);
+                        drop(host);
+                    }
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -3446,10 +5167,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_ACTIVATE if (w as u16) as u32 == WA_INACTIVE => {
             let target = l as HWND;
-            let to_settings = s
-                .settings
-                .as_ref()
-                .is_some_and(|h| !target.is_null() && h.hwnd() == target);
+            let to_settings = (!target.is_null() && s.active_settings_hwnd == target)
+                || s.settings
+                    .as_ref()
+                    .is_some_and(|h| !target.is_null() && h.hwnd() == target);
             if !to_settings {
                 s.finish_editor();
                 s.palette_note = None;
@@ -3462,7 +5183,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             0
         }
         WM_CLOSE => {
-            s.hide();
+            drop(s);
+            State::hide_cell(&*ptr);
             0
         }
         _ => {
@@ -4655,8 +6377,9 @@ mod tests {
                 model::now()
             ));
             std::fs::create_dir_all(&root).unwrap();
-            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
-            glass.borrow_mut().refresh();
+            let wall_path = root.join("uniform-wall.png");
+            save_test_png(&wall_path, [28, 38, 56, 255]);
+            let glass = Rc::new(RefCell::new(Glass::fixture_tiled_file(&wall_path, 13., 1.)));
             let mut host = Host::create(&root, glass, true, true).unwrap();
             host.show();
             let id = {
@@ -5602,6 +7325,551 @@ mod tests {
             );
 
             drop(host);
+        }
+    }
+
+    #[test]
+    fn crumple_animation_deforms_non_uniformly_and_differs_from_uniform_scaling() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            assert!(
+                DELETE_CRUMPLE_MS >= 650.0,
+                "Crumple animation duration must be >= 650ms (got {DELETE_CRUMPLE_MS})"
+            );
+            let tween = new_deleting_tween(100.0);
+            assert!(
+                tween.moving(100.0 + 640.0),
+                "Tween must still be active past 640ms"
+            );
+            assert!(
+                !tween.moving(100.0 + DELETE_CRUMPLE_MS + 5.0),
+                "Tween must finish after DELETE_CRUMPLE_MS"
+            );
+
+            let rect = [20.0, 40.0, 260.0, 220.0];
+            let w = rect[2] - rect[0];
+            let h = rect[3] - rect[1];
+            let cx = (rect[0] + rect[2]) * 0.5;
+            let cy = (rect[1] + rect[3]) * 0.5;
+            let seed_a = crumple_seed("note-alpha");
+            let seed_b = crumple_seed("note-beta");
+            assert_ne!(seed_a, seed_b);
+
+            let f0 = crumple_mesh(rect, 0.0, seed_a);
+            assert_eq!(f0.vertices.len(), (CRUMPLE_COLS + 1) * (CRUMPLE_ROWS + 1));
+            assert!((f0.opacity - 1.0).abs() < 1e-5);
+            assert!(f0.crease_strength.abs() < 1e-5);
+            assert!(f0.vertices.iter().all(|v| v.z.abs() < 1e-5));
+
+            let f1 = crumple_mesh(rect, 0.35, seed_a);
+            let f1_b = crumple_mesh(rect, 0.35, seed_b);
+            assert_ne!(f1.vertices, f1_b.vertices, "Seeds must yield distinct crumples");
+            let stride = CRUMPLE_COLS + 1;
+            let tl = f1.vertices[0];
+            let tr = f1.vertices[CRUMPLE_COLS];
+            let top_mid = f1.vertices[CRUMPLE_COLS / 2];
+            let left_mid = f1.vertices[(CRUMPLE_ROWS / 2) * stride];
+            let center_ix = CRUMPLE_COLS / 2;
+            let center_iy = CRUMPLE_ROWS / 2;
+            let center = f1.vertices[center_iy * stride + center_ix];
+            let center_init_x = rect[0] + (center_ix as f32 / CRUMPLE_COLS as f32) * w;
+            let center_init_y = rect[1] + (center_iy as f32 / CRUMPLE_ROWS as f32) * h;
+            let top_mid_init_x = rect[0] + ((CRUMPLE_COLS / 2) as f32 / CRUMPLE_COLS as f32) * w;
+            let top_mid_init_y = rect[1];
+            // Corners deform much more than interior vertices and edge midpoints.
+            let tl_disp = (tl.x - rect[0]).hypot(tl.y - rect[1]);
+            let top_mid_disp = (top_mid.x - top_mid_init_x).hypot(top_mid.y - top_mid_init_y);
+            let center_disp = (center.x - center_init_x).hypot(center.y - center_init_y);
+            assert!(
+                tl_disp > center_disp * 2.0,
+                "Corner displacement ({tl_disp}) must exceed interior ({center_disp})"
+            );
+            assert!(
+                tl_disp > top_mid_disp * 1.25,
+                "Corner displacement ({tl_disp}) must exceed edge midpoint ({top_mid_disp})"
+            );
+            assert!(
+                (tl.y - top_mid.y).abs() > 2.0 || (tl.x - left_mid.x).abs() > 2.0,
+                "Boundary must break out of rectangle at t=0.35"
+            );
+            let _ = tr;
+            let min_z = f1.vertices.iter().map(|v| v.z).fold(f32::INFINITY, f32::min);
+            let max_z = f1.vertices.iter().map(|v| v.z).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                max_z - min_z > 8.0,
+                "Must have distinct 3D Z elevation (span={})",
+                max_z - min_z
+            );
+
+            let f2 = crumple_mesh(rect, 0.65, seed_a);
+            let wad_min_x = f2.vertices.iter().map(|v| v.x).fold(f32::INFINITY, f32::min);
+            let wad_max_x = f2.vertices.iter().map(|v| v.x).fold(f32::NEG_INFINITY, f32::max);
+            let wad_min_y = f2.vertices.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+            let wad_max_y = f2.vertices.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+            assert!(wad_max_x - wad_min_x < w * 0.65);
+            assert!(wad_max_y - wad_min_y < h * 0.65);
+            assert!(f2.centroid[1] > cy + 1.0, "Gravity settle should lower centroid");
+            assert!(f2.crease_strength > f1.crease_strength);
+
+            let f3 = crumple_mesh(rect, 0.86, seed_a);
+            assert!(f3.opacity > 0.05 && f3.opacity < 0.95);
+            let f4 = crumple_mesh(rect, 1.0, seed_a);
+            assert_eq!(f4.opacity, 0.0);
+
+            // Render crumpled mesh vs uniform scale-down and confirm distinct output.
+            let sprite = Canvas::render_sprite(w as u32, h as u32, 1.0, |c| {
+                c.round([0.0, 0.0, w, h], 18.0, rgb(255, 211, 110), 255, false, false);
+                c.round([16.0, 20.0, w - 16.0, 52.0], 8.0, rgb(32, 40, 56), 220, false, false);
+            })
+            .expect("card sprite");
+
+            let crumpled_buf = Buffer::plain(300, 260, 1.0).unwrap();
+            let uniform_buf = Buffer::plain(300, 260, 1.0).unwrap();
+            let mid = crumple_mesh(rect, 0.45, seed_a);
+            {
+                let b1 = crate::render::Batch::new(crumpled_buf.dc, 1.0);
+                assert!(b1.blit_crumpled_paper(
+                    &sprite,
+                    &mid.vertices,
+                    CRUMPLE_COLS,
+                    CRUMPLE_ROWS,
+                    mid.opacity,
+                    mid.crease_strength,
+                ));
+            }
+            {
+                let b2 = crate::render::Batch::new(uniform_buf.dc, 1.0);
+                assert!(b2.blit_scaled(&sprite, rect, [cx, cy], 0.72));
+            }
+            let (changed, delta) = snapshot_diff(&crumpled_buf.snapshot(), &uniform_buf.snapshot());
+            assert!(
+                changed > 1500 && delta > 50_000,
+                "Crumpled render must differ starkly from uniform scaling (changed={changed}, delta={delta})"
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_note_vsync_completion_invalidates_and_clears_final_frame() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let temp = TempRoot::new("lumen-notes-vsync-complete");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let wall_path = temp.path().join("wall.png");
+            save_test_png(&wall_path, [24, 34, 52, 255]);
+            let glass = Rc::new(RefCell::new(Glass::fixture_tiled_file(&wall_path, 13., 1.)));
+            let mut host = Host::create(temp.path(), glass, true, true).unwrap();
+            host.show();
+            let hwnd = host.hwnd();
+
+            let (card_rect, mid_pixels, clean_pixels) = {
+                let mut s = host.state.borrow_mut();
+                s.board.notes.clear();
+                s.board.create().unwrap();
+                s.paint();
+                let card_rect = s.layout()[0].1;
+                let cw = ((card_rect[2] - card_rect[0]) * s.dpi).round().max(1.) as u32;
+                let ch = ((card_rect[3] - card_rect[1]) * s.dpi).round().max(1.) as u32;
+                let sprite = Canvas::render_sprite(cw, ch, s.dpi, |c| {
+                    c.round(
+                        [0.0, 0.0, card_rect[2] - card_rect[0], card_rect[3] - card_rect[1]],
+                        18.0,
+                        rgb(255, 211, 110),
+                        255,
+                        false,
+                        false,
+                    );
+                })
+                .expect("delete sprite");
+                s.board.notes.clear();
+                s.layout_cache = None;
+
+                // Paint empty board baseline (no deleting notes).
+                s.paint();
+                let clean_pixels = rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, card_rect);
+
+                // Push DeletingNote mid-animation (t = 0.45) and paint.
+                let now = s.now();
+                let mid_progress = new_deleting_tween(now - 0.45 * DELETE_CRUMPLE_MS);
+                s.deleting_notes.push(DeletingNote {
+                    sprite,
+                    rect: card_rect,
+                    seed: crumple_seed("vsync-test-note"),
+                    progress: mid_progress,
+                    slide_started: false,
+                });
+                s.paint();
+                let mid_pixels = rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, card_rect);
+                let (mid_changed, _) = snapshot_diff(&clean_pixels, &mid_pixels);
+                assert!(
+                    mid_changed > 500,
+                    "Mid-animation paint must draw crumpled paper over empty board"
+                );
+
+                // Advance tween past completion (t >= 1.0) so VSYNC_FRAME removes it.
+                let done_progress = new_deleting_tween(now - DELETE_CRUMPLE_MS - 40.0);
+                s.deleting_notes[0].progress = done_progress;
+                s.frame_queued = true;
+                (card_rect, mid_pixels, clean_pixels)
+            };
+
+            // Clear any prior update region, then deliver VSYNC_FRAME.
+            ValidateRect(hwnd, null());
+            SendMessageW(hwnd, crate::motion::VSYNC_FRAME, 0, 0);
+
+            {
+                let mut s = host.state.borrow_mut();
+                assert!(
+                    s.deleting_notes.is_empty(),
+                    "VSYNC_FRAME must retire completed DeletingNote"
+                );
+                assert!(!s.animating(s.now()));
+                assert_ne!(
+                    GetUpdateRect(hwnd, null_mut(), 0),
+                    0,
+                    "VSYNC_FRAME must invalidate the window when animation finishes so the final frame repaints"
+                );
+                s.paint();
+                let final_pixels = rect_snapshot(s.frame.as_ref().unwrap(), s.dpi, card_rect);
+                assert_eq!(
+                    final_pixels, clean_pixels,
+                    "Final paint after VSYNC_FRAME completion must clear crumpled card and shadow cleanly"
+                );
+                assert_ne!(final_pixels, mid_pixels);
+            }
+            drop(host);
+        }
+    }
+
+    #[test]
+    fn startup_lumen_afterglow_renders_dark_before_wallpaper_and_refreshes_on_glass_ready() {
+        let _ui = crate::native_ui_test_lock();
+        let prev_fg = crate::glass::frosted_glass();
+        crate::glass::set_frosted_glass(true);
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            let temp = TempRoot::new("lumen-notes-startup-theme");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let mut board = model::Board::default();
+            board.design = "lumen".into();
+            board.palette = "gradient:afterglow".into();
+            board.tint = 0.0;
+            board.frosted = true;
+            board.size = [320, 320];
+            board.position = Some([80, 80]);
+            board.create().unwrap();
+            board.save(temp.path()).unwrap();
+
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            assert!(!glass.borrow().available());
+            let mut host = Host::create(temp.path(), glass.clone(), true, true).unwrap();
+
+            // Pre-wallpaper paint must render dark frosted fallback (light ink), not light lavender.
+            {
+                let mut s = host.state.borrow_mut();
+                s.paint();
+                let ink = s.ink.expect("ink computed during paint");
+                assert!(
+                    crate::contrast::luminance(ink) > 0.55,
+                    "Pre-wallpaper dark fallback must pick light ink (ink={ink:#08x})"
+                );
+                let bg = s.background.as_ref().expect("background buffer cached");
+                let px = rect_snapshot(bg, s.dpi, [100.0, 120.0, 180.0, 180.0]);
+                let avg_lum: f32 = px
+                    .chunks_exact(4)
+                    .map(|p| {
+                        (0.2126 * p[2] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[0] as f32)
+                            / 255.0
+                    })
+                    .sum::<f32>()
+                    / (px.len() / 4) as f32;
+                assert!(
+                    avg_lum < 0.25,
+                    "Pre-wallpaper chrome must stay dark (avg_lum={avg_lum:.3})"
+                );
+            }
+
+            // Once Glass becomes available and Host::refresh() runs, caches clear and wallpaper paints.
+            // Drain any background PENDING_WALLPAPER from earlier non-smoke tests via WALLPAPER_READY
+            // before installing the deterministic bright fixture wallpaper.
+            assert_eq!(SendMessageW(host.hwnd(), WALLPAPER_READY, 0, 0), 0);
+            let wall_path = temp.path().join("bright-wall.png");
+            image::RgbaImage::from_pixel(256, 256, image::Rgba([232, 236, 244, 255]))
+                .save(&wall_path)
+                .unwrap();
+            let loaded_glass = Glass::fixture_file(&wall_path, 4., 1.);
+            assert!(glass.borrow_mut().sync_from(&loaded_glass));
+            assert!(glass.borrow().available());
+            host.refresh();
+            {
+                let mut s = host.state.borrow_mut();
+                assert!(s.background_key.is_empty());
+                assert!(s.header_base_key.is_empty());
+                assert!(s.bg_ink.is_none());
+                assert!(s.ink.is_none());
+                assert!(s.card_cache.is_empty());
+                assert!(s.text_cache.is_empty());
+                s.paint();
+                let bg = s.background.as_ref().expect("background buffer refreshed");
+                let px = rect_snapshot(bg, s.dpi, [100.0, 120.0, 180.0, 180.0]);
+                let avg_lum: f32 = px
+                    .chunks_exact(4)
+                    .map(|p| {
+                        (0.2126 * p[2] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[0] as f32)
+                            / 255.0
+                    })
+                    .sum::<f32>()
+                    / (px.len() / 4) as f32;
+                assert!(
+                    avg_lum > 0.65,
+                    "Post-wallpaper chrome must reflect bright wallpaper (avg_lum={avg_lum:.3})"
+                );
+                let ink = s.ink.expect("ink recomputed after wallpaper ready");
+                assert!(
+                    crate::contrast::luminance(ink) < 0.45,
+                    "Bright wallpaper after refresh must update ink to dark (ink={ink:#08x})"
+                );
+            }
+            drop(host);
+        }
+        crate::glass::set_frosted_glass(prev_fg);
+    }
+
+    #[test]
+    fn multi_monitor_negative_coordinates_and_mixed_dpi_startup_and_bounds() {
+        let _ui = crate::native_ui_test_lock();
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            // Pure target-monitor startup rect resolution at negative coords and 150% DPI.
+            let left_hi_dpi = [-1920, -120, 0, 960];
+            let (r_neg, dpi_neg, clamped_neg) = crate::geometry::resolve_startup_rect_in_work(
+                Some([-1700, 40]),
+                [40, 40],
+                [320, 400],
+                [model::MIN_SIZE, model::MIN_SIZE],
+                1.5,
+                Some(left_hi_dpi),
+            );
+            assert_eq!(dpi_neg, 1.5);
+            assert!(!clamped_neg);
+            assert_eq!(
+                [r_neg.left, r_neg.top, r_neg.right, r_neg.bottom],
+                [-1700, 40, -1700 + 480, 40 + 600]
+            );
+
+            // Clamping near edge stays inside the negative-coordinate monitor work area.
+            let (r_edge, _, clamped_edge) = crate::geometry::resolve_startup_rect_in_work(
+                Some([-200, 600]),
+                [40, 40],
+                [320, 400],
+                [model::MIN_SIZE, model::MIN_SIZE],
+                1.5,
+                Some(left_hi_dpi),
+            );
+            assert!(clamped_edge);
+            assert!(r_edge.left >= left_hi_dpi[0] && r_edge.right <= left_hi_dpi[2]);
+            assert!(r_edge.top >= left_hi_dpi[1] && r_edge.bottom <= left_hi_dpi[3]);
+
+            // Live Host startup + move save roundtrip preserves size & updates moved position.
+            let temp = TempRoot::new("lumen-notes-bounds-roundtrip");
+            let root = temp.path();
+            std::fs::create_dir_all(root).unwrap();
+            let mon = MonitorFromPoint(POINT { x: 80, y: 80 }, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
+            let work_rect = mi.rcWork;
+            let start_pos = [work_rect.left + 60, work_rect.top + 60];
+
+            let mut board = model::Board::default();
+            board.position = Some(start_pos);
+            board.size = [320, 360];
+            board.save(root).unwrap();
+
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            glass.borrow_mut().refresh();
+            let host = Host::create(root, glass, true, false).unwrap();
+            let hwnd = host.hwnd();
+            let expected_pos = [start_pos[0] + 15, start_pos[1] + 20];
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                expected_pos[0],
+                expected_pos[1],
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            {
+                let mut s = host.state.borrow_mut();
+                s.bounds();
+                assert_eq!(s.board.position, Some(expected_pos));
+                assert_eq!(s.board.size, [320, 360]);
+            }
+            drop(host);
+            let reloaded = model::Board::load(root).unwrap();
+            assert_eq!(reloaded.position, Some(expected_pos));
+            assert_eq!(reloaded.size, [320, 360]);
+        }
+    }
+
+    #[test]
+    fn host_methods_and_popout_are_reentrant_safe_during_paint_and_lifecycle() {
+        let _ui = crate::native_ui_test_lock();
+        use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+        struct Probe {
+            state: *const RefCell<State>,
+            saw_winpos: std::cell::Cell<bool>,
+            free_on_winpos: std::cell::Cell<bool>,
+        }
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            data: usize,
+        ) -> LRESULT {
+            let probe = &*(data as *const Probe);
+            if matches!(msg, WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED) {
+                probe.saw_winpos.set(true);
+                probe
+                    .free_on_winpos
+                    .set((*probe.state).try_borrow_mut().is_ok());
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            let _graphics = crate::render::Runtime::start().unwrap();
+            crate::motion::clear_pending_vsync();
+            let temp = TempRoot::new("lumen-notes-reentrant-safe");
+            std::fs::create_dir_all(temp.path()).unwrap();
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            glass.borrow_mut().refresh();
+            let mut host = Host::create(temp.path(), glass.clone(), true, true).unwrap();
+            let hwnd = host.hwnd();
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                -20000,
+                -20000,
+                320,
+                360,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let probe = Box::new(Probe {
+                state: &*host.state,
+                saw_winpos: false.into(),
+                free_on_winpos: false.into(),
+            });
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd,
+                    Some(probe_proc),
+                    0x4e4f5452,
+                    &*probe as *const Probe as usize
+                ),
+                0
+            );
+
+            // Create a note and trigger animating WM_PAINT -> pace_vsync on the board.
+            let note_id = {
+                let mut s = host.state.borrow_mut();
+                s.board.notes.clear();
+                let id = s.board.create().unwrap();
+                s.board.notes[0].body = "Reentrant safety note".into();
+                let now = s.now();
+                s.scroll.max = 100.;
+                s.scroll.by(40., now);
+                s.frame_queued = true;
+                id
+            };
+            InvalidateRect(hwnd, null(), 0);
+            SendMessageW(hwnd, WM_PAINT, 0, 0);
+
+            // While State is mutably borrowed, Host methods, Glass borrows, and Win32 callbacks must never panic.
+            {
+                let state_ptr = &*host.state as *const RefCell<State>;
+                let _state_guard = (*state_ptr).borrow_mut();
+                let _glass_guard = glass.borrow_mut();
+                assert_eq!(host.hwnd(), hwnd);
+                let _ = host.is_visible();
+                host.refresh();
+                host.apply_common(Some(85.), Some(false));
+                host.hide();
+                host.show_settings();
+                SendMessageW(hwnd, WM_PAINT, 0, 0);
+                SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+                let wp = WINDOWPOS {
+                    hwnd,
+                    hwndInsertAfter: null_mut(),
+                    x: -20000,
+                    y: -20000,
+                    cx: 320,
+                    cy: 360,
+                    flags: SWP_NOZORDER | SWP_NOACTIVATE,
+                };
+                SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, &wp as *const _ as isize);
+            }
+            // Glass mutably borrowed while calling Host::refresh() and State::paint() directly.
+            {
+                let _glass_guard = glass.borrow_mut();
+                host.refresh();
+                host.state.borrow_mut().paint();
+            }
+
+            // Host::apply_common and Host::hide must release State before SetWindowPos/ShowWindow sends WM_WINDOWPOSCHANGING/CHANGED.
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            probe.saw_winpos.set(false);
+            probe.free_on_winpos.set(false);
+            host.apply_common(Some(90.), Some(true));
+            if probe.saw_winpos.get() {
+                assert!(probe.free_on_winpos.get());
+            }
+            probe.saw_winpos.set(false);
+            probe.free_on_winpos.set(false);
+            host.hide();
+            assert!(probe.saw_winpos.get());
+            assert!(probe.free_on_winpos.get());
+
+            // Popout open, scrolling paint+pace_vsync, sync_note, reentrant messages while PopoutState borrowed, and close.
+            let note = host.state.borrow().board.notes[0].clone();
+            let pop_hwnd = popout::open(temp.path(), note.clone(), None, true, true).unwrap();
+            SetWindowPos(
+                pop_hwnd,
+                null_mut(),
+                -20000,
+                -20000,
+                320,
+                268,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(popout::test_trigger_scrolling_paint_and_pace(&note_id));
+            assert!(popout::test_with_state_borrowed(&note_id, || {
+                let mut updated = note;
+                updated.body = "Updated during reentrancy".into();
+                popout::sync_note(&updated);
+                SendMessageW(pop_hwnd, WM_PAINT, 0, 0);
+                SendMessageW(pop_hwnd, WM_DISPLAYCHANGE, 0, 0);
+                let wp = WINDOWPOS {
+                    hwnd: pop_hwnd,
+                    hwndInsertAfter: null_mut(),
+                    x: -20000,
+                    y: -20000,
+                    cx: 320,
+                    cy: 268,
+                    flags: SWP_NOZORDER | SWP_NOACTIVATE,
+                };
+                SendMessageW(pop_hwnd, WM_WINDOWPOSCHANGING, 0, &wp as *const _ as isize);
+            }));
+            popout::close(&note_id);
+            assert!(!popout::is_open(&note_id));
+
+            RemoveWindowSubclass(hwnd, Some(probe_proc), 0x4e4f5452);
+            drop(host);
+            crate::motion::clear_pending_vsync();
         }
     }
 }

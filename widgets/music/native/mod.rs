@@ -295,6 +295,74 @@ impl State {
             Err(e) => eprintln!("native-music: {e}"),
         }
     }
+    unsafe fn reload_from_shared_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let settings_info = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let Ok(mut loaded) = Config::load(&s.root) else {
+                return;
+            };
+            loaded.position = s.config.position;
+            loaded.size = s.config.size;
+            loaded.open = s.config.open;
+            loaded.floating = s.config.floating;
+            let queue_changed = loaded.queue != s.config.queue;
+            let design_changed = loaded.design != s.config.design;
+            let browser_changed = loaded.browser != s.config.browser;
+            let compat_changed = loaded.compat_mode != s.config.compat_mode;
+            s.config = loaded;
+            if browser_changed && s.backend.is_some() {
+                let browser = s.config.browser.clone();
+                s.send(serde_json::json!({
+                    "action": "setBrowser",
+                    "browser": browser
+                }));
+            }
+            if compat_changed && s.backend.is_some() {
+                let compat_mode = s.config.compat_mode;
+                s.send(serde_json::json!({
+                    "action": "setCompatMode",
+                    "compatMode": compat_mode
+                }));
+            }
+            if queue_changed {
+                s.queue_offset = 0;
+            }
+            if design_changed {
+                s.coverflow_anim = None;
+            }
+            s.local_glass = None;
+            s.blur_dirty = false;
+            s.frame = None;
+            s.background = None;
+            s.clear_spin_base();
+            s.overlay = None;
+            s.frost = None;
+            s.card_cache.clear();
+            let host_data = s.settings.take().map(|host| {
+                let rows = s.settings_rows();
+                let color = s.surface_color_safe();
+                (host, rows, color, crate::accent::light(color))
+            });
+            s.sync_spin_timer();
+            host_data
+        };
+        if let Some((mut host, rows, color, light)) = settings_info {
+            host.set_rows(rows);
+            host.set_surface(color, light);
+            if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                if s.settings.is_none() {
+                    s.settings = Some(host);
+                } else {
+                    drop(s);
+                    drop(host);
+                }
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    #[cfg(test)]
     unsafe fn reload_from_shared(&mut self) {
         let Ok(mut loaded) = Config::load(&self.root) else {
             return;
@@ -349,7 +417,9 @@ impl State {
             return;
         }
         SHARED_PLAYBACK.with(|shared| {
-            let mut shared = shared.borrow_mut();
+            let Ok(mut shared) = shared.try_borrow_mut() else {
+                return;
+            };
             shared.owner = self.hwnd as usize;
             shared.live = self.backend_live;
             shared.playback = self.playback.clone();
@@ -370,7 +440,9 @@ impl State {
             return;
         }
         let snapshot = SHARED_PLAYBACK.with(|shared| {
-            let shared = shared.borrow();
+            let Ok(shared) = shared.try_borrow() else {
+                return None;
+            };
             if shared.owner == self.hwnd as usize || shared.version == self.peer_sync_version {
                 return None;
             }
@@ -441,7 +513,9 @@ impl State {
     fn send(&mut self, value: serde_json::Value) {
         if !self.smoke && self.backend.is_none() {
             let target = SHARED_PLAYBACK.with(|shared| {
-                let mut shared = shared.borrow_mut();
+                let Ok(mut shared) = shared.try_borrow_mut() else {
+                    return None;
+                };
                 if shared.owner != 0
                     && shared.owner != self.hwnd as usize
                     && unsafe { IsWindow(shared.owner as HWND) != 0 }
@@ -495,6 +569,26 @@ impl State {
             self.error = e;
         }
     }
+    pub(super) unsafe fn live_state(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+    ) -> Option<std::cell::RefMut<'static, State>> {
+        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            return None;
+        }
+        (*ptr).try_borrow_mut().ok()
+    }
+    unsafe fn activate_cell(hwnd: HWND, ptr: *const RefCell<State>, action: Action, x: f32) {
+        match action {
+            Action::Close => Self::hide_cell(&*ptr),
+            Action::Settings => Self::open_settings_cell(hwnd, ptr),
+            other => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.activate(other, x);
+                }
+            }
+        }
+    }
     unsafe fn activate(&mut self, action: Action, x: f32) {
         match action {
             Action::Close => {
@@ -537,7 +631,10 @@ impl State {
                     crate::multi_monitor::request_hide_widget("music");
                 }
             }
-            Action::Settings => self.open_settings(),
+            Action::Settings => {
+                #[cfg(test)]
+                self.open_settings();
+            }
             Action::PopOut => {
                 self.config.floating = !self.config.floating;
                 self.background = None;
@@ -605,20 +702,21 @@ impl State {
         InvalidateRect(self.hwnd, null(), 0);
     }
     unsafe fn bounds(&mut self) {
-        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi)
-            || crate::multi_monitor::is_primary_displaced("music")
-        {
+        let dpi = self.dpi.max(1.);
+        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, dpi) {
             return;
         }
-        let mut r = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.config.position = Some([r.left, r.top]);
-        self.config.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.save_local();
-        crate::multi_monitor::record_primary_bounds(self.hwnd, "music", self.dpi);
+        if !crate::multi_monitor::is_primary_displaced("music") {
+            let mut r = zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            self.config.position = Some([r.left, r.top]);
+            self.config.size = [
+                ((r.right - r.left) as f32 / dpi).round() as i32,
+                ((r.bottom - r.top) as f32 / dpi).round() as i32,
+            ];
+            self.save_local();
+        }
+        crate::multi_monitor::record_primary_bounds(self.hwnd, "music", dpi);
     }
     unsafe fn poll(&mut self) {
         self.last_poll = Instant::now();
@@ -935,7 +1033,30 @@ impl State {
         );
         Some(key)
     }
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+    unsafe fn paint_and_pace(cell: &RefCell<State>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+    unsafe fn paint_inner(&mut self) -> Option<Instant> {
         let frame_started = Instant::now();
         let mut ps = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -944,16 +1065,18 @@ impl State {
         let (w, h) = (r.right, r.bottom);
         if w <= 0 || h <= 0 {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         }
-        let revision = self.glass.borrow().revision();
+        let revision = self.glass.try_borrow().map(|g| g.revision()).unwrap_or(self.revision);
         if revision != self.revision && !self.moving {
             self.revision = revision;
             self.background = None;
             self.clear_spin_base();
             if !self.moving { self.overlay = None; }
             if let Some(glass) = &mut self.local_glass {
-                glass.sync_from(&self.glass.borrow());
+                if let Ok(g) = self.glass.try_borrow() {
+                    glass.sync_from(&g);
+                }
             }
         }
         crate::fusion::prepare(self.hwnd, 34.);
@@ -975,7 +1098,7 @@ impl State {
         }
         let Some(mut frame) = self.frame.take() else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
         let (width, height) = (w as f32 / self.dpi, h as f32 / self.dpi);
         let wr = crate::fusion::window_rect(self.hwnd);
@@ -1016,9 +1139,9 @@ impl State {
                     self.local_glass = None;
                     if crate::glass::frosted_glass() {
                         let strength = (self.config.frost_strength * 2.55).round() as u8;
-                        self.glass
-                            .borrow()
-                            .draw_blended(bg.dc, self.hwnd, w, h, strength);
+                        if let Ok(g) = self.glass.try_borrow() {
+                            g.draw_blended(bg.dc, self.hwnd, w, h, strength);
+                        }
                     }
                     if !self.moving {
                         let mut pixels = bg.snapshot();
@@ -1159,23 +1282,83 @@ impl State {
         }
         self.frame = Some(frame);
         EndPaint(self.hwnd, &ps);
-        if IsWindowVisible(self.hwnd) != 0
+        (IsWindowVisible(self.hwnd) != 0
             && !self.moving
             && ((self.coverflow_anim.is_some_and(|a| !a.finished())
                 && self.config.design == "coverflow")
-                || self.spin_active)
-        {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
+                || self.spin_active))
+            .then_some(frame_started)
+    }
+    fn surface_color_safe(&self) -> u32 {
+        let accent = self
+            .glass
+            .try_borrow()
+            .map(|g| g.wallpaper_accent_for(self.hwnd))
+            .unwrap_or(0x24201e);
+        crate::surface::color(&self.config.palette, accent)
+    }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let (hwnd, was_visible, smoke, has_backend, dpi, mut shadow, anim_clock) = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            let hwnd = s.hwnd;
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            if !crate::multi_monitor::is_duplicate(hwnd) {
+                s.config.open = false;
+                s.save_local();
+            }
+            s.frame = None;
+            s.background = None;
+            s.clear_spin_base();
+            s.overlay = None;
+            let shadow = s.shadow.take();
+            s.images.clear();
+            s.local_glass = None;
+            s.card_cache.clear();
+            if let Ok(mut ra) = s.rounded_art.try_borrow_mut() {
+                ra.clear();
+            }
+            s.media_icons.clear();
+            s.button_lenses.clear();
+            s.buttons.clear();
+            s.hover = None;
+            s.pressed = None;
+            s.spin_active = false;
+            s.coverflow_anim = None;
+            let anim_clock = s.anim_clock.take();
+            s.frame_queued = false;
+            (
+                hwnd,
+                was_visible,
+                s.smoke,
+                s.backend.is_some(),
+                s.dpi,
+                shadow,
+                anim_clock,
+            )
+        };
+        ShowWindow(hwnd, SW_HIDE);
+        if let Some(s) = &mut shadow {
+            s.sync(hwnd, dpi, 0);
+        }
+        drop(shadow);
+        drop(anim_clock);
+        KillTimer(hwnd, 93);
+        KillTimer(hwnd, 94);
+        if has_backend {
+            SetTimer(hwnd, 91, 1500, None);
+        } else {
+            KillTimer(hwnd, 91);
+        }
+        if was_visible && !smoke {
+            crate::multi_monitor::request_hide_widget("music");
         }
     }
 }
 
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 impl Host {
@@ -1198,37 +1381,18 @@ impl Host {
         RegisterClassW(&wc);
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as _, 0);
-        let dpi = GetDpiForSystem() as f32 / 96.;
-        let width = (config.size[0] as f32 * dpi) as i32;
-        let height = (config.size[1] as f32 * dpi) as i32;
-        let p = config.position.unwrap_or([work.left + 80, work.top + 100]);
-        let mut rect = RECT {
-            left: p[0],
-            top: p[1],
-            right: p[0] + width,
-            bottom: p[1] + height,
-        };
-        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        let (mut left, mut top, mut cw, mut ch) = (rect.left, rect.top, width, height);
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            let min_px = model::MIN_SIZE.map(|v| (v as f32 * dpi).round() as i32);
-            let clamped = crate::geometry::clamp_rect_to_work(
-                [rect.left, rect.top, rect.right, rect.bottom],
-                [
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    info.rcWork.right,
-                    info.rcWork.bottom,
-                ],
-                min_px,
-            );
-            left = clamped[0];
-            top = clamped[1];
-            cw = clamped[2] - clamped[0];
-            ch = clamped[3] - clamped[1];
-        }
+        let (bounds, dpi, _) = crate::geometry::resolve_startup_rect(
+            config.position,
+            [work.left + 80, work.top + 100],
+            config.size,
+            model::MIN_SIZE,
+        );
+        let (left, top, cw, ch) = (
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
+        );
         let previous = if smoke {
             None
         } else {
@@ -1336,8 +1500,9 @@ impl Host {
         }
         if !smoke {
             let has_live_peer = SHARED_PLAYBACK.with(|shared| {
-                let shared = shared.borrow();
-                shared.live && shared.owner != 0
+                shared
+                    .try_borrow()
+                    .is_ok_and(|shared| shared.live && shared.owner != 0)
             });
             if has_live_peer {
                 state.borrow_mut().sync_from_peer();
@@ -1350,77 +1515,139 @@ impl Host {
             std::process::id(),
             state.borrow().config.design
         );
-        Ok(Self { state })
+        Ok(Self { hwnd, state })
     }
     pub unsafe fn show(&mut self) {
-        let (hwnd, floating, inspect) = {
-            let mut s = self.state.borrow_mut();
-            if crate::multi_monitor::is_duplicate(s.hwnd) {
-                s.config.floating = crate::multi_monitor::duplicate_floating(s.hwnd);
+        let hwnd = self.hwnd;
+        let (floating, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if crate::multi_monitor::is_duplicate(hwnd) {
+                s.config.floating = crate::multi_monitor::duplicate_floating(hwnd);
             } else {
                 s.config.open = true;
                 s.save_local();
             }
-            (s.hwnd, s.config.floating, s.inspect)
+            (s.config.floating, s.inspect)
         };
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(hwnd, 91, 250, None);
-        self.state.borrow_mut().sync_spin_timer();
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.sync_spin_timer();
+        }
         crate::window::apply_floating_mode(hwnd, floating, inspect);
-        let mut s = self.state.borrow_mut();
-        s.poll();
-        s.restore_art();
-        s.paint();
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.poll();
+            s.restore_art();
+        }
+        State::paint_and_pace(&self.state);
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub fn is_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd()) != 0 }
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().activate(Action::Close, 0.);
+        State::hide_cell(&self.state);
     }
     pub unsafe fn show_settings(&mut self) {
-        self.state.borrow_mut().open_settings();
+        let (hwnd, glass, rows, color, light, mut existing) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let rows = s.settings_rows();
+            let color = s.surface_color_safe();
+            let light = crate::accent::light(color);
+            (s.hwnd, s.glass.clone(), rows, color, light, s.settings.take())
+        };
+        if existing.is_none() {
+            match crate::settings_ui::Host::create(
+                hwnd,
+                "Music settings",
+                "Changes here apply only to Music.",
+                glass,
+                rows.clone(),
+                settings::NOTIFY,
+            ) {
+                Ok(host) => existing = Some(host),
+                Err(error) => {
+                    if let Ok(mut s) = self.state.try_borrow_mut() {
+                        s.error = error;
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                    return;
+                }
+            }
+        } else if let Some(host) = &mut existing {
+            host.set_rows(rows);
+        }
+        if let Some(host) = &mut existing {
+            host.set_surface(color, light);
+            host.show();
+        }
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.settings.is_none() {
+                s.settings = existing;
+            }
+        }
     }
     pub unsafe fn refresh(&mut self) {
-        let mut s = self.state.borrow_mut();
-        let shared = s.glass.clone();
-        if let Some(glass) = &mut s.local_glass {
-            glass.sync_from(&shared.borrow());
+        let hwnd = self.hwnd;
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            let shared = s.glass.clone();
+            if let Some(glass) = &mut s.local_glass {
+                if let Ok(g) = shared.try_borrow() {
+                    glass.sync_from(&g);
+                }
+            }
+            s.background = None;
+            s.clear_spin_base();
+            s.overlay = None;
+            s.frost = None;
+            s.window_origin = [i32::MIN, i32::MIN];
+            if !s.moving {
+                s.card_cache.clear();
+            }
         }
-        s.background = None;
-        s.clear_spin_base();
-        s.overlay = None;
-        s.frost = None;
-        s.window_origin = [i32::MIN, i32::MIN];
-        if !s.moving {
-            s.card_cache.clear();
-        }
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
+        if IsWindowVisible(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
         }
     }
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
-        let mut s = self.state.borrow_mut();
-        if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
-            s.config.opacity = opacity.clamp(0., 100.);
-            s.background = None;
-            s.clear_spin_base();
+        let hwnd = self.hwnd;
+        let (rows, mut settings, inspect) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(opacity) = opacity.filter(|v| v.is_finite()) {
+                s.config.opacity = opacity.clamp(0., 100.);
+                s.background = None;
+                s.clear_spin_base();
+            }
+            if let Some(floating) = floating {
+                s.config.floating = floating;
+            }
+            if opacity.is_some() {
+                s.save();
+            }
+            if floating.is_some() {
+                s.save_floating();
+            }
+            let rows = s.settings.is_some().then(|| s.settings_rows());
+            (rows, s.settings.take(), s.inspect)
+        };
+        if let Some(mut host) = settings.take() {
+            if let Some(rows) = rows {
+                host.set_rows(rows);
+            }
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings.is_none() {
+                    s.settings = Some(host);
+                }
+            }
         }
-        if let Some(floating) = floating {
-            s.config.floating = floating;
-        }
-        if opacity.is_some() {
-            s.save();
-        }
-        if floating.is_some() {
-            s.save_floating();
-        }
-        s.sync_settings();
-        let (hwnd, inspect) = (s.hwnd, s.inspect);
-        drop(s);
         if let Some(floating) = floating {
             crate::window::apply_floating_mode(hwnd, floating, inspect);
         }
@@ -1432,43 +1659,63 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
-            let mut s = self.state.borrow_mut();
-            s.flush_settings();
-            s.remember_view();
-            s.settings.take();
-            if let Some(backend) = &s.backend {
-                backend.set_notify(null_mut(), 0);
-            }
-            if let Some(smtc) = &s.smtc {
-                smtc.set_notify(null_mut(), 0);
-            }
-            s.backend.take();
-            s.shadow.take();
-            if !s.smoke {
-                let was_owner = SHARED_PLAYBACK.with(|shared| {
-                    let mut shared = shared.borrow_mut();
-                    if shared.owner == s.hwnd as usize {
-                        shared.owner = 0;
-                        shared.live = false;
-                        shared.pending_cmds.clear();
-                        shared.version = shared.version.wrapping_add(1);
-                        true
-                    } else {
-                        false
+            let hwnd = self.hwnd;
+            let taken = if let Ok(mut s) = self.state.try_borrow_mut() {
+                KillTimer(hwnd, settings::FLUSH_TIMER);
+                if s.blur_dirty {
+                    s.local_glass = None;
+                    s.blur_dirty = false;
+                    s.background = None;
+                }
+                if s.settings_dirty {
+                    s.save();
+                    s.settings_dirty = false;
+                }
+                s.remember_view();
+                let settings = s.settings.take();
+                if let Some(backend) = &s.backend {
+                    backend.set_notify(null_mut(), 0);
+                }
+                if let Some(smtc) = &s.smtc {
+                    smtc.set_notify(null_mut(), 0);
+                }
+                let backend = s.backend.take();
+                let shadow = s.shadow.take();
+                let smoke = s.smoke;
+                Some((settings, backend, shadow, smoke))
+            } else {
+                None
+            };
+            if let Some((settings, backend, shadow, smoke)) = taken {
+                drop(settings);
+                drop(backend);
+                drop(shadow);
+                if !smoke {
+                    let was_owner = SHARED_PLAYBACK.with(|shared| {
+                        let Ok(mut shared) = shared.try_borrow_mut() else {
+                            return false;
+                        };
+                        if shared.owner == hwnd as usize {
+                            shared.owner = 0;
+                            shared.live = false;
+                            shared.pending_cmds.clear();
+                            shared.version = shared.version.wrapping_add(1);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if was_owner {
+                        crate::multi_monitor::notify_peers_with_message(
+                            "music",
+                            hwnd,
+                            PEER_PLAYBACK_MSG,
+                        );
                     }
-                });
-                if was_owner {
-                    crate::multi_monitor::notify_peers_with_message(
-                        "music",
-                        s.hwnd,
-                        PEER_PLAYBACK_MSG,
-                    );
                 }
             }
-            let hwnd = s.hwnd;
             // No callback may retain a State pointer while the owner is dropped.
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(s);
             DestroyWindow(hwnd);
         }
     }
@@ -1578,6 +1825,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         };
         return 0;
     }
+    if msg == WM_NCDESTROY {
+        if let Ok(s) = (*ptr).try_borrow() {
+            if let Some(backend) = &s.backend {
+                backend.set_notify(null_mut(), 0);
+            }
+            if let Some(smtc) = &s.smtc {
+                smtc.set_notify(null_mut(), 0);
+            }
+        }
+        crate::gpu::remove_surface(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
@@ -1585,7 +1845,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_PAINT => {
             if IsWindowVisible(hwnd) != 0 {
-                s.paint();
+                let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+                drop(s);
+                if let Some((frame_started, mut frame_queued)) = pace {
+                    crate::motion::pace_vsync(
+                        hwnd,
+                        frame_started,
+                        &mut frame_queued,
+                        crate::motion::VSYNC_FRAME,
+                    );
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        s.frame_queued = frame_queued;
+                    }
+                }
             } else {
                 let mut ps = zeroed();
                 BeginPaint(hwnd, &mut ps);
@@ -1594,7 +1866,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == settings::FLUSH_TIMER => {
-            s.flush_settings();
+            drop(s);
+            State::flush_settings_cell(hwnd, ptr);
             0
         }
         WM_TIMER if wp == 93 => {
@@ -1606,12 +1879,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 && matches!(s.config.design.as_str(), "orbit" | "disc" | "turntable")
             {
                 s.spin_angle = responsive::advance_spin(s.spin_angle, elapsed);
+                let mut frame_queued = s.frame_queued;
+                drop(s);
                 crate::motion::reclaim_stale_frame(
                     hwnd,
                     crate::motion::VSYNC_FRAME,
-                    &mut s.frame_queued,
+                    &mut frame_queued,
                 );
-                if !s.frame_queued {
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+                if !frame_queued {
                     InvalidateRect(hwnd, null(), 0);
                 }
             }
@@ -1622,12 +1900,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 && s.config.design == "coverflow"
                 && IsWindowVisible(hwnd) != 0
             {
+                let mut frame_queued = s.frame_queued;
+                drop(s);
                 crate::motion::reclaim_stale_frame(
                     hwnd,
                     crate::motion::VSYNC_FRAME,
-                    &mut s.frame_queued,
+                    &mut frame_queued,
                 );
-                if !s.frame_queued {
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+                if !frame_queued {
                     InvalidateRect(hwnd, null(), 0);
                 }
             } else {
@@ -1668,11 +1951,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         m if m == settings::NOTIFY => {
-            s.settings_changed();
+            drop(s);
+            State::settings_changed_cell(hwnd, ptr);
             0
         }
         m if m == crate::multi_monitor::WIDGET_SYNC_MESSAGE => {
-            s.reload_from_shared();
+            drop(s);
+            State::reload_from_shared_cell(hwnd, ptr);
             0
         }
         m if m == PEER_PLAYBACK_MSG => {
@@ -1681,7 +1966,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         m if m == PEER_COMMAND_MSG => {
             let cmds: Vec<_> = SHARED_PLAYBACK.with(|shared| {
-                let mut shared = shared.borrow_mut();
+                let Ok(mut shared) = shared.try_borrow_mut() else {
+                    return Vec::new();
+                };
                 if shared.owner == hwnd as usize {
                     shared.pending_cmds.drain(..).collect()
                 } else {
@@ -1732,7 +2019,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let (floating, inspect) = (s.config.floating, s.inspect);
             drop(s);
             crate::window::apply_floating_mode(hwnd, floating, inspect);
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            if let Some(mut s) = State::live_state(hwnd, ptr) {
                 let dpi = s.dpi;
                 let opacity = (s.config.opacity * 2.55) as u8;
                 crate::widget_interaction::sync_shadow(
@@ -1848,11 +2135,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 .find(|b| view::contains(b.rect, p))
                 .map(|b| b.action.clone());
             let pressed = s.pressed.take();
+            drop(s);
             ReleaseCapture();
             if pressed == Some(Action::Seek) {
-                s.commit_seek(p[0]);
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.commit_seek(p[0]);
+                }
             } else if pressed.is_some() && pressed == action {
-                s.activate(action.unwrap(), p[0]);
+                State::activate_cell(hwnd, ptr, action.unwrap(), p[0]);
             }
             InvalidateRect(hwnd, null(), 0);
             0
@@ -1863,12 +2153,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let st = &mut *s;
                 crate::widget_interaction::exit_size_move(hwnd, &mut st.moving, &mut st.resizing);
             }
+            drop(s);
             if msg == WM_CANCELMODE {
                 ReleaseCapture();
             }
             InvalidateRect(hwnd, null(), 0);
             // DefWindowProc must see cancellation of its native move/size loop.
-            drop(s);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_MOUSEWHEEL => {
@@ -1883,21 +2173,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 InvalidateRect(hwnd, null(), 0);
             } else if s.config.design == "coverflow" && s.playback.available {
                 if delta > 0 && s.playback.can_previous {
-                    s.activate(Action::Previous, 0.);
+                    drop(s);
+                    State::activate_cell(hwnd, ptr, Action::Previous, 0.);
                 } else if delta < 0 && s.playback.can_next {
-                    s.activate(Action::Next, 0.);
+                    drop(s);
+                    State::activate_cell(hwnd, ptr, Action::Next, 0.);
                 }
             }
             0
         }
         WM_KEYDOWN if wp == 0x1b => {
             s.pressed = None;
+            drop(s);
             ReleaseCapture();
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_KEYDOWN if wp == 0x20 => {
-            s.activate(Action::Toggle, 0.);
+            drop(s);
+            State::activate_cell(hwnd, ptr, Action::Toggle, 0.);
             0
         }
         WM_ENTERSIZEMOVE => {
@@ -1997,7 +2291,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
             let shared = s.glass.clone();
             if let Some(glass) = &mut s.local_glass {
-                glass.sync_from(&shared.borrow());
+                if let Ok(g) = shared.try_borrow() {
+                    glass.sync_from(&g);
+                }
             }
             if !s.moving && msg == WM_DISPLAYCHANGE {
                 s.frame = None;
@@ -2020,7 +2316,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if !moving {
                 let (dpi, clamped) =
                     crate::geometry::clamp_window_to_work(hwnd, model::MIN_SIZE, prev_dpi);
-                if let Ok(mut s) = (*ptr).try_borrow_mut() {
+                let settings_host = if let Some(mut s) = State::live_state(hwnd, ptr) {
                     if pre_dpi_changed || (s.dpi - dpi).abs() > 0.005 || clamped {
                         s.dpi = dpi;
                         s.frame = None;
@@ -2031,8 +2327,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         s.local_glass = None;
                         s.card_cache.clear();
                     }
-                    if let Some(host) = &mut s.settings {
-                        host.refit();
+                    s.settings.take()
+                } else {
+                    None
+                };
+                if let Some(mut host) = settings_host {
+                    host.refit();
+                    if let Some(mut s) = State::live_state(hwnd, ptr) {
+                        if s.settings.is_none() {
+                            s.settings = Some(host);
+                        } else {
+                            drop(s);
+                            drop(host);
+                        }
                     }
                 }
             }
@@ -2040,20 +2347,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_CLOSE => {
-            s.activate(Action::Close, 0.);
-            0
-        }
-        WM_NCDESTROY => {
-            if let Some(backend) = &s.backend {
-                backend.set_notify(null_mut(), 0);
-            }
-            if let Some(smtc) = &s.smtc {
-                smtc.set_notify(null_mut(), 0);
-            }
-            crate::gpu::remove_surface(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
+            State::hide_cell(&*ptr);
+            0
         }
         _ => {
             // WM_NCLBUTTONDOWN/WM_SYSCOMMAND can run a nested native move/size

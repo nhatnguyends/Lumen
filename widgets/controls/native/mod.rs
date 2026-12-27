@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::WM_MOUSELEAVE, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const SETTINGS: u32 = WM_APP + 170;
 const EDIT: u32 = WM_APP + 171;
@@ -72,6 +72,7 @@ struct Drag {
     bounds: RECT,
 }
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 struct State {
@@ -150,43 +151,25 @@ impl Host {
         if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let dpi = GetDpiForSystem() as f32 / 96.;
         if smoke {
-            glass.borrow_mut().refresh();
+            if let Ok(mut g) = glass.try_borrow_mut() {
+                g.refresh();
+            }
         }
         let mut work: RECT = zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
-        let w = (config.size[0] as f32 * dpi) as i32;
-        let h = (config.size[1] as f32 * dpi) as i32;
-        let p = config.position.unwrap_or([work.left + 48, work.top + 80]);
-        let mut bounds = RECT {
-            left: p[0],
-            top: p[1],
-            right: p[0] + w,
-            bottom: p[1] + h,
-        };
-        let mut info: MONITORINFO = zeroed();
-        info.cbSize = size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(
-            MonitorFromRect(&bounds, MONITOR_DEFAULTTONEAREST),
-            &mut info,
-        );
-        let min_px = [(160. * dpi).round() as i32, (112. * dpi).round() as i32];
-        let clamped = crate::geometry::clamp_rect_to_work(
-            [bounds.left, bounds.top, bounds.right, bounds.bottom],
-            [
-                info.rcWork.left,
-                info.rcWork.top,
-                info.rcWork.right,
-                info.rcWork.bottom,
-            ],
-            min_px,
+        let had_position = config.position.is_some();
+        let (bounds, dpi, clamped) = crate::geometry::resolve_startup_rect(
+            config.position,
+            [work.left + 48, work.top + 80],
+            config.size,
+            [160, 112],
         );
         let (left, top, w, h) = (
-            clamped[0],
-            clamped[1],
-            clamped[2] - clamped[0],
-            clamped[3] - clamped[1],
+            bounds.left,
+            bounds.top,
+            bounds.right - bounds.left,
+            bounds.bottom - bounds.top,
         );
         let mut state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
@@ -271,96 +254,161 @@ impl Host {
         if let Some(worker) = &state.borrow().worker {
             worker.set_notify(hwnd, SNAPSHOT_READY);
         }
-        let (live_dpi, _) = crate::geometry::clamp_window_to_work(hwnd, [160, 112], dpi);
+        let (live_dpi, live_clamped) = crate::geometry::clamp_window_to_work(hwnd, [160, 112], dpi);
         {
             let mut s = state.borrow_mut();
             s.dpi = live_dpi;
-            s.bounds();
+            if !had_position
+                || ((clamped || live_clamped)
+                    && !crate::multi_monitor::is_primary_displaced("controls"))
+            {
+                s.bounds();
+            }
         }
         if !smoke {
-            state.borrow().glass.borrow_mut().refresh_async(hwnd, WALLPAPER_READY);
+            if let Ok(mut g) = state.borrow().glass.try_borrow_mut() {
+                g.refresh_async(hwnd, WALLPAPER_READY);
+            }
         }
         SetWindowTextW(hwnd, wide("Lumen · Control Center").as_ptr());
-        Ok(Self { state })
+        Ok(Self { hwnd, state })
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub unsafe fn show(&mut self) {
-        let hwnd = self.hwnd();
-        {
-            let mut s = self.state.borrow_mut();
+        let hwnd = self.hwnd;
+        let (f, i) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             if !crate::multi_monitor::is_duplicate(hwnd) {
                 s.config.open = true;
                 s.save_local();
             }
             s.read();
             s.shadow = WindowShadow::new(hwnd);
-        }
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let (f, i) = {
-            let s = self.state.borrow();
             (s.config.floating, s.inspect)
         };
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         crate::window::apply_window_mode(hwnd, f, i);
         SetTimer(hwnd, 1, 200, None);
-        self.state.borrow_mut().paint();
+        State::paint_and_pace(&self.state);
         println!(
             "native-controls-ready pid={} runtime=rust",
             std::process::id()
         );
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().hide();
+        State::hide_cell(&self.state);
     }
     pub fn is_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd()) != 0 }
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
     pub unsafe fn show_settings(&mut self) {
         self.show();
-        self.state.borrow_mut().open_settings();
+        let (hwnd, glass, rows, surface, light, mut existing) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let rows = s.settings_rows();
+            let light = matches!(
+                s.config.design.as_str(),
+                "cloud" | "soft-violet" | "liquid-pastel"
+            );
+            let surface = if light {
+                rgb(229, 233, 232)
+            } else {
+                rgb(28, 32, 42)
+            };
+            (s.hwnd, s.glass.clone(), rows, surface, light, s.settings.take())
+        };
+        if existing.is_none() {
+            match settings_ui::Host::create(
+                hwnd,
+                "Control Center settings",
+                "Appearance and window preferences.",
+                glass,
+                rows.clone(),
+                SETTINGS,
+            ) {
+                Ok(ui) => existing = Some(ui),
+                Err(e) => {
+                    if let Ok(mut s) = self.state.try_borrow_mut() {
+                        s.error = e;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(ui) = &mut existing {
+            ui.set_surface(surface, light);
+            ui.set_rows(rows);
+            ui.show();
+        }
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if s.settings.is_none() {
+                s.settings = existing;
+            }
+        }
     }
     pub unsafe fn apply_common(&mut self, opacity: Option<f32>, floating: Option<bool>) {
-        let mut s = self.state.borrow_mut();
-        if let Some(v) = opacity {
-            s.config.opacity = v.clamp(0., 100.);
-        }
-        if let Some(v) = floating {
-            s.config.floating = v;
-        }
-        s.key.clear();
-        s.save();
-        let rows = s.settings_rows();
-        if let Some(ui) = &mut s.settings {
+        let hwnd = self.hwnd;
+        let (rows, mut settings, f, i) = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if let Some(v) = opacity {
+                s.config.opacity = v.clamp(0., 100.);
+            }
+            if let Some(v) = floating {
+                s.config.floating = v;
+            }
+            s.key.clear();
+            s.save();
+            let rows = s.settings_rows();
+            (rows, s.settings.take(), s.config.floating, s.inspect)
+        };
+        if let Some(ui) = &mut settings {
             ui.set_rows(rows);
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                if s.settings.is_none() {
+                    s.settings = settings;
+                }
+            }
         }
-        let hwnd = s.hwnd;
-        let f = s.config.floating;
-        let i = s.inspect;
-        drop(s);
         crate::window::apply_window_mode(hwnd, f, i);
         InvalidateRect(hwnd, null(), 0);
     }
     pub unsafe fn refresh(&mut self) {
-        let mut s = self.state.borrow_mut();
-        s.key.clear();
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
+        let hwnd = self.hwnd;
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.key.clear();
+        }
+        if IsWindowVisible(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
-            let mut s = self.state.borrow_mut();
-            if let Some(worker) = &s.worker {
-                worker.set_notify(null_mut(), 0);
-            }
-            s.settings.take();
-            s.editor.take();
-            s.chooser.take();
-            let hwnd = s.hwnd;
-            drop(s);
+            let hwnd = self.hwnd;
+            let taken = if let Ok(mut s) = self.state.try_borrow_mut() {
+                if let Some(worker) = &s.worker {
+                    worker.set_notify(null_mut(), 0);
+                }
+                Some((
+                    s.settings.take(),
+                    s.editor.take(),
+                    s.chooser.take(),
+                    s.manager_window.take(),
+                    s.shadow.take(),
+                ))
+            } else {
+                None
+            };
+            drop(taken);
             if IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
@@ -422,81 +470,120 @@ impl State {
             Err(e) => self.error = e,
         }
     }
-    unsafe fn reload_from_shared(&mut self) {
-        let Ok(mut loaded) = Config::load(&self.root) else {
-            return;
-        };
-        loaded.position = self.config.position;
-        loaded.size = self.config.size;
-        loaded.open = self.config.open;
-        let floating_changed = loaded.floating != self.config.floating;
-        let source_changed = loaded.controls.iter().any(|c| c.kind == Kind::Source)
-            != self.config.controls.iter().any(|c| c.kind == Kind::Source);
-        self.config = loaded;
-        self.frame = None;
-        self.backdrop = None;
-        self.fade_base = None;
-        self.key.clear();
-        self.moving = None;
-        if self.config.design != "compact"
-            || self
-                .picker
-                .is_some_and(|i| !self.config.controls.get(i).is_some_and(|c| c.kind.is_group()))
-        {
-            self.picker = None;
-            self.scroll = 0.;
-            self.scroll_target = 0.;
+    unsafe fn live_state(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+    ) -> Option<std::cell::RefMut<'static, State>> {
+        if IsWindow(hwnd) == 0 || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+            return None;
         }
-        self.candidates = self.catalog();
-        if source_changed {
-            self.read();
-        }
-        if floating_changed {
-            PostMessageW(self.hwnd, WM_APP + 175, 0, 0);
-        }
-        if let Some(ui) = &self.manager_window {
-            PostMessageW(ui.hwnd(), MANAGER_SYNC, 0, 0);
-        }
-        if self.editor.is_some() {
-            let rows = self.editor_rows();
-            if let Some(ui) = &mut self.editor {
-                ui.set_rows(rows);
+        (*ptr).try_borrow_mut().ok()
+    }
+    unsafe fn reload_from_shared_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let updates = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            let Ok(mut loaded) = Config::load(&s.root) else {
+                return;
+            };
+            loaded.position = s.config.position;
+            loaded.size = s.config.size;
+            loaded.open = s.config.open;
+            let floating_changed = loaded.floating != s.config.floating;
+            let source_changed = loaded.controls.iter().any(|c| c.kind == Kind::Source)
+                != s.config.controls.iter().any(|c| c.kind == Kind::Source);
+            s.config = loaded;
+            s.frame = None;
+            s.backdrop = None;
+            s.fade_base = None;
+            s.key.clear();
+            s.moving = None;
+            if s.config.design != "compact"
+                || s
+                    .picker
+                    .is_some_and(|i| !s.config.controls.get(i).is_some_and(|c| c.kind.is_group()))
+            {
+                s.picker = None;
+                s.scroll = 0.;
+                s.scroll_target = 0.;
             }
-        }
-        if self.settings.is_some() {
-            let rows = self.settings_rows();
-            let light = matches!(
-                self.config.design.as_str(),
-                "cloud" | "soft-violet" | "liquid-pastel"
-            );
-            if let Some(ui) = &mut self.settings {
-                ui.set_surface(
-                    if light {
-                        rgb(229, 233, 232)
-                    } else {
-                        rgb(28, 32, 42)
-                    },
-                    light,
+            s.candidates = s.catalog();
+            if source_changed {
+                s.read();
+            }
+            let mgr_hwnd = s.manager_window.as_ref().map(|ui| ui.hwnd());
+            let editor = s.editor.take().map(|ui| (ui, s.editor_rows()));
+            let settings = s.settings.take().map(|ui| {
+                let rows = s.settings_rows();
+                let light = matches!(
+                    s.config.design.as_str(),
+                    "cloud" | "soft-violet" | "liquid-pastel"
                 );
-                ui.set_rows(rows);
+                let surface = if light {
+                    rgb(229, 233, 232)
+                } else {
+                    rgb(28, 32, 42)
+                };
+                (ui, rows, surface, light)
+            });
+            (floating_changed, mgr_hwnd, editor, settings)
+        };
+        let (floating_changed, mgr_hwnd, editor, settings) = updates;
+        if floating_changed {
+            PostMessageW(hwnd, WM_APP + 175, 0, 0);
+        }
+        if let Some(mhwnd) = mgr_hwnd {
+            PostMessageW(mhwnd, MANAGER_SYNC, 0, 0);
+        }
+        let mut editor_back = None;
+        if let Some((mut ui, rows)) = editor {
+            ui.set_rows(rows);
+            editor_back = Some(ui);
+        }
+        let mut settings_back = None;
+        if let Some((mut ui, rows, surface, light)) = settings {
+            ui.set_surface(surface, light);
+            ui.set_rows(rows);
+            settings_back = Some(ui);
+        }
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if let Some(ui) = editor_back.take() {
+                if s.editor.is_none() {
+                    s.editor = Some(ui);
+                } else {
+                    drop(s);
+                    drop(ui);
+                }
             }
         }
-        InvalidateRect(self.hwnd, null(), 0);
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if let Some(ui) = settings_back.take() {
+                if s.settings.is_none() {
+                    s.settings = Some(ui);
+                } else {
+                    drop(s);
+                    drop(ui);
+                }
+            }
+        }
+        InvalidateRect(hwnd, null(), 0);
     }
     unsafe fn bounds(&mut self) {
-        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi)
-            || crate::multi_monitor::is_primary_displaced("controls")
-        {
+        self.dpi = crate::geometry::window_dpi(self.hwnd).max(1.);
+        if crate::multi_monitor::record_duplicate_bounds(self.hwnd, self.dpi) {
             return;
         }
-        let mut r: RECT = zeroed();
-        GetWindowRect(self.hwnd, &mut r);
-        self.config.position = Some([r.left, r.top]);
-        self.config.size = [
-            ((r.right - r.left) as f32 / self.dpi).round() as i32,
-            ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
-        ];
-        self.save_local();
+        if !crate::multi_monitor::is_primary_displaced("controls") {
+            let mut r: RECT = zeroed();
+            GetWindowRect(self.hwnd, &mut r);
+            self.config.position = Some([r.left, r.top]);
+            self.config.size = [
+                ((r.right - r.left) as f32 / self.dpi).round() as i32,
+                ((r.bottom - r.top) as f32 / self.dpi).round() as i32,
+            ];
+            self.save_local();
+        }
         crate::multi_monitor::record_primary_bounds(self.hwnd, "controls", self.dpi);
     }
     fn read(&mut self) {
@@ -511,7 +598,30 @@ impl State {
             }
         }
     }
-    unsafe fn drain_worker_snapshots(&mut self, visible: bool) {
+    unsafe fn drain_worker_snapshots_cell(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+        visible: bool,
+    ) {
+        let notify = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            s.drain_worker_snapshots_inner(visible)
+        };
+        if let Some((mgr_hwnd, invalidate)) = notify {
+            if let Some(mhwnd) = mgr_hwnd {
+                PostMessageW(mhwnd, MANAGER_SYNC, 0, 0);
+            }
+            if invalidate {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+    }
+    unsafe fn drain_worker_snapshots_inner(
+        &mut self,
+        visible: bool,
+    ) -> Option<(Option<HWND>, bool)> {
         let mut result = None;
         if let Some(worker) = &self.worker {
             worker.clear_notify_pending();
@@ -532,16 +642,14 @@ impl State {
                 }
                 self.command(next.control, next.value);
             }
+            let mut mgr_hwnd = None;
+            let mut invalidate = false;
             if self.snapshot != result {
                 self.snapshot = result;
                 self.sync_display_order();
                 self.candidates = self.catalog();
-                if let Some(ui) = &self.manager_window {
-                    PostMessageW(ui.hwnd(), MANAGER_SYNC, 0, 0);
-                }
-                if visible {
-                    InvalidateRect(self.hwnd, null(), 0);
-                }
+                mgr_hwnd = self.manager_window.as_ref().map(|ui| ui.hwnd());
+                invalidate = visible;
             }
             if was_empty
                 && (!self.snapshot.outputs.is_empty() || !self.snapshot.displays.is_empty())
@@ -559,6 +667,9 @@ impl State {
             if !self.pending {
                 SetTimer(self.hwnd, 1, 2500, None);
             }
+            Some((mgr_hwnd, invalidate))
+        } else {
+            None
         }
     }
     fn command(&mut self, c: Control, value: f32) {
@@ -583,6 +694,80 @@ impl State {
             unsafe {
                 SetTimer(self.hwnd, 1, 16, None);
             }
+        }
+    }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let (hwnd, was_visible, smoke, is_main, mut settings, mut editor, mut chooser, scroll_clock, hover_clock, shadow) = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            let hwnd = s.hwnd;
+            let was_visible = IsWindowVisible(hwnd) != 0;
+            if !crate::multi_monitor::is_duplicate(hwnd) {
+                s.config.open = false;
+                s.save_local();
+            }
+            s.pressed = None;
+            s.drag = None;
+            s.slider = None;
+            s.slider_anchor = None;
+            s.moving = None;
+            s.manager = false;
+            s.picker = None;
+            let settings = s.settings.take();
+            let editor = s.editor.take();
+            let chooser = s.chooser.take();
+            let scroll_clock = s.scroll_clock.take();
+            let hover_clock = s.hover_clock.take();
+            s.hover_motion.clear();
+            s.frame_queued = false;
+            s.frame = None;
+            s.backdrop = None;
+            s.fade_base = None;
+            let shadow = s.shadow.take();
+            s.button_lenses.clear();
+            s.icons.clear();
+            s.key.clear();
+            (
+                hwnd,
+                was_visible,
+                s.smoke,
+                s.manager_parent.is_null(),
+                settings,
+                editor,
+                chooser,
+                scroll_clock,
+                hover_clock,
+                shadow,
+            )
+        };
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        KillTimer(hwnd, 3);
+        crate::glass::set_resizing(hwnd, false);
+        ShowWindow(hwnd, SW_HIDE);
+        for ui in [&mut settings, &mut editor, &mut chooser]
+            .into_iter()
+            .flatten()
+        {
+            ui.hide();
+        }
+        if let Ok(mut s) = cell.try_borrow_mut() {
+            if s.settings.is_none() {
+                s.settings = settings;
+            }
+            if s.editor.is_none() {
+                s.editor = editor;
+            }
+            if s.chooser.is_none() {
+                s.chooser = chooser;
+            }
+        }
+        drop(scroll_clock);
+        drop(hover_clock);
+        drop(shadow);
+        if was_visible && !smoke && is_main {
+            crate::multi_monitor::request_hide_widget("controls");
         }
     }
     unsafe fn hide(&mut self) {
@@ -694,36 +879,59 @@ impl State {
             Row::note("All controls run natively. Changes apply only on release."),
         ]
     }
-    unsafe fn open_settings(&mut self) {
-        let rows = self.settings_rows();
-        if self.settings.is_none() {
-            match settings_ui::Host::create(
-                self.hwnd,
-                "Control Center settings",
-                "Appearance and window preferences.",
-                self.glass.clone(),
-                rows.clone(),
-                SETTINGS,
-            ) {
-                Ok(ui) => self.settings = Some(ui),
-                Err(e) => self.error = e,
-            }
-        }
-        if let Some(ui) = &mut self.settings {
-            let light = matches!(
-                self.config.design.as_str(),
-                "cloud" | "soft-violet" | "liquid-pastel"
-            );
-            ui.set_surface(
-                if light {
+    unsafe fn open_settings_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some((glass, rows, surface, light, existing)) =
+            Self::live_state(hwnd, ptr).map(|mut s| {
+                let rows = s.settings_rows();
+                let light = matches!(
+                    s.config.design.as_str(),
+                    "cloud" | "soft-violet" | "liquid-pastel"
+                );
+                let surface = if light {
                     rgb(229, 233, 232)
                 } else {
                     rgb(28, 32, 42)
-                },
-                light,
-            );
-            ui.set_rows(rows);
-            ui.show();
+                };
+                (
+                    s.glass.clone(),
+                    rows,
+                    surface,
+                    light,
+                    s.settings.take(),
+                )
+            })
+        else {
+            return;
+        };
+        let mut ui = match existing {
+            Some(ui) => ui,
+            None => match settings_ui::Host::create(
+                hwnd,
+                "Control Center settings",
+                "Appearance and window preferences.",
+                glass,
+                rows.clone(),
+                SETTINGS,
+            ) {
+                Ok(ui) => ui,
+                Err(e) => {
+                    if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                        s.error = e;
+                    }
+                    return;
+                }
+            },
+        };
+        ui.set_surface(surface, light);
+        ui.set_rows(rows);
+        ui.show();
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if s.settings.is_none() {
+                s.settings = Some(ui);
+            } else {
+                drop(s);
+                drop(ui);
+            }
         }
     }
     fn editor_rows(&self) -> Vec<Row> {
@@ -751,6 +959,24 @@ impl State {
         ));
         rows
     }
+    unsafe fn open_editor_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let hide_child = {
+            let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                return;
+            };
+            if !s.manager_parent.is_null() {
+                true
+            } else {
+                s.editing = !s.editing;
+                s.moving = None;
+                s.read();
+                false
+            }
+        };
+        if hide_child {
+            Self::hide_cell(&*ptr);
+        }
+    }
     unsafe fn open_editor(&mut self) {
         if !self.manager_parent.is_null() {
             self.hide();
@@ -760,20 +986,110 @@ impl State {
         self.moving = None;
         self.read();
     }
+    unsafe fn open_manager_cell(hwnd: HWND, ptr: *const RefCell<State>) {
+        let Some((root, glass, config, snapshot, candidates, dpi, existing)) =
+            Self::live_state(hwnd, ptr).map(|mut s| {
+                s.candidates = s.catalog();
+                (
+                    s.root.clone(),
+                    s.glass.clone(),
+                    s.config.clone(),
+                    s.snapshot.clone(),
+                    s.candidates.clone(),
+                    s.dpi,
+                    s.manager_window.take(),
+                )
+            })
+        else {
+            return;
+        };
+        let mut ui = match existing {
+            Some(ui) => ui,
+            None => match Host::create(&root, glass, true, true) {
+                Ok(host) => {
+                    let child_hwnd = if let Ok(mut child) = host.state.try_borrow_mut() {
+                        child.manager_parent = hwnd;
+                        child.manager = true;
+                        child.config = config.clone();
+                        child.config.floating = true;
+                        child.snapshot = snapshot.clone();
+                        child.candidates = candidates.clone();
+                        Some(child.hwnd)
+                    } else {
+                        None
+                    };
+                    if let Some(child_hwnd) = child_hwnd {
+                        SetWindowLongPtrW(child_hwnd, GWLP_HWNDPARENT, hwnd as isize);
+                        let style = GetWindowLongPtrW(child_hwnd, GWL_EXSTYLE);
+                        SetWindowLongPtrW(
+                            child_hwnd,
+                            GWL_EXSTYLE,
+                            (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize,
+                        );
+                        let mut work: RECT = zeroed();
+                        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut _ as _, 0);
+                        let width = (620. * dpi).min((work.right - work.left) as f32) as i32;
+                        let height = (540. * dpi).min((work.bottom - work.top) as f32) as i32;
+                        SetWindowPos(
+                            child_hwnd,
+                            null_mut(),
+                            work.left + (work.right - work.left - width) / 2,
+                            work.top + (work.bottom - work.top - height) / 2,
+                            width,
+                            height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    Box::new(host)
+                }
+                Err(e) => {
+                    if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                        s.error = e;
+                    }
+                    return;
+                }
+            },
+        };
+        if let Ok(mut child) = ui.state.try_borrow_mut() {
+            child.manager = true;
+            child.config.controls = config.controls;
+            child.config.floating = true;
+            child.snapshot = snapshot;
+            child.candidates = candidates;
+            child.scroll = 0.;
+            child.scroll_target = 0.;
+            child.manager_query.clear();
+        }
+        ui.show();
+        let child_hwnd = ui.hwnd();
+        if IsWindow(child_hwnd) != 0 {
+            SetForegroundWindow(child_hwnd);
+        }
+        if let Some(mut s) = Self::live_state(hwnd, ptr) {
+            if s.manager_window.is_none() {
+                s.manager_window = Some(ui);
+            } else {
+                drop(s);
+                drop(ui);
+            }
+        }
+    }
+    #[cfg(test)]
     unsafe fn open_manager(&mut self) {
         self.candidates = self.catalog();
         if self.manager_window.is_none() {
             match Host::create(&self.root, self.glass.clone(), true, true) {
                 Ok(host) => {
-                    let mut child = host.state.borrow_mut();
-                    child.manager_parent = self.hwnd;
-                    child.manager = true;
-                    child.config = self.config.clone();
-                    child.config.floating = true;
-                    child.snapshot = self.snapshot.clone();
-                    child.candidates = self.candidates.clone();
-                    let hwnd = child.hwnd;
-                    drop(child);
+                    let hwnd = {
+                        let mut child = host.state.borrow_mut();
+                        child.manager_parent = self.hwnd;
+                        child.manager = true;
+                        child.config = self.config.clone();
+                        child.config.floating = true;
+                        child.snapshot = self.snapshot.clone();
+                        child.candidates = self.candidates.clone();
+                        child.hwnd
+                    };
                     SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, self.hwnd as isize);
                     let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
                     SetWindowLongPtrW(
@@ -801,8 +1117,7 @@ impl State {
             }
         }
         if let Some(ui) = &mut self.manager_window {
-            {
-                let mut child = ui.state.borrow_mut();
+            if let Ok(mut child) = ui.state.try_borrow_mut() {
                 child.manager = true;
                 child.config.controls = self.config.controls.clone();
                 child.config.floating = true;
@@ -850,59 +1165,151 @@ impl State {
         }
         out
     }
-    unsafe fn open_chooser(&mut self, index: Option<usize>) {
-        self.choosing = index;
-        self.adding = index.is_none();
-        self.candidates = if let Some(index) = index {
-            let c = &self.config.controls[index];
-            let kind = c.kind;
-            (if kind.is_input() {
-                &self.snapshot.inputs
+    unsafe fn open_chooser_cell(
+        hwnd: HWND,
+        ptr: *const RefCell<State>,
+        index: Option<usize>,
+    ) {
+        let Some((title, glass, rows, old_chooser)) = Self::live_state(hwnd, ptr).map(|mut s| {
+            s.choosing = index;
+            s.adding = index.is_none();
+            s.candidates = if let Some(index) = index {
+                let c = &s.config.controls[index];
+                let kind = c.kind;
+                (if kind.is_input() {
+                    &s.snapshot.inputs
+                } else {
+                    &s.snapshot.outputs
+                })
+                .iter()
+                .map(|d| Control {
+                    id: c.id.clone(),
+                    kind,
+                    target: d.id.clone(),
+                    label: clean_device_name(&d.name),
+                })
+                .collect()
             } else {
-                &self.snapshot.outputs
-            })
-            .iter()
-            .map(|d| Control {
-                id: c.id.clone(),
-                kind,
-                target: d.id.clone(),
-                label: clean_device_name(&d.name),
-            })
-            .collect()
-        } else {
-            self.catalog()
-        };
-        let mut rows = vec![Row::section(if self.adding {
-            "Available controls"
-        } else {
-            "Choose device"
-        })];
-        for (i, c) in self.candidates.iter().enumerate() {
-            rows.push(Row::button(1000 + i as u32, &c.label));
-        }
-        if self.candidates.is_empty() {
-            rows.push(Row::note(
-                "No connected devices found. Refresh after connecting a device.",
-            ));
-        }
-        self.chooser.take();
-        match settings_ui::Host::create(
-            self.hwnd,
-            if self.adding {
+                s.catalog()
+            };
+            let mut rows = vec![Row::section(if s.adding {
+                "Available controls"
+            } else {
+                "Choose device"
+            })];
+            for (i, c) in s.candidates.iter().enumerate() {
+                rows.push(Row::button(1000 + i as u32, &c.label));
+            }
+            if s.candidates.is_empty() {
+                rows.push(Row::note(
+                    "No connected devices found. Refresh after connecting a device.",
+                ));
+            }
+            let title = if s.adding {
                 "Add control"
             } else {
                 "Choose audio device"
-            },
+            };
+            (title, s.glass.clone(), rows, s.chooser.take())
+        }) else {
+            return;
+        };
+        drop(old_chooser);
+        match settings_ui::Host::create(
+            hwnd,
+            title,
             "Select an item below.",
-            self.glass.clone(),
+            glass,
             rows,
             CHOOSE,
         ) {
             Ok(mut ui) => {
                 ui.show();
-                self.chooser = Some(ui)
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    if s.chooser.is_none() {
+                        s.chooser = Some(ui);
+                    } else {
+                        drop(s);
+                        drop(ui);
+                    }
+                }
             }
-            Err(e) => self.error = e,
+            Err(e) => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.error = e;
+                }
+            }
+        }
+    }
+    unsafe fn activate_cell(hwnd: HWND, ptr: *const RefCell<State>, a: Action) {
+        match a {
+            Action::Settings => {
+                let parent = Self::live_state(hwnd, ptr).map(|s| s.manager_parent);
+                match parent {
+                    Some(p) if p.is_null() => Self::open_settings_cell(hwnd, ptr),
+                    Some(p) => {
+                        PostMessageW(p, MANAGER_SETTINGS, 0, 0);
+                    }
+                    None => {}
+                }
+            }
+            Action::Hide => {
+                let hide = {
+                    let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                        return;
+                    };
+                    if !s.manager_parent.is_null() {
+                        true
+                    } else if s.manager {
+                        s.manager = false;
+                        s.scroll = 0.;
+                        s.scroll_target = 0.;
+                        false
+                    } else if s.picker.is_some() {
+                        s.picker = None;
+                        s.scroll = 0.;
+                        s.scroll_target = 0.;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if hide {
+                    Self::hide_cell(&*ptr);
+                }
+            }
+            Action::Back => {
+                let hide = {
+                    let Some(mut s) = Self::live_state(hwnd, ptr) else {
+                        return;
+                    };
+                    if !s.manager_parent.is_null() {
+                        true
+                    } else if s.manager {
+                        s.manager = false;
+                        s.scroll = 0.;
+                        s.scroll_target = 0.;
+                        false
+                    } else if s.picker.is_some() {
+                        s.picker = None;
+                        s.scroll = 0.;
+                        s.scroll_target = 0.;
+                        false
+                    } else {
+                        false
+                    }
+                };
+                if hide {
+                    Self::hide_cell(&*ptr);
+                }
+            }
+            Action::Edit => Self::open_editor_cell(hwnd, ptr),
+            Action::Add => Self::open_manager_cell(hwnd, ptr),
+            other => {
+                if let Some(mut s) = Self::live_state(hwnd, ptr) {
+                    s.activate(other);
+                }
+            }
         }
     }
     unsafe fn activate(&mut self, a: Action) {
@@ -914,7 +1321,7 @@ impl State {
             }
             Action::Settings => {
                 if self.manager_parent.is_null() {
-                    self.open_settings();
+                    PostMessageW(self.hwnd, MANAGER_SETTINGS, 0, 0);
                 } else {
                     PostMessageW(self.manager_parent, MANAGER_SETTINGS, 0, 0);
                 }
@@ -951,8 +1358,11 @@ impl State {
                     self.scroll_target = 0.;
                 }
             }
-            Action::Edit => self.open_editor(),
-            Action::Add => self.open_manager(),
+            Action::Edit => Self::open_editor(self),
+            Action::Add => {
+                #[cfg(test)]
+                self.open_manager();
+            }
             Action::Candidate(i) => {
                 if !self.manager_parent.is_null() {
                     PostMessageW(self.manager_parent, MANAGER_TOGGLE, i, 0);
@@ -1433,7 +1843,30 @@ impl State {
             }
         }
     }
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+    unsafe fn paint_and_pace(cell: &RefCell<State>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+    unsafe fn paint_inner(&mut self) -> Option<std::time::Instant> {
         self.sync_display_order();
         let frame_started = Instant::now();
         let mut ps = zeroed();
@@ -1449,10 +1882,15 @@ impl State {
             .or_else(|| Buffer::new(r.right, r.bottom, self.dpi, 30.))
         else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
         let pos = crate::fusion::window_rect(self.hwnd);
         let frosted = crate::glass::frosted_glass();
+        let (glass_rev, glass_accent) = self
+            .glass
+            .try_borrow()
+            .map(|g| (g.revision(), g.wallpaper_accent_for(self.hwnd)))
+            .unwrap_or((0, 0x24201e));
         let key = format!(
             "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             if frosted { pos.left } else { 0 },
@@ -1460,7 +1898,7 @@ impl State {
             w,
             h,
             self.dpi,
-            self.glass.borrow().revision(),
+            glass_rev,
             crate::fusion::revision(self.hwnd),
             self.config.design,
             frosted,
@@ -1491,13 +1929,15 @@ impl State {
             FillRect(frame.dc, &r, brush);
             DeleteObject(brush);
             if frosted {
-                self.glass.borrow().draw_blended(
-                    frame.dc,
-                    self.hwnd,
-                    r.right,
-                    r.bottom,
-                    (self.config.frost_strength * 2.55).round() as u8,
-                );
+                if let Ok(g) = self.glass.try_borrow() {
+                    g.draw_blended(
+                        frame.dc,
+                        self.hwnd,
+                        r.right,
+                        r.bottom,
+                        (self.config.frost_strength * 2.55).round() as u8,
+                    );
+                }
             }
             let fused = crate::fusion::fused(self.hwnd);
             let pane = [0., 0., w, h];
@@ -1507,10 +1947,7 @@ impl State {
             } else {
                 1.
             };
-            let palette_fallback = crate::surface::color(
-                &self.config.palette,
-                self.glass.borrow().wallpaper_accent_for(self.hwnd),
-            );
+            let palette_fallback = crate::surface::color(&self.config.palette, glass_accent);
             let hwnd = self.hwnd;
             frame.paint_frosted_chrome_for(hwnd, frosted, |chrome_dc| {
                 let c = Canvas::new(chrome_dc, self.dpi);
@@ -1576,12 +2013,9 @@ impl State {
         } else if self.config.design == "cloud" {
             crate::accent::vivid(rgb(66, 186, 198))
         } else if self.config.palette == crate::accent::THEME {
-            self.glass.borrow().wallpaper_accent_for(self.hwnd)
+            glass_accent
         } else {
-            crate::accent::vivid(crate::surface::color(
-                &self.config.palette,
-                self.glass.borrow().wallpaper_accent_for(self.hwnd),
-            ))
+            crate::accent::vivid(crate::surface::color(&self.config.palette, glass_accent))
         };
         self.picker = None;
         let compact_expanded = self.config.design == "compact" && !self.manager;
@@ -3423,16 +3857,9 @@ impl State {
             }
         }
         EndPaint(self.hwnd, &ps);
-        if IsWindowVisible(self.hwnd) != 0
-            && (self.scroll_clock.is_some() || self.hover_clock.is_some())
-        {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
-        }
+        (IsWindowVisible(self.hwnd) != 0
+            && (self.scroll_clock.is_some() || self.hover_clock.is_some()))
+        .then_some(frame_started)
     }
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -3445,25 +3872,53 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
+    if msg == WM_NCDESTROY {
+        if let Ok(s) = (*ptr).try_borrow() {
+            if let Some(worker) = &s.worker {
+                worker.set_notify(null_mut(), 0);
+            }
+        }
+        KillTimer(hwnd, 3);
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        crate::gpu::remove_surface(hwnd);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
     let Ok(mut s) = (*ptr).try_borrow_mut() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
     match msg {
         WM_PAINT => {
-            s.paint();
+            let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+            drop(s);
+            if let Some((frame_started, mut frame_queued)) = pace {
+                crate::motion::pace_vsync(
+                    hwnd,
+                    frame_started,
+                    &mut frame_queued,
+                    crate::motion::VSYNC_FRAME,
+                );
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+            }
             0
         }
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
-            s.hide();
+            drop(s);
+            State::hide_cell(&*ptr);
             0
         }
         MANAGER_SETTINGS => {
-            s.open_settings();
+            drop(s);
+            State::open_settings_cell(hwnd, ptr);
             0
         }
         MANAGER_TOGGLE => {
-            s.activate(Action::Candidate(wp));
+            drop(s);
+            State::activate_cell(hwnd, ptr, Action::Candidate(wp));
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -3483,112 +3938,167 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         m if m == crate::multi_monitor::WIDGET_SYNC_MESSAGE => {
-            s.reload_from_shared();
+            drop(s);
+            State::reload_from_shared_cell(hwnd, ptr);
             0
         }
         SETTINGS => {
-            let changes = s
-                .settings
-                .as_mut()
-                .map(|u| u.take_changes())
-                .unwrap_or_default();
-            for change in changes {
-                match (change.id, change.value) {
-                    (1, Value::Bool(v)) => s.config.frosted = v,
-                    (2, Value::Number(v)) => s.config.tint = v.clamp(0., 100.),
-                    (3, Value::Number(v)) => s.config.frost_strength = v.clamp(0., 100.),
-                    (4, Value::Number(v)) => {
-                        s.config.blur = v.clamp(0., 80.);
-                    }
-                    (5, Value::Number(v)) => s.config.opacity = v.clamp(0., 100.),
-                    (6, Value::Choice(v)) if crate::surface::valid(&v) => {
-                        s.config.palette = crate::surface::normalize(&v).unwrap_or(v)
-                    }
-                    (7, Value::Choice(v))
-                        if matches!(
-                            v.as_str(),
-                            "lumen" | "cloud" | "soft-violet" | "liquid-pastel" | "compact"
-                        ) =>
-                    {
-                        s.config.design = v;
-                        if s.config.design != "compact" {
-                            s.picker = None;
+            let mut ui = s.settings.take();
+            drop(s);
+            let changes = ui.as_mut().map(|u| u.take_changes()).unwrap_or_default();
+            let open_editor = if let Some(mut s) = State::live_state(hwnd, ptr) {
+                let mut open_editor = false;
+                for change in changes {
+                    match (change.id, change.value) {
+                        (1, Value::Bool(v)) => s.config.frosted = v,
+                        (2, Value::Number(v)) => s.config.tint = v.clamp(0., 100.),
+                        (3, Value::Number(v)) => s.config.frost_strength = v.clamp(0., 100.),
+                        (4, Value::Number(v)) => {
+                            s.config.blur = v.clamp(0., 80.);
                         }
+                        (5, Value::Number(v)) => s.config.opacity = v.clamp(0., 100.),
+                        (6, Value::Choice(v)) if crate::surface::valid(&v) => {
+                            s.config.palette = crate::surface::normalize(&v).unwrap_or(v)
+                        }
+                        (7, Value::Choice(v))
+                            if matches!(
+                                v.as_str(),
+                                "lumen" | "cloud" | "soft-violet" | "liquid-pastel" | "compact"
+                            ) =>
+                        {
+                            s.config.design = v;
+                            if s.config.design != "compact" {
+                                s.picker = None;
+                            }
+                        }
+                        (8, Value::Bool(v)) => {
+                            s.config.floating = v;
+                            PostMessageW(hwnd, WM_APP + 175, 0, 0);
+                        }
+                        (9, Value::Action) => open_editor = true,
+                        _ => {}
                     }
-                    (8, Value::Bool(v)) => {
-                        s.config.floating = v;
-                        PostMessageW(hwnd, WM_APP + 175, 0, 0);
-                    }
-                    (9, Value::Action) => s.open_editor(),
-                    _ => {}
                 }
+                if s.settings.is_none() {
+                    s.settings = ui.take();
+                }
+                open_editor
+            } else {
+                false
+            };
+            drop(ui);
+            if open_editor {
+                State::open_editor_cell(hwnd, ptr);
             }
             SetTimer(hwnd, 99, 180, None);
             InvalidateRect(hwnd, null(), 0);
             0
         }
         EDIT => {
-            let changes = s
-                .editor
-                .as_mut()
-                .map(|u| u.take_changes())
-                .unwrap_or_default();
-            for c in changes {
-                match (c.id, c.value) {
-                    (1, Value::Action) => s.open_chooser(None),
-                    (id, Value::Choice(action)) if id >= 2000 => {
-                        let i = (id - 2000) as usize;
-                        if i < s.config.controls.len() {
-                            match action.as_str() {
-                                "up" if i > 0 => s.config.controls.swap(i, i - 1),
-                                "down" if i + 1 < s.config.controls.len() => {
-                                    s.config.controls.swap(i, i + 1)
+            let mut ui = s.editor.take();
+            drop(s);
+            let changes = ui.as_mut().map(|u| u.take_changes()).unwrap_or_default();
+            let (open_chooser, rows) = if let Some(mut s) = State::live_state(hwnd, ptr) {
+                let mut open_chooser = false;
+                for c in changes {
+                    match (c.id, c.value) {
+                        (1, Value::Action) => open_chooser = true,
+                        (id, Value::Choice(action)) if id >= 2000 => {
+                            let i = (id - 2000) as usize;
+                            if i < s.config.controls.len() {
+                                match action.as_str() {
+                                    "up" if i > 0 => s.config.controls.swap(i, i - 1),
+                                    "down" if i + 1 < s.config.controls.len() => {
+                                        s.config.controls.swap(i, i + 1)
+                                    }
+                                    "remove" => {
+                                        s.config.controls.remove(i);
+                                    }
+                                    "rename" => {
+                                        PostMessageW(hwnd, RENAME, i, 0);
+                                    }
+                                    _ => {}
                                 }
-                                "remove" => {
-                                    s.config.controls.remove(i);
-                                }
-                                "rename" => {
-                                    PostMessageW(hwnd, RENAME, i, 0);
-                                }
-                                _ => {}
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                s.save();
+                (open_chooser, Some(s.editor_rows()))
+            } else {
+                (false, None)
+            };
+            if let (Some(u), Some(rows)) = (&mut ui, rows) {
+                u.set_rows(rows);
+            }
+            if let Some(ui) = ui {
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.editor.is_none() {
+                        s.editor = Some(ui);
+                    } else {
+                        drop(s);
+                        drop(ui);
+                    }
                 }
             }
-            s.save();
-            let rows = s.editor_rows();
-            if let Some(ui) = &mut s.editor {
-                ui.set_rows(rows);
+            if open_chooser {
+                State::open_chooser_cell(hwnd, ptr, None);
             }
             InvalidateRect(hwnd, null(), 0);
             0
         }
         CHOOSE => {
-            let changes = s
-                .chooser
-                .as_mut()
-                .map(|u| u.take_changes())
-                .unwrap_or_default();
-            for c in changes {
-                if let (id, Value::Action) = (c.id, c.value) {
-                    if id >= 1000 {
-                        if let Some(c) = s.candidates.get((id - 1000) as usize).cloned() {
-                            if s.adding {
-                                s.config.add(c.kind, c.target, c.label);
-                                s.save();
-                                let rows = s.editor_rows();
-                                if let Some(ui) = &mut s.editor {
-                                    ui.set_rows(rows);
+            let mut ui = s.chooser.take();
+            drop(s);
+            let changes = ui.as_mut().map(|u| u.take_changes()).unwrap_or_default();
+            let (editor_update, hide_chooser) = if let Some(mut s) = State::live_state(hwnd, ptr) {
+                let mut hide_chooser = false;
+                let mut editor_rows = None;
+                for c in changes {
+                    if let (id, Value::Action) = (c.id, c.value) {
+                        if id >= 1000 {
+                            if let Some(c) = s.candidates.get((id - 1000) as usize).cloned() {
+                                if s.adding {
+                                    s.config.add(c.kind, c.target, c.label);
+                                    s.save();
+                                    editor_rows = Some(s.editor_rows());
+                                } else {
+                                    s.command(c, 1.);
                                 }
-                            } else {
-                                s.command(c, 1.);
-                            }
-                            if let Some(ui) = &mut s.chooser {
-                                ui.hide();
+                                hide_chooser = true;
                             }
                         }
+                    }
+                }
+                let editor_ui = editor_rows.and_then(|rows| s.editor.take().map(|e| (e, rows)));
+                (editor_ui, hide_chooser)
+            } else {
+                (None, false)
+            };
+            if let Some((mut editor_ui, rows)) = editor_update {
+                editor_ui.set_rows(rows);
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.editor.is_none() {
+                        s.editor = Some(editor_ui);
+                    } else {
+                        drop(s);
+                        drop(editor_ui);
+                    }
+                }
+            }
+            if hide_chooser {
+                if let Some(u) = &mut ui {
+                    u.hide();
+                }
+            }
+            if let Some(ui) = ui {
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.chooser.is_none() {
+                        s.chooser = Some(ui);
+                    } else {
+                        drop(s);
+                        drop(ui);
                     }
                 }
             }
@@ -3601,7 +4111,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             drop(s);
             if let Some(c) = original {
                 if let Some(label) = crate::text_prompt::choose(owner, "Rename control", &c.label) {
-                    if let Ok(mut s) = (*ptr).try_borrow_mut() {
+                    let editor_update = if let Some(mut s) = State::live_state(hwnd, ptr) {
                         if let Some(item) =
                             s.config.controls.iter_mut().find(|item| item.id == c.id)
                         {
@@ -3609,25 +4119,39 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         s.save();
                         let rows = s.editor_rows();
-                        if let Some(ui) = &mut s.editor {
-                            ui.set_rows(rows);
+                        s.editor.take().map(|ui| (ui, rows))
+                    } else {
+                        None
+                    };
+                    if let Some((mut ui, rows)) = editor_update {
+                        ui.set_rows(rows);
+                        if let Some(mut s) = State::live_state(hwnd, ptr) {
+                            if s.editor.is_none() {
+                                s.editor = Some(ui);
+                            } else {
+                                drop(s);
+                                drop(ui);
+                            }
                         }
-                        InvalidateRect(hwnd, null(), 0);
                     }
+                    InvalidateRect(hwnd, null(), 0);
                 }
             }
             0
         }
         m if m == WALLPAPER_READY => {
-            if s.glass.borrow_mut().finish_async() {
+            if s.glass.try_borrow_mut().is_ok_and(|mut g| g.finish_async()) {
                 s.key.clear();
+                drop(s);
+                crate::multi_monitor::notify_glass_ready();
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         m if m == SNAPSHOT_READY => {
             let visible = IsWindowVisible(hwnd) != 0;
-            s.drain_worker_snapshots(visible);
+            drop(s);
+            State::drain_worker_snapshots_cell(hwnd, ptr, visible);
             0
         }
         m if m == WM_APP + 174 => {
@@ -3905,23 +4429,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             crate::glass::set_resizing(hwnd, false);
             let action = s.pressed.take();
             let moving = s.moving.take();
+            drop(s);
             ReleaseCapture();
             if let Some((from, _, to, true)) = moving {
-                if from != to && from < s.config.controls.len() && to < s.config.controls.len() {
-                    let c = s.config.controls.remove(from);
-                    s.config.controls.insert(to, c);
-                    s.save();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if from != to && from < s.config.controls.len() && to < s.config.controls.len()
+                    {
+                        let c = s.config.controls.remove(from);
+                        s.config.controls.insert(to, c);
+                        s.save();
+                    }
                 }
             } else if drag {
-                s.key.clear();
-                s.bounds();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    s.key.clear();
+                    s.bounds();
+                }
             } else if let Some((i, value)) = slider {
-                if let Some(c) = s.config.controls.get(i).cloned() {
-                    s.command(c, value);
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if let Some(c) = s.config.controls.get(i).cloned() {
+                        s.command(c, value);
+                    }
                 }
             } else if let Some(a) = action {
-                if s.hit(point(lp)) == Some(a) {
-                    s.activate(a);
+                let hit_match =
+                    State::live_state(hwnd, ptr).is_some_and(|s| s.hit(point(lp)) == Some(a));
+                if hit_match {
+                    State::activate_cell(hwnd, ptr, a);
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -3939,6 +4473,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.bounds();
             }
             if msg == WM_CANCELMODE {
+                drop(s);
                 ReleaseCapture();
             }
             InvalidateRect(hwnd, null(), 0);
@@ -3985,19 +4520,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.slider = None;
             s.slider_anchor = None;
             s.pressed = None;
-            ReleaseCapture();
-            if s.manager && !s.manager_parent.is_null() {
-                s.hide();
+            let next_action = if s.manager && !s.manager_parent.is_null() {
+                1
             } else if s.manager {
                 s.manager = false;
                 s.scroll = 0.;
                 s.scroll_target = 0.;
+                0
             } else if s.picker.is_some() {
                 s.picker = None;
                 s.scroll = 0.;
                 s.scroll_target = 0.;
+                0
             } else if s.editing {
-                s.open_editor();
+                2
+            } else {
+                0
+            };
+            drop(s);
+            ReleaseCapture();
+            if next_action == 1 {
+                State::hide_cell(&*ptr);
+            } else if next_action == 2 {
+                State::open_editor_cell(hwnd, ptr);
             }
             InvalidateRect(hwnd, null(), 0);
             0
@@ -4013,11 +4558,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == 3 => {
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return 0;
+            };
+            s.frame_queued = frame_queued;
             if s.frame_queued {
                 return 0;
             }
@@ -4032,11 +4583,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == 2 => {
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
+            let Some(mut s) = State::live_state(hwnd, ptr) else {
+                return 0;
+            };
+            s.frame_queued = frame_queued;
             if s.frame_queued {
                 return 0;
             }
@@ -4086,23 +4643,35 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp == 1 => {
             let visible = IsWindowVisible(hwnd) != 0;
-            s.drain_worker_snapshots(visible);
-            let poll_due = s.last_poll.elapsed() >= Duration::from_millis(2400);
-            if visible && poll_due {
-                if s.slider.is_none() {
+            drop(s);
+            State::drain_worker_snapshots_cell(hwnd, ptr, visible);
+            let should_pin = if let Some(mut s) = State::live_state(hwnd, ptr) {
+                let poll_due = s.last_poll.elapsed() >= Duration::from_millis(2400);
+                if visible && poll_due && s.slider.is_none() {
                     s.read();
                 }
-            }
-            if !s.pending {
-                SetTimer(hwnd, 1, 2500, None);
-            }
-            if visible && poll_due && !s.inspect && !s.config.floating {
+                let pending = s.pending;
+                let inspect = s.inspect;
+                let floating = s.config.floating;
                 drop(s);
+                if !pending {
+                    SetTimer(hwnd, 1, 2500, None);
+                }
+                visible && poll_due && !inspect && !floating
+            } else {
+                false
+            };
+            if should_pin {
                 crate::window::pin_to_desktop(hwnd);
             }
             0
         }
         WM_SIZE => {
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_EXITSIZEMOVE => {
+            s.bounds();
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -4146,9 +4715,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 r.bottom - r.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
-                if let Some(host) = &mut s.settings {
-                    host.refit();
+            let settings_host = State::live_state(hwnd, ptr).and_then(|mut s| s.settings.take());
+            if let Some(mut host) = settings_host {
+                host.refit();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.settings.is_none() {
+                        s.settings = Some(host);
+                    } else {
+                        drop(s);
+                        drop(host);
+                    }
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -4167,31 +4743,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.dpi = live_dpi;
             drop(s);
             let (dpi, changed) = crate::geometry::clamp_window_to_work(hwnd, [160, 112], prev_dpi);
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            let settings_host = if let Some(mut s) = State::live_state(hwnd, ptr) {
                 s.dpi = dpi;
                 if pre_dpi_changed || changed {
                     s.frame = None;
                     s.backdrop = None;
                     s.key.clear();
                 }
-                if let Some(host) = &mut s.settings {
-                    host.refit();
+                s.settings.take()
+            } else {
+                None
+            };
+            if let Some(mut host) = settings_host {
+                host.refit();
+                if let Some(mut s) = State::live_state(hwnd, ptr) {
+                    if s.settings.is_none() {
+                        s.settings = Some(host);
+                    } else {
+                        drop(s);
+                        drop(host);
+                    }
                 }
             }
             InvalidateRect(hwnd, null(), 0);
             0
-        }
-        WM_NCDESTROY => {
-            if let Some(worker) = &s.worker {
-                worker.set_notify(null_mut(), 0);
-            }
-            KillTimer(hwnd, 3);
-            KillTimer(hwnd, 1);
-            KillTimer(hwnd, 2);
-            crate::gpu::remove_surface(hwnd);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
         }
         _ => {
             drop(s);

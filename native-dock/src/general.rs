@@ -62,6 +62,19 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn read_startup_flags(root: &Path) -> Result<(bool, bool), String> {
+        let path = root.join("config/native-general.json");
+        let c: Self = if path.exists() {
+            serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+                .map_err(|e| format!("Cannot read General Settings: {e}. File left untouched."))?
+        } else {
+            Self::default()
+        };
+        if c.version != 1 || !c.opacity.is_finite() {
+            return Err("Unsupported General Settings. File left untouched.".into());
+        }
+        Ok((c.start_with_windows, c.fast_startup))
+    }
     fn load(root: &Path) -> Result<Self, String> {
         let path = root.join("config/native-general.json");
         let mut c: Self = if path.exists() {
@@ -116,12 +129,32 @@ impl Config {
 
 pub fn load_preferences(root: &Path) -> Result<(), String> {
     crate::displays::configure(root);
-    let config = Config::load(root)?;
-    if !std::env::args().any(|arg| arg == "--smoke-test") {
-        let use_task = config.fast_startup || crate::startup::has_fast_startup_task();
-        crate::startup::set_enabled(root, config.start_with_windows && !use_task)?;
-    }
+    let _config = Config::load(root)?;
     Ok(())
+}
+
+pub fn reconcile_startup(root: &Path, smoke: bool) -> Result<(), String> {
+    if smoke || crate::startup::is_test_isolated() {
+        return Ok(());
+    }
+    let (start_with_windows, fast_startup) = Config::read_startup_flags(root)?;
+    let use_task = fast_startup || crate::startup::has_fast_startup_task();
+    crate::startup::set_enabled(root, start_with_windows && !use_task)
+}
+
+pub fn reconcile_startup_async(root: PathBuf, smoke: bool) {
+    if smoke || crate::startup::is_test_isolated() {
+        return;
+    }
+    let Ok((start_with_windows, fast_startup)) = Config::read_startup_flags(&root) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let use_task = fast_startup || crate::startup::has_fast_startup_task();
+        if let Err(error) = crate::startup::set_enabled(&root, start_with_windows && !use_task) {
+            crate::logger::warn("app", format!("failed to reconcile login startup: {error}"));
+        }
+    });
 }
 #[derive(Clone, Debug)]
 pub enum UpdateMessage {
@@ -444,7 +477,7 @@ impl Host {
                     }
                 }
                 (6, Value::Bool(v)) => {
-                    if self.smoke {
+                    if self.smoke || crate::startup::is_test_isolated() {
                         if !v {
                             self.config.fast_startup = false;
                         }
@@ -516,7 +549,7 @@ impl Host {
                     dirty = true;
                 }
                 (15, Value::Bool(v)) => {
-                    if self.smoke {
+                    if self.smoke || crate::startup::is_test_isolated() {
                         self.config.fast_startup = v;
                         if v {
                             self.config.start_with_windows = true;
@@ -1085,6 +1118,34 @@ mod tests {
             drop(host);
             crate::multi_monitor::configure(false, vec![]);
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn load_preferences_and_smoke_reconcile_do_not_require_scheduler_or_registry() {
+        let _lock = crate::native_ui_test_lock();
+        let root = std::env::temp_dir().join(format!(
+            "lumen-general-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = Config {
+            start_with_windows: true,
+            fast_startup: true,
+            low_power: false,
+            ..Config::default()
+        };
+        cfg.save(&root).unwrap();
+        let started = std::time::Instant::now();
+        load_preferences(&root).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "load_preferences must not block on schtasks.exe"
+        );
+        assert_eq!(Config::read_startup_flags(&root).unwrap(), (true, true));
+        reconcile_startup(&root, true).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 }

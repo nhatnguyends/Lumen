@@ -1,6 +1,7 @@
 //! GDI+ vector/text renderer with stable premultiplied subpixel sprite sampling.
 //! All objects are UI-thread-owned and released through RAII. No extra runtime.
 use crate::model::wide;
+pub use crate::sampling::MeshVertex;
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -1357,6 +1358,79 @@ impl Batch {
         }
         true
     }
+    pub fn blit_crumpled_paper(
+        &self,
+        image: &Image,
+        vertices: &[MeshVertex],
+        cols: usize,
+        rows: usize,
+        opacity: f32,
+        crease_strength: f32,
+    ) -> bool {
+        let (Some(target), Some(pixels)) = (self.target, image._pixels.as_ref()) else {
+            return false;
+        };
+        if opacity <= 0.0 {
+            return true;
+        }
+        let needed = (cols + 1).saturating_mul(rows + 1);
+        if cols == 0 || rows == 0 || needed == 0 || vertices.len() < needed {
+            return false;
+        }
+        let _cost = Cost::new(2);
+        let scale = self.scale;
+        let mut stack_buf = [MeshVertex {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            u: 0.0,
+            v: 0.0,
+        }; 256];
+        let mut heap_buf = if needed > 256 {
+            Vec::with_capacity(needed)
+        } else {
+            Vec::new()
+        };
+        let scaled: &mut [MeshVertex] = if needed <= 256 {
+            for (dst, src) in stack_buf[..needed].iter_mut().zip(&vertices[..needed]) {
+                *dst = MeshVertex {
+                    x: src.x * scale,
+                    y: src.y * scale,
+                    z: src.z * scale,
+                    u: src.u,
+                    v: src.v,
+                };
+            }
+            &mut stack_buf[..needed]
+        } else {
+            heap_buf.extend(vertices[..needed].iter().map(|src| MeshVertex {
+                x: src.x * scale,
+                y: src.y * scale,
+                z: src.z * scale,
+                u: src.u,
+                v: src.v,
+            }));
+            &mut heap_buf[..needed]
+        };
+        unsafe {
+            if BATCH_DIRTY.with(|d| d.replace(false)) {
+                if let Some((_, g)) = ACTIVE_BATCH.with(|a| a.get()).filter(|(_, g)| *g != 0) {
+                    GdipFlush(g as Ptr, 1);
+                }
+                GdiFlush();
+            }
+            target.draw_crumpled_mesh(
+                pixels,
+                [image.width as usize, image.height as usize],
+                scaled,
+                cols,
+                rows,
+                opacity,
+                crease_strength,
+            );
+        }
+        true
+    }
     pub fn hover_surface(&self, r: [f32; 4], radius: f32, amount: f32, bright: bool) -> bool {
         if self.target.is_none() {
             return false;
@@ -1772,6 +1846,19 @@ impl Drop for Batch {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoverLabelLayout {
+    pub truncated: bool,
+    pub wrapped: bool,
+    pub line_count: u32,
+    pub label_width_dip: f32,
+    pub label_height_dip: f32,
+    pub first_line_offset_dip: f32,
+    pub card_width_dip: f32,
+    pub card_height_dip: f32,
+    pub card_radius_dip: f32,
+}
+
 pub struct Canvas {
     g: Ptr,
     scale: f32,
@@ -2351,6 +2438,184 @@ impl Canvas {
             true,
             oversample,
         )
+    }
+    pub fn label_wrapped_supersampled(
+        text: &str,
+        width: f32,
+        height: f32,
+        font_size: f32,
+        dpi: f32,
+        color: u32,
+        oversample: u32,
+    ) -> Option<Image> {
+        if oversample < 1
+            || !width.is_finite()
+            || width <= 0.
+            || !height.is_finite()
+            || height <= 0.
+            || !font_size.is_finite()
+            || font_size <= 0.
+            || !dpi.is_finite()
+            || dpi <= 0.
+        {
+            return None;
+        }
+        let base_w_px = (width * dpi).round().max(1.) as u32;
+        let base_h_px = (height * dpi).round().max(1.) as u32;
+        let dw_w = base_w_px.saturating_mul(oversample);
+        let dw_h = base_h_px.saturating_mul(oversample);
+        let mut buf =
+            unsafe { crate::compositor::Buffer::plain(dw_w as i32, dw_h as i32, 1.0) }?;
+        unsafe {
+            buf.pixels_mut().fill(0);
+        }
+        let style = crate::d2d::TextStyle {
+            font_family: "Segoe UI Variable Text",
+            size: font_size * dpi,
+            weight: 700,
+            italic: false,
+            align: crate::d2d::TextAlign::Center,
+            valign: crate::d2d::ParagraphAlign::Near,
+            wrap: crate::d2d::WordWrap::Wrap,
+            trim_ellipsis: false,
+        };
+        if !unsafe {
+            crate::d2d::draw_text_dc_scaled(
+                buf.dc,
+                dw_w as i32,
+                dw_h as i32,
+                text,
+                [0., 0., base_w_px as f32, base_h_px as f32],
+                &style,
+                color,
+                255,
+                oversample as f32,
+                true,
+            )
+        } {
+            return None;
+        }
+        let bgra = unsafe { buf.snapshot() };
+        Image::from_bgra(dw_w, dw_h, bgra)
+    }
+    pub fn compute_hover_label_layout(
+        name: &str,
+        rest_label_w: f32,
+        settled_w: f32,
+        settled_h: f32,
+        max_window_w: f32,
+        icon_size: i32,
+        tile_h: f32,
+        label_scale: f32,
+        dpi: f32,
+    ) -> HoverLabelLayout {
+        const LABEL_H_PAD: f32 = 9.0;
+        const LABEL_V_BOTTOM_PAD: f32 = 8.0;
+        const MAX_WIDTH_FACTOR: f32 = 1.5;
+
+        let dpi = if dpi.is_finite() && dpi > 0.0 { dpi } else { 1.0 };
+        let label_scale = if label_scale.is_finite() && label_scale > 0.0 {
+            label_scale
+        } else {
+            1.0
+        };
+        let settled_w = settled_w.max(1.0);
+        let settled_h = settled_h.max(1.0);
+        let rest_label_w = rest_label_w.max(1.0);
+        let default_label_h = (20.0 * label_scale).ceil();
+
+        let truncated =
+            !name.is_empty() && Self::fit_label(name, rest_label_w, 20.0, 11.0, dpi) != name;
+        if !truncated {
+            return HoverLabelLayout {
+                truncated: false,
+                wrapped: false,
+                line_count: 1,
+                label_width_dip: rest_label_w,
+                label_height_dip: default_label_h,
+                first_line_offset_dip: 0.0,
+                card_width_dip: settled_w,
+                card_height_dip: settled_h,
+                card_radius_dip: 20.0_f32.min(settled_w.min(settled_h) * 0.5),
+            };
+        }
+
+        let font_size = 11.0 * label_scale;
+        let style_single = Self::label_d2d_style(font_size, dpi, false);
+        let single_m = crate::d2d::measure_text(name, &style_single, 100_000.0, 100_000.0);
+        let (single_w_dip, single_line_h_dip) = if let Some(m) = single_m {
+            let w_dip = m.width.max(m.width_including_trailing_whitespace) / dpi;
+            let lh_dip = if m.line_count <= 1 {
+                m.height / dpi
+            } else {
+                crate::d2d::measure_text("Ag", &style_single, 100_000.0, 100_000.0)
+                    .map_or(font_size * 1.33, |lm| lm.height / dpi)
+            };
+            (w_dip, lh_dip)
+        } else {
+            (name.chars().count() as f32 * font_size * 0.6, font_size * 1.33)
+        };
+
+        let needed_single_card_w = (single_w_dip.ceil() + 2.0 + 2.0 * LABEL_H_PAD).max(settled_w);
+        let cap_150 = settled_w * MAX_WIDTH_FACTOR;
+        let max_card_w = cap_150.min(max_window_w.max(settled_w));
+
+        if needed_single_card_w <= max_card_w {
+            let card_width_dip = needed_single_card_w;
+            let card_height_dip = settled_h;
+            return HoverLabelLayout {
+                truncated: true,
+                wrapped: false,
+                line_count: 1,
+                label_width_dip: (card_width_dip - 2.0 * LABEL_H_PAD).max(1.0),
+                label_height_dip: default_label_h,
+                first_line_offset_dip: 0.0,
+                card_width_dip,
+                card_height_dip,
+                card_radius_dip: 20.0_f32.min(card_width_dip.min(card_height_dip) * 0.5),
+            };
+        }
+
+        let card_width_dip = max_card_w;
+        let wrap_w_dip = (card_width_dip - 2.0 * LABEL_H_PAD).max(16.0);
+        let style_wrap = crate::d2d::TextStyle {
+            valign: crate::d2d::ParagraphAlign::Near,
+            wrap: crate::d2d::WordWrap::Wrap,
+            ..style_single
+        };
+        let (wrapped_h_dip, line_count) = crate::d2d::measure_text(
+            name,
+            &style_wrap,
+            (wrap_w_dip * dpi).floor().max(1.0),
+            100_000.0,
+        )
+        .map_or((default_label_h * 2.0, 2), |m| {
+            (
+                (m.height / dpi).ceil().max(default_label_h),
+                m.line_count.max(1),
+            )
+        });
+
+        let hl_top_rel = tile_h * 0.5 - settled_h * 0.5;
+        let hl_bot_rel = tile_h * 0.5 + settled_h * 0.5;
+        let label_top_rel = icon_size as f32 + 14.0 + (0.125 * icon_size as f32).min(7.0);
+        let first_line_offset_dip = ((20.0 * label_scale - single_line_h_dip) * 0.5).max(0.0);
+        let req_bot_rel =
+            hl_bot_rel.max(label_top_rel + first_line_offset_dip + wrapped_h_dip + LABEL_V_BOTTOM_PAD);
+        let card_height_dip = req_bot_rel - hl_top_rel;
+        let card_radius_dip = 20.0_f32.min(card_width_dip.min(card_height_dip) * 0.5);
+
+        HoverLabelLayout {
+            truncated: true,
+            wrapped: true,
+            line_count,
+            label_width_dip: wrap_w_dip,
+            label_height_dip: wrapped_h_dip + 2.0,
+            first_line_offset_dip,
+            card_width_dip,
+            card_height_dip,
+            card_radius_dip,
+        }
     }
     fn label_scaled_with_trimming(
         text: &str,
@@ -4768,6 +5033,245 @@ mod tests {
                 assert_eq!(&smooth_px[i..i + 4], &[0, 0, 0, 0]);
                 assert_eq!(&bg_px[i..i + 4], &bg);
             }
+        }
+    }
+
+    #[test]
+    fn compute_hover_label_layout_handles_untruncated_horizontal_150_and_multiline_wrap() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+
+        let icon_size = 48i32;
+        let tile_w = 84.0f32;
+        let tile_h = 86.0f32;
+        let rest_label_w = tile_w - 6.0;
+        let settled_w = (tile_w + 12.0).max(icon_size as f32 * 1.25 + 16.0);
+        let settled_h = tile_h + (icon_size as f32 * 0.25).max(12.0) + 2.0;
+        let max_window_w = 900.0f32;
+        let label_scale = 1.055f32;
+
+        for dpi in [1.0f32, 1.75] {
+            // 1. Non-truncated label keeps exact settled card dimensions.
+            let short = Canvas::compute_hover_label_layout(
+                "Notes",
+                rest_label_w,
+                settled_w,
+                settled_h,
+                max_window_w,
+                icon_size,
+                tile_h,
+                label_scale,
+                dpi,
+            );
+            assert!(!short.truncated);
+            assert!(!short.wrapped);
+            assert_eq!(short.line_count, 1);
+            assert_eq!(short.first_line_offset_dip, 0.0);
+            assert!((short.card_width_dip - settled_w).abs() < 1e-4);
+            assert!((short.card_height_dip - settled_h).abs() < 1e-4);
+
+            // 2. Empty label also keeps settled dimensions.
+            let empty = Canvas::compute_hover_label_layout(
+                "",
+                rest_label_w,
+                settled_w,
+                settled_h,
+                max_window_w,
+                icon_size,
+                tile_h,
+                label_scale,
+                dpi,
+            );
+            assert!(!empty.truncated);
+            assert!(!empty.wrapped);
+            assert!((empty.card_width_dip - settled_w).abs() < 1e-4);
+            assert!((empty.card_height_dip - settled_h).abs() < 1e-4);
+
+            // 3. Moderately truncated label expands horizontally within 1.5 * settled_w on 1 line.
+            let medium = Canvas::compute_hover_label_layout(
+                "DEATH STRANDING",
+                rest_label_w,
+                settled_w,
+                settled_h,
+                max_window_w,
+                icon_size,
+                tile_h,
+                label_scale,
+                dpi,
+            );
+            assert!(medium.truncated);
+            assert!(!medium.wrapped);
+            assert_eq!(medium.line_count, 1);
+            assert_eq!(medium.first_line_offset_dip, 0.0);
+            assert!(
+                medium.card_width_dip > settled_w && medium.card_width_dip <= settled_w * 1.5 + 1e-4,
+                "expected horizontal expansion within 150%: {} vs [{settled_w}, {}]",
+                medium.card_width_dip,
+                settled_w * 1.5
+            );
+            assert!((medium.card_height_dip - settled_h).abs() < 1e-4);
+
+            // 4. Long multi-word label exceeds 150% -> caps at 1.5 * settled_w, wraps, and grows vertically.
+            let long_words = Canvas::compute_hover_label_layout(
+                "Epic Games Launcher With Very Long Folder Name And Extras",
+                rest_label_w,
+                settled_w,
+                settled_h,
+                max_window_w,
+                icon_size,
+                tile_h,
+                label_scale,
+                dpi,
+            );
+            assert!(long_words.truncated);
+            assert!(long_words.wrapped);
+            assert!(long_words.line_count >= 2);
+            assert!((long_words.card_width_dip - settled_w * 1.5).abs() < 1e-4);
+            assert!(long_words.card_height_dip > settled_h);
+            assert!(long_words.first_line_offset_dip >= 0.0 && long_words.first_line_offset_dip < 6.0);
+
+            // 5. Unbroken long token wraps via DirectWrite WordWrap::Wrap and expands vertically.
+            let long_token = Canvas::compute_hover_label_layout(
+                "SupercalifragilisticexpialidociousApplicationArchiveBuild",
+                rest_label_w,
+                settled_w,
+                settled_h,
+                max_window_w,
+                icon_size,
+                tile_h,
+                label_scale,
+                dpi,
+            );
+            assert!(long_token.truncated);
+            assert!(long_token.wrapped);
+            assert!(long_token.line_count >= 2);
+            assert!((long_token.card_width_dip - settled_w * 1.5).abs() < 1e-4);
+            assert!(long_token.card_height_dip > settled_h);
+        }
+    }
+
+    #[test]
+    fn label_wrapped_supersampled_renders_multiline_without_gdi_graphics() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+
+        let text = "Epic Games Launcher With Very Long Folder Name";
+        for dpi in [1.0f32, 1.75] {
+            let layout = Canvas::compute_hover_label_layout(
+                text,
+                78.0,
+                96.0,
+                100.0,
+                900.0,
+                48,
+                86.0,
+                1.055,
+                dpi,
+            );
+            assert!(layout.wrapped && layout.line_count >= 2);
+
+            take_cost();
+            let hi_res = Canvas::label_wrapped_supersampled(
+                text,
+                layout.label_width_dip,
+                layout.label_height_dip,
+                11.0 * 1.055,
+                dpi,
+                0xffffff,
+                2,
+            )
+            .expect("wrapped supersampled image");
+            let cost = take_cost();
+            assert_eq!(cost[0], 0, "expected zero Canvas::new GDI+ graphics creation");
+            assert_eq!(cost[1], 0, "expected zero Canvas::drop GDI+ graphics teardown");
+
+            let expected_1x_w = (layout.label_width_dip * dpi).round().max(1.0) as u32;
+            let expected_1x_h = (layout.label_height_dip * dpi).round().max(1.0) as u32;
+            assert_eq!(hi_res.pixel_size(), [expected_1x_w * 2, expected_1x_h * 2]);
+
+            let img = hi_res.downsample_2x().expect("downsample_2x");
+            assert_eq!(img.pixel_size(), [expected_1x_w, expected_1x_h]);
+            let px = img._pixels.as_ref().unwrap();
+            assert!(
+                px.chunks_exact(4)
+                    .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]),
+                "premultiplied alpha invariant violated"
+            );
+
+            // Verify both top half (line 1) and bottom half (subsequent wrapped lines) contain crisp glyphs.
+            let w = img.width as usize;
+            let h = img.height as usize;
+            let row_has_ink = |y: usize| -> bool {
+                (0..w).any(|x| px[(y * w + x) * 4 + 3] > 180)
+            };
+            assert!(
+                (0..h / 2).any(row_has_ink),
+                "expected glyph ink in top half at dpi={dpi}"
+            );
+            assert!(
+                (h / 2..h).any(row_has_ink),
+                "expected wrapped glyph ink in bottom half at dpi={dpi}"
+            );
+        }
+    }
+
+    #[test]
+    fn blit_crumpled_paper_scales_dips_and_avoids_gdi_graphics_creation() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = Runtime::start().unwrap();
+
+        let img = Image::from_rgba(
+            32,
+            32,
+            vec![230; 32 * 32 * 4],
+        )
+        .unwrap();
+
+        let cols = 5usize;
+        let rows = 5usize;
+        let mut verts = Vec::with_capacity((cols + 1) * (rows + 1));
+        for iy in 0..=rows {
+            let v = iy as f32 / rows as f32;
+            for ix in 0..=cols {
+                let u = ix as f32 / cols as f32;
+                let du = u - 0.5;
+                let dv = v - 0.5;
+                verts.push(MeshVertex {
+                    x: 10.0 + u * 30.0,
+                    y: 10.0 + v * 30.0,
+                    z: 10.0 * (1.0 - (du * 2.0).abs()) - 4.0 * (dv * 2.0).abs(),
+                    u,
+                    v,
+                });
+            }
+        }
+
+        unsafe {
+            let dpi = 1.5f32;
+            let mut buf = crate::compositor::Buffer::plain(80, 80, dpi).unwrap();
+            buf.pixels_mut().fill(0);
+            take_cost();
+            {
+                let batch = Batch::new(buf.dc, dpi);
+                assert!(batch.blit_crumpled_paper(&img, &verts, cols, rows, 0.9, 1.0));
+            }
+            let cost = take_cost();
+            assert_eq!(cost[0], 0, "Batch::new must not create GDI+ graphics");
+            assert_eq!(cost[1], 0, "Batch::drop must not tear down GDI+ graphics");
+
+            let px = buf.snapshot();
+            // At dpi=1.5, DIP [10..40] maps to physical [15..60].
+            // Outside [15..60] must remain transparent, inside must have shaded pixels.
+            assert_eq!(&px[(10 * 80 + 10) * 4..(10 * 80 + 10) * 4 + 4], &[0, 0, 0, 0]);
+            let left_i = (37 * 80 + 24) * 4;
+            let right_i = (37 * 80 + 50) * 4;
+            let left_sum = px[left_i] as u32 + px[left_i + 1] as u32 + px[left_i + 2] as u32;
+            let right_sum = px[right_i] as u32 + px[right_i + 1] as u32 + px[right_i + 2] as u32;
+            assert!(left_sum > 0 && right_sum > 0);
+            assert!(
+                left_sum > right_sum + 20,
+                "expected lit left facet ({left_sum}) brighter than right facet ({right_sum})"
+            );
         }
     }
 }

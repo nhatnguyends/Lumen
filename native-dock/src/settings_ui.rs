@@ -222,6 +222,7 @@ struct State {
     light: bool,
 }
 pub struct Host {
+    hwnd: HWND,
     state: Box<RefCell<State>>,
 }
 impl Host {
@@ -273,7 +274,10 @@ impl Host {
             fitted[2] - fitted[0],
             fitted[3] - fitted[1],
         );
-        let surface = glass.borrow().wallpaper_accent_for(owner);
+        let surface = glass
+            .try_borrow()
+            .map(|g| g.wallpaper_accent_for(owner))
+            .unwrap_or(0x24201e);
         let _light = crate::contrast::luminance(surface) > 0.42;
         let mut state = Box::new(RefCell::new(State {
             hwnd: null_mut(),
@@ -326,24 +330,27 @@ impl Host {
         state.borrow_mut().hwnd = hwnd;
         let live_dpi = crate::geometry::refit_settings_window(hwnd, owner);
         state.borrow_mut().dpi = live_dpi;
-        Ok(Self { state })
+        Ok(Self { hwnd, state })
     }
     pub fn hwnd(&self) -> HWND {
-        self.state.borrow().hwnd
+        self.hwnd
     }
     pub fn is_visible(&self) -> bool {
-        unsafe { IsWindowVisible(self.hwnd()) != 0 }
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
     pub unsafe fn show(&mut self) {
         self.show_near(null_mut());
     }
     pub unsafe fn show_near(&mut self, anchor: HWND) {
-        let (hwnd, owner) = {
-            let mut s = self.state.borrow_mut();
+        let hwnd = self.hwnd;
+        let owner = {
+            let Ok(mut s) = self.state.try_borrow_mut() else {
+                return;
+            };
             if s.shadow.is_none() {
-                s.shadow = WindowShadow::new(s.hwnd);
+                s.shadow = WindowShadow::new(hwnd);
             }
-            (s.hwnd, s.owner)
+            s.owner
         };
         let target = if !anchor.is_null() && IsWindow(anchor) != 0 {
             anchor
@@ -351,8 +358,7 @@ impl Host {
             owner
         };
         let dpi = crate::geometry::refit_settings_window(hwnd, target);
-        {
-            let mut s = self.state.borrow_mut();
+        if let Ok(mut s) = self.state.try_borrow_mut() {
             if (s.dpi - dpi).abs() > 0.005 {
                 s.dpi = dpi;
             }
@@ -370,23 +376,26 @@ impl Host {
             SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
         );
         SetForegroundWindow(hwnd);
-        self.state.borrow_mut().paint();
+        State::paint_and_pace(&self.state);
     }
     pub unsafe fn hide(&mut self) {
-        self.state.borrow_mut().hide();
+        State::hide_cell(&self.state);
     }
     pub fn set_rows(&mut self, rows: Vec<Row>) {
-        let mut s = self.state.borrow_mut();
-        s.rows = rows;
-        s.content_cache = None;
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.rows = rows;
+            s.content_cache = None;
+        }
         unsafe {
-            if IsWindowVisible(s.hwnd) != 0 {
-                InvalidateRect(s.hwnd, null(), 0);
+            if IsWindowVisible(self.hwnd) != 0 {
+                InvalidateRect(self.hwnd, null(), 0);
             }
         }
     }
     pub unsafe fn scroll_to_section(&mut self, title: &str) {
-        let mut s = self.state.borrow_mut();
+        let Ok(mut s) = self.state.try_borrow_mut() else {
+            return;
+        };
         let Some(idx) = s
             .rows
             .iter()
@@ -403,10 +412,12 @@ impl Host {
         let target = (rect[1] - 64.).clamp(0., max);
         s.scroll = target;
         s.smooth_scroll.snap(target);
-        KillTimer(s.hwnd, 1);
-        s.scroll_clock = None;
-        if IsWindowVisible(s.hwnd) != 0 {
-            InvalidateRect(s.hwnd, null(), 0);
+        let clock = s.scroll_clock.take();
+        drop(s);
+        drop(clock);
+        KillTimer(self.hwnd, 1);
+        if IsWindowVisible(self.hwnd) != 0 {
+            InvalidateRect(self.hwnd, null(), 0);
         }
     }
     #[cfg(test)]
@@ -414,47 +425,62 @@ impl Host {
         self.state.borrow().scroll
     }
     pub fn set_surface(&mut self, _color: u32, _light: bool) {
-        let mut s = self.state.borrow_mut();
-        let fixed = 0x24201e;
-        if s.surface == fixed && !s.light {
-            return;
-        }
-        s.surface = fixed;
-        s.light = false;
-        s.key.clear();
-        s.content_cache = None;
-        unsafe {
-            if IsWindowVisible(s.hwnd) != 0 {
-                InvalidateRect(s.hwnd, null(), 0);
+        let changed = if let Ok(mut s) = self.state.try_borrow_mut() {
+            let fixed = 0x24201e;
+            if s.surface == fixed && !s.light {
+                false
+            } else {
+                s.surface = fixed;
+                s.light = false;
+                s.key.clear();
+                s.content_cache = None;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            unsafe {
+                if IsWindowVisible(self.hwnd) != 0 {
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
             }
         }
     }
     pub fn take_changes(&mut self) -> Vec<Change> {
-        self.state.borrow_mut().changes.drain(..).collect()
+        self.state
+            .try_borrow_mut()
+            .map(|mut s| s.changes.drain(..).collect())
+            .unwrap_or_default()
     }
     pub fn refresh(&mut self) {
-        let mut s = self.state.borrow_mut();
-        s.key.clear();
-        s.content_cache = None;
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.key.clear();
+            s.content_cache = None;
+        }
         unsafe {
-            if IsWindowVisible(s.hwnd) != 0 {
-                InvalidateRect(s.hwnd, null(), 0);
+            if IsWindowVisible(self.hwnd) != 0 {
+                InvalidateRect(self.hwnd, null(), 0);
             }
         }
     }
     pub unsafe fn refit(&mut self) {
-        let (hwnd, owner) = {
-            let s = self.state.borrow();
-            (s.hwnd, s.owner)
+        let owner = {
+            let Ok(s) = self.state.try_borrow() else {
+                return;
+            };
+            s.owner
         };
+        let hwnd = self.hwnd;
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
             return;
         }
         let dpi = crate::geometry::refit_settings_window(hwnd, owner);
-        let mut s = self.state.borrow_mut();
-        s.dpi = dpi;
-        s.key.clear();
-        s.content_cache = None;
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.dpi = dpi;
+            s.key.clear();
+            s.content_cache = None;
+        }
         if IsWindowVisible(hwnd) != 0 {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -551,22 +577,32 @@ impl State {
         self.changes.push_back(Change { id, value });
         PostMessageW(self.owner, self.message, 0, 0);
     }
-    unsafe fn hide(&mut self) {
+    unsafe fn prepare_hide(&mut self) -> (HWND, Option<crate::motion::FrameClock>, Option<WindowShadow>) {
         self.pressed = None;
         self.drag = None;
-        if GetCapture() == self.hwnd {
-            ReleaseCapture();
-        }
-        ShowWindow(self.hwnd, SW_HIDE);
-        KillTimer(self.hwnd, 1);
-        self.scroll_clock = None;
         self.frame_queued = false;
         self.frame = None;
         self.backdrop = None;
         self.content_cache = None;
-        self.shadow = None;
         self.key.clear();
         self.content_key.clear();
+        (self.hwnd, self.scroll_clock.take(), self.shadow.take())
+    }
+    unsafe fn hide_cell(cell: &RefCell<State>) {
+        let info = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.prepare_hide()
+        };
+        let (hwnd, clock, shadow) = info;
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        ShowWindow(hwnd, SW_HIDE);
+        KillTimer(hwnd, 1);
+        drop(clock);
+        drop(shadow);
     }
     unsafe fn scrollbar(&self) -> Option<[f32; 4]> {
         let [w, h] = self.size();
@@ -591,41 +627,40 @@ impl State {
         self.scroll_clock = None;
         InvalidateRect(self.hwnd, null(), 0);
     }
-    unsafe fn activate(&mut self, target: Target) {
-        if let Target::Choice(id, index) = target {
-            let initial = self.rows.iter().find_map(|row| match row {
-                Row::Choices {
-                    id: key,
-                    selected,
-                    options,
-                    ..
-                } if *key == id && options.get(index).is_some_and(|o| o.key == "custom") => {
-                    Some(crate::surface::color(selected, self.surface))
+    fn custom_color_target(&self, target: Target) -> Option<(u32, u32)> {
+        let Target::Choice(id, index) = target else {
+            return None;
+        };
+        self.rows.iter().find_map(|row| match row {
+            Row::Choices {
+                id: key,
+                selected,
+                options,
+                ..
+            } if *key == id && options.get(index).is_some_and(|o| o.key == "custom") => {
+                Some((id, crate::surface::color(selected, self.surface)))
+            }
+            _ => None,
+        })
+    }
+    unsafe fn apply_custom_color(&mut self, id: u32, color: u32) {
+        let key = crate::surface::custom_key(color);
+        for row in &mut self.rows {
+            if let Row::Choices {
+                id: rid, selected, ..
+            } = row
+            {
+                if *rid == id {
+                    *selected = key.clone();
                 }
-                _ => None,
-            });
-            if let Some(initial) = initial {
-                if let Some(color) = crate::color_picker::choose(self.hwnd, initial) {
-                    let key = crate::surface::custom_key(color);
-                    for row in &mut self.rows {
-                        if let Row::Choices {
-                            id: rid, selected, ..
-                        } = row
-                        {
-                            if *rid == id {
-                                *selected = key.clone();
-                            }
-                        }
-                    }
-                    self.emit(id, Value::Choice(key));
-                    self.content_cache = None;
-                }
-                InvalidateRect(self.hwnd, null(), 0);
-                return;
             }
         }
+        self.emit(id, Value::Choice(key));
+        self.content_cache = None;
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+    unsafe fn activate(&mut self, target: Target) {
         if target == Target::Close {
-            self.hide();
             return;
         }
         let mut change = None;
@@ -708,7 +743,30 @@ impl State {
             .find(|h| inside(h.rect, p))
             .map(|h| h.target)
     }
+    #[cfg(test)]
     unsafe fn paint(&mut self) {
+        let _ = self.paint_inner();
+    }
+    unsafe fn paint_and_pace(cell: &RefCell<State>) {
+        let pace = {
+            let Ok(mut s) = cell.try_borrow_mut() else {
+                return;
+            };
+            s.paint_inner().map(|started| (s.hwnd, started, s.frame_queued))
+        };
+        if let Some((hwnd, frame_started, mut frame_queued)) = pace {
+            crate::motion::pace_vsync(
+                hwnd,
+                frame_started,
+                &mut frame_queued,
+                crate::motion::VSYNC_FRAME,
+            );
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                s.frame_queued = frame_queued;
+            }
+        }
+    }
+    unsafe fn paint_inner(&mut self) -> Option<std::time::Instant> {
         let frame_started = std::time::Instant::now();
         let mut ps = zeroed();
         BeginPaint(self.hwnd, &mut ps);
@@ -722,7 +780,7 @@ impl State {
             .or_else(|| Buffer::new(rect.right, rect.bottom, self.dpi, 30.))
         else {
             EndPaint(self.hwnd, &ps);
-            return;
+            return None;
         };
         let dc = frame.dc;
         let white = if self.light { 0x312720 } else { 0xf8f2f1 };
@@ -1269,21 +1327,31 @@ impl State {
             shadow.sync(self.hwnd, self.dpi, 255);
         }
         EndPaint(self.hwnd, &ps);
-        if IsWindowVisible(self.hwnd) != 0 && self.scroll_clock.is_some() {
-            crate::motion::pace_vsync(
-                self.hwnd,
-                frame_started,
-                &mut self.frame_queued,
-                crate::motion::VSYNC_FRAME,
-            );
-        }
+        (IsWindowVisible(self.hwnd) != 0 && self.scroll_clock.is_some()).then_some(frame_started)
     }
+}
+unsafe fn live_state<'a>(
+    hwnd: HWND,
+    ptr: *const RefCell<State>,
+) -> Option<std::cell::RefMut<'a, State>> {
+    if hwnd.is_null()
+        || IsWindow(hwnd) == 0
+        || GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize
+    {
+        return None;
+    }
+    (*ptr).try_borrow_mut().ok()
 }
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let c = &*(lp as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, c.lpCreateParams as isize);
         return 1;
+    }
+    if msg == WM_NCDESTROY {
+        KillTimer(hwnd, 1);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
@@ -1295,12 +1363,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     };
     match msg {
         WM_PAINT => {
-            s.paint();
+            let pace = s.paint_inner().map(|started| (started, s.frame_queued));
+            drop(s);
+            if let Some((frame_started, mut frame_queued)) = pace {
+                crate::motion::pace_vsync(
+                    hwnd,
+                    frame_started,
+                    &mut frame_queued,
+                    crate::motion::VSYNC_FRAME,
+                );
+                if let Some(mut s) = live_state(hwnd, ptr) {
+                    s.frame_queued = frame_queued;
+                }
+            }
             0
         }
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
-            s.hide();
+            drop(s);
+            State::hide_cell(&*ptr);
             0
         }
         WM_GETMINMAXINFO => {
@@ -1413,12 +1494,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.key.clear();
             }
             let hit = s.hit(point(lp));
+            let custom = (!moved)
+                .then(|| pressed.filter(|t| Some(*t) == hit))
+                .flatten()
+                .and_then(|t| s.custom_color_target(t));
             drop(s);
             ReleaseCapture();
             if !moved {
                 if let Some(target) = pressed {
                     if Some(target) == hit && !matches!(target, Target::Slider(_)) {
-                        if let Ok(mut s) = (*ptr).try_borrow_mut() {
+                        if target == Target::Close {
+                            State::hide_cell(&*ptr);
+                            return 0;
+                        }
+                        if let Some((id, initial)) = custom {
+                            if let Some(color) = crate::color_picker::choose(hwnd, initial) {
+                                if let Some(mut s) = live_state(hwnd, ptr) {
+                                    s.apply_custom_color(id, color);
+                                }
+                            } else {
+                                InvalidateRect(hwnd, null(), 0);
+                            }
+                            return 0;
+                        }
+                        if let Some(mut s) = live_state(hwnd, ptr) {
                             s.activate(target);
                         }
                     }
@@ -1433,6 +1532,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 s.key.clear();
             }
             s.pressed = None;
+            drop(s);
             if msg == WM_CANCELMODE {
                 ReleaseCapture();
             }
@@ -1459,11 +1559,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == 1 => {
+            let mut frame_queued = s.frame_queued;
+            drop(s);
             crate::motion::reclaim_stale_frame(
                 hwnd,
                 crate::motion::VSYNC_FRAME,
-                &mut s.frame_queued,
+                &mut frame_queued,
             );
+            let Some(mut s) = live_state(hwnd, ptr) else {
+                return 0;
+            };
+            s.frame_queued = frame_queued;
             let now = s.now();
             s.scroll = s.smooth_scroll.value(now);
             if !s.frame_queued {
@@ -1489,8 +1595,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_KEYDOWN if wp == 0x1B => {
-            s.hide();
             drop(s);
+            State::hide_cell(&*ptr);
             ReleaseCapture();
             0
         }
@@ -1512,6 +1618,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_KEYDOWN if wp == 0x0D || wp == 0x20 => {
             if let Some(f) = s.focus {
+                if f == Target::Close {
+                    drop(s);
+                    State::hide_cell(&*ptr);
+                    return 0;
+                }
+                if let Some((id, initial)) = s.custom_color_target(f) {
+                    drop(s);
+                    if let Some(color) = crate::color_picker::choose(hwnd, initial) {
+                        if let Some(mut s) = live_state(hwnd, ptr) {
+                            s.apply_custom_color(id, color);
+                        }
+                    } else {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                    return 0;
+                }
                 s.activate(f);
             }
             0
@@ -1563,7 +1685,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SIZE => {
             s.key.clear();
-        s.content_cache = None;
+            s.content_cache = None;
+            drop(s);
             InvalidateRect(hwnd, null(), 0);
             0
         }
@@ -1588,7 +1711,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let owner = s.owner;
             drop(s);
             let dpi = crate::geometry::refit_settings_window(hwnd, owner);
-            if let Ok(mut s) = (*ptr).try_borrow_mut() {
+            if let Some(mut s) = live_state(hwnd, ptr) {
                 s.dpi = dpi;
                 s.key.clear();
                 s.content_cache = None;
@@ -1601,11 +1724,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if let Some(shadow) = &mut s.shadow {
                 shadow.follow_position(&*(lp as *const WINDOWPOS), dpi);
             }
-            drop(s);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_NCDESTROY => {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(s);
             DefWindowProcW(hwnd, msg, wp, lp)
         }
@@ -2055,6 +2173,124 @@ mod tests {
                 drop(canvas);
                 assert!(buffer.snapshot().chunks_exact(4).any(|p| p[0] > 0));
             }
+        }
+    }
+    #[test]
+    fn host_methods_and_reentrant_messages_during_paint_and_show_never_panic() {
+        let _lock = crate::native_ui_test_lock();
+        let _runtime = crate::render::Runtime::start().unwrap();
+        use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+        struct Probe {
+            state: *const RefCell<State>,
+            saw_paint: std::cell::Cell<bool>,
+            free_on_winpos: std::cell::Cell<bool>,
+        }
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            data: usize,
+        ) -> LRESULT {
+            let probe = &*(data as *const Probe);
+            if msg == WM_WINDOWPOSCHANGED {
+                probe
+                    .free_on_winpos
+                    .set((*probe.state).try_borrow_mut().is_ok());
+            }
+            if msg == WM_PAINT {
+                probe.saw_paint.set(true);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            crate::motion::clear_pending_vsync();
+            let glass = Rc::new(RefCell::new(Glass::new(13., 1.)));
+            let mut host = Host::create(
+                null_mut(),
+                "Reentrancy test",
+                "Subtext",
+                glass.clone(),
+                rows(),
+                WM_APP + 85,
+            )
+            .unwrap();
+            let hwnd = host.hwnd();
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                -20000,
+                -20000,
+                420,
+                360,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let probe = Box::new(Probe {
+                state: &*host.state,
+                saw_paint: false.into(),
+                free_on_winpos: false.into(),
+            });
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd,
+                    Some(probe_proc),
+                    0x53455452,
+                    &*probe as *const Probe as usize
+                ),
+                0
+            );
+            // Simulate active scroll clock + queued frame so WM_PAINT runs pace_vsync.
+            {
+                let mut s = host.state.borrow_mut();
+                s.scroll_clock = Some(crate::motion::FrameClock::start());
+                s.frame_queued = true;
+            }
+            SendMessageW(hwnd, WM_PAINT, 0, 0);
+            assert!(probe.saw_paint.get());
+
+            // Simulate reentrancy while State is mutably borrowed: Host methods and Win32 messages must not panic.
+            {
+                let state_ptr = &*host.state as *const RefCell<State>;
+                let _guard = (*state_ptr).borrow_mut();
+                assert_eq!(host.hwnd(), hwnd);
+                let _ = host.is_visible();
+                host.refresh();
+                host.set_rows(rows());
+                host.set_surface(0x112233, false);
+                host.hide();
+                let _ = host.take_changes();
+                SendMessageW(hwnd, WM_PAINT, 0, 0);
+                SendMessageW(hwnd, WM_DISPLAYCHANGE, 0, 0);
+                let wp = WINDOWPOS {
+                    hwnd,
+                    hwndInsertAfter: null_mut(),
+                    x: -20000,
+                    y: -20000,
+                    cx: 420,
+                    cy: 360,
+                    flags: SWP_NOZORDER | SWP_NOACTIVATE,
+                };
+                SendMessageW(hwnd, WM_WINDOWPOSCHANGED, 0, &wp as *const _ as isize);
+            }
+
+            // Host::hide must drop State borrow before ShowWindow(SW_HIDE) delivers WM_WINDOWPOSCHANGED.
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            probe.free_on_winpos.set(false);
+            host.hide();
+            assert!(probe.free_on_winpos.get());
+            assert!(!host.is_visible());
+
+            // WM_NCDESTROY while State is mutably borrowed must still clear GWLP_USERDATA.
+            {
+                let state_ptr = &*host.state as *const RefCell<State>;
+                let _guard = (*state_ptr).borrow_mut();
+                SendMessageW(hwnd, WM_NCDESTROY, 0, 0);
+                assert_eq!(GetWindowLongPtrW(hwnd, GWLP_USERDATA), 0);
+            }
+
+            RemoveWindowSubclass(hwnd, Some(probe_proc), 0x53455452);
+            crate::motion::clear_pending_vsync();
         }
     }
 }

@@ -3,7 +3,13 @@ use crate::{
     motion::{FrameClock, Tween},
     settings_ui::widget_header_hits,
 };
-use std::{cell::RefCell, collections::HashMap, mem::zeroed, ptr::null, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    mem::zeroed,
+    ptr::null,
+    time::Instant,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -98,6 +104,21 @@ impl Reveal {
 thread_local! {
     static START:Instant=Instant::now();
     static HEADERS:RefCell<HashMap<usize,Reveal>>=RefCell::new(HashMap::new());
+    static DESTROYING:RefCell<HashSet<usize>>=RefCell::new(HashSet::new());
+    static IN_VISUAL:RefCell<HashSet<usize>>=RefCell::new(HashSet::new());
+}
+struct VisualGuard(usize);
+impl Drop for VisualGuard {
+    fn drop(&mut self) {
+        IN_VISUAL.with(|s| {
+            if let Ok(mut set) = s.try_borrow_mut() {
+                set.remove(&self.0);
+            }
+        });
+    }
+}
+fn is_destroying(key: usize) -> bool {
+    DESTROYING.with(|d| d.try_borrow().is_ok_and(|set| set.contains(&key)))
 }
 fn now() -> f64 {
     START.with(|s| s.elapsed().as_secs_f64() * 1000.)
@@ -177,53 +198,133 @@ unsafe fn message_pointer(hwnd: HWND, msg: u32, lp: LPARAM) -> (bool, Option<usi
     };
     (inside, hit, false)
 }
-unsafe fn schedule(hwnd: HWND, s: &mut Reveal, time: f64) {
+#[derive(Default)]
+struct TimerPlan {
+    drop_clock: Option<FrameClock>,
+    start_clock: bool,
+    set_timer: Option<u32>,
+    kill_timer: bool,
+}
+fn plan_schedule(s: &mut Reveal, time: f64) -> TimerPlan {
+    let mut plan = TimerPlan::default();
     if s.moving(time) {
         if s.clock.is_none() {
-            s.clock = Some(FrameClock::start());
+            plan.start_clock = true;
         }
         let interval = crate::motion::frame_interval_ms();
         if s.period != interval {
-            SetTimer(hwnd, TIMER, interval, None);
             s.period = interval;
+            plan.set_timer = Some(interval);
         }
     } else {
-        s.clock = None;
+        plan.drop_clock = s.clock.take();
         if s.child_poll {
             if s.period != 50 {
-                SetTimer(hwnd, TIMER, 50, None);
                 s.period = 50;
+                plan.set_timer = Some(50);
             }
         } else if s.period != 0 {
-            KillTimer(hwnd, TIMER);
             s.period = 0;
+            plan.kill_timer = true;
         }
+    }
+    plan
+}
+unsafe fn apply_schedule(hwnd: HWND, plan: TimerPlan) {
+    drop(plan.drop_clock);
+    if plan.start_clock {
+        let clock = FrameClock::start();
+        let stored = HEADERS.with(|h| {
+            let Ok(mut map) = h.try_borrow_mut() else {
+                return false;
+            };
+            if let Some(s) = map.get_mut(&(hwnd as usize)) {
+                if s.moving(now()) && s.clock.is_none() {
+                    s.clock = Some(clock);
+                    return true;
+                }
+            }
+            false
+        });
+        let _ = stored;
+    }
+    if let Some(interval) = plan.set_timer {
+        SetTimer(hwnd, TIMER, interval, None);
+    } else if plan.kill_timer {
+        KillTimer(hwnd, TIMER);
+    }
+}
+fn fallback_visual() -> Visual {
+    Visual {
+        alpha: 1.,
+        hover: [0.; 2],
+        rotation: [0.; 2],
     }
 }
 pub unsafe fn visual(hwnd: HWND) -> Visual {
+    visual_with(hwnd, |h| pointer(h))
+}
+unsafe fn visual_with(hwnd: HWND, probe: impl FnOnce(HWND) -> (bool, Option<usize>, bool)) -> Visual {
     if hwnd.is_null() || IsWindow(hwnd) == 0 {
-        return Visual {
-            alpha: 1.,
-            hover: [0.; 2],
-            rotation: [0.; 2],
-        };
+        return fallback_visual();
     }
-    HEADERS.with(|headers| {
-        let mut headers = headers.borrow_mut();
-        let s = headers.entry(hwnd as usize).or_insert_with(|| {
-            SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0);
-            let (inside, hit, child) = pointer(hwnd);
-            let mut s = Reveal::default();
-            s.child_poll = child;
-            s.target(inside, hit, now());
-            if inside {
-                track_leave(hwnd, false);
-            }
-            s
-        });
-        schedule(hwnd, s, now());
-        s.visual(now())
-    })
+    let key = hwnd as usize;
+    if is_destroying(key) {
+        return fallback_visual();
+    }
+    let existing = HEADERS.with(|headers| {
+        let Ok(mut headers) = headers.try_borrow_mut() else {
+            return Some((fallback_visual(), TimerPlan::default(), false));
+        };
+        if let Some(s) = headers.get_mut(&key) {
+            let t = now();
+            let plan = plan_schedule(s, t);
+            Some((s.visual(t), plan, true))
+        } else {
+            None
+        }
+    });
+    if let Some((vis, plan, found)) = existing {
+        if found {
+            apply_schedule(hwnd, plan);
+        }
+        return vis;
+    }
+    let already_entering = IN_VISUAL.with(|s| {
+        let Ok(mut set) = s.try_borrow_mut() else {
+            return true;
+        };
+        !set.insert(key)
+    });
+    if already_entering {
+        return fallback_visual();
+    }
+    let _guard = VisualGuard(key);
+    // Perform all Win32 subclass/pointer/tracking calls strictly outside HEADERS borrows.
+    SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0);
+    let (inside, hit, child) = probe(hwnd);
+    if IsWindow(hwnd) == 0 || is_destroying(key) {
+        RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS);
+        return fallback_visual();
+    }
+    let t = now();
+    let mut initial = Reveal::default();
+    initial.child_poll = child;
+    initial.target(inside, hit, t);
+    let (vis, plan) = HEADERS.with(|headers| {
+        let Ok(mut headers) = headers.try_borrow_mut() else {
+            return (initial.visual(t), TimerPlan::default());
+        };
+        let s = headers.entry(key).or_insert(initial);
+        let t2 = now();
+        let plan = plan_schedule(s, t2);
+        (s.visual(t2), plan)
+    });
+    if inside {
+        track_leave(hwnd, false);
+    }
+    apply_schedule(hwnd, plan);
+    vis
 }
 unsafe extern "system" fn proc(
     hwnd: HWND,
@@ -234,17 +335,35 @@ unsafe extern "system" fn proc(
     _: usize,
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
-        KillTimer(hwnd, TIMER);
-        HEADERS.with(|h| h.borrow_mut().remove(&(hwnd as usize)));
-        RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS);
-        return DefSubclassProc(hwnd, msg, wp, lp);
-    }
-    if msg == WM_SHOWWINDOW && wp == 0 {
-        HEADERS.with(|h| {
-            if let Some(s) = h.borrow_mut().get_mut(&(hwnd as usize)) {
-                *s = Reveal::default();
+        let key = hwnd as usize;
+        DESTROYING.with(|d| {
+            if let Ok(mut set) = d.try_borrow_mut() {
+                set.insert(key);
             }
         });
+        KillTimer(hwnd, TIMER);
+        let removed = HEADERS.with(|h| {
+            h.try_borrow_mut()
+                .ok()
+                .and_then(|mut map| map.remove(&key))
+        });
+        drop(removed);
+        RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS);
+        let res = DefSubclassProc(hwnd, msg, wp, lp);
+        DESTROYING.with(|d| {
+            if let Ok(mut set) = d.try_borrow_mut() {
+                set.remove(&key);
+            }
+        });
+        return res;
+    }
+    if msg == WM_SHOWWINDOW && wp == 0 {
+        let old = HEADERS.with(|h| {
+            h.try_borrow_mut()
+                .ok()
+                .and_then(|mut map| map.get_mut(&(hwnd as usize)).map(std::mem::take))
+        });
+        drop(old);
         KillTimer(hwnd, TIMER);
     }
     if matches!(
@@ -267,9 +386,9 @@ unsafe extern "system" fn proc(
             message_pointer(hwnd, msg, lp)
         } else if msg == WM_TIMER {
             let saved = HEADERS.with(|h| {
-                h.borrow()
-                    .get(&(hwnd as usize))
-                    .map(|s| (s.inside, s.hot, s.child_poll))
+                h.try_borrow()
+                    .ok()
+                    .and_then(|map| map.get(&(hwnd as usize)).map(|s| (s.inside, s.hot, s.child_poll)))
             });
             match saved {
                 Some((inside, hit, false)) => (inside, hit, false),
@@ -278,25 +397,31 @@ unsafe extern "system" fn proc(
         } else {
             pointer(hwnd)
         };
-        HEADERS.with(|h| {
-            if let Some(s) = h.borrow_mut().get_mut(&(hwnd as usize)) {
-                let old = s.visual(time);
-                let was_moving = s.moving(time);
-                let final_tick = msg == WM_TIMER && s.period > 0 && s.period < 50;
-                s.child_poll = child;
-                s.target(inside, hit, time);
-                // Invalidate only during a transition. Native children need a cheap
-                // pointer check after parent leave, but no idle rasterization.
-                if final_tick
-                    || was_moving
-                    || s.moving(time)
-                    || (old.alpha - s.alpha.sample(time)).abs() > 0.001
-                {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-                schedule(hwnd, s, time);
-            }
+        let outcome = HEADERS.with(|h| {
+            let Ok(mut map) = h.try_borrow_mut() else {
+                return None;
+            };
+            let s = map.get_mut(&(hwnd as usize))?;
+            let old = s.visual(time);
+            let was_moving = s.moving(time);
+            let final_tick = msg == WM_TIMER && s.period > 0 && s.period < 50;
+            s.child_poll = child;
+            s.target(inside, hit, time);
+            // Invalidate only during a transition. Native children need a cheap
+            // pointer check after parent leave, but no idle rasterization.
+            let need_invalidate = final_tick
+                || was_moving
+                || s.moving(time)
+                || (old.alpha - s.alpha.sample(time)).abs() > 0.001;
+            let plan = plan_schedule(s, time);
+            Some((need_invalidate, plan))
         });
+        if let Some((need_invalidate, plan)) = outcome {
+            if need_invalidate {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            apply_schedule(hwnd, plan);
+        }
         if msg == WM_TIMER {
             return 0;
         }
@@ -316,35 +441,57 @@ unsafe extern "system" fn proc(
         let (_, hit, _) = message_pointer(hwnd, msg, lp);
         if hit.is_some()
             && HEADERS.with(|h| {
-                h.borrow()
-                    .get(&(hwnd as usize))
-                    .is_some_and(|s| s.alpha.sample(now()) < 0.05)
+                h.try_borrow()
+                    .ok()
+                    .and_then(|map| {
+                        map.get(&(hwnd as usize))
+                            .map(|s| s.alpha.sample(now()) < 0.05)
+                    })
+                    .unwrap_or(false)
             })
         {
             return 0;
         }
     }
     if msg == HEADER_FRAME {
-        HEADERS.with(|h| {
-            if let Some(s) = h.borrow_mut().get_mut(&(hwnd as usize)) {
-                s.frame_queued = false;
-                let time = now();
-                InvalidateRect(hwnd, null(), 0);
-                schedule(hwnd, s, time);
-            }
+        let plan = HEADERS.with(|h| {
+            let Ok(mut map) = h.try_borrow_mut() else {
+                return None;
+            };
+            let s = map.get_mut(&(hwnd as usize))?;
+            s.frame_queued = false;
+            Some(plan_schedule(s, now()))
         });
+        if let Some(plan) = plan {
+            InvalidateRect(hwnd, null(), 0);
+            apply_schedule(hwnd, plan);
+        }
         return 0;
     }
     if msg == WM_PAINT {
         let paint_started = Instant::now();
         let res = DefSubclassProc(hwnd, msg, wp, lp);
-        HEADERS.with(|h| {
-            if let Some(s) = h.borrow_mut().get_mut(&(hwnd as usize)) {
-                if s.moving(now()) {
-                    crate::motion::pace_vsync(hwnd, paint_started, &mut s.frame_queued, HEADER_FRAME);
-                }
-            }
+        let pace = HEADERS.with(|h| {
+            let Ok(map) = h.try_borrow() else {
+                return None;
+            };
+            let s = map.get(&(hwnd as usize))?;
+            s.moving(now()).then_some(s.frame_queued)
         });
+        if let Some(mut frame_queued) = pace {
+            crate::motion::pace_vsync(hwnd, paint_started, &mut frame_queued, HEADER_FRAME);
+            if IsWindow(hwnd) != 0 && !is_destroying(hwnd as usize) {
+                HEADERS.with(|h| {
+                    if let Ok(mut map) = h.try_borrow_mut() {
+                        if let Some(s) = map.get_mut(&(hwnd as usize)) {
+                            if s.moving(now()) {
+                                s.frame_queued = frame_queued;
+                            }
+                        }
+                    }
+                });
+            }
+        }
         return res;
     }
     DefSubclassProc(hwnd, msg, wp, lp)
@@ -419,11 +566,16 @@ mod tests {
                     "painting must not override a delivered pointer event with a global hit test"
                 )
             });
-            HEADERS.with(|h| {
+            let plan = HEADERS.with(|h| {
                 let mut h = h.borrow_mut();
                 let s = h.get_mut(&(hwnd as usize)).unwrap();
                 s.target(true, Some(0), now());
-                schedule(hwnd, s, now());
+                plan_schedule(s, now())
+            });
+            apply_schedule(hwnd, plan);
+            HEADERS.with(|h| {
+                let h = h.borrow();
+                let s = h.get(&(hwnd as usize)).unwrap();
                 assert_eq!(s.period, crate::motion::frame_interval_ms());
                 assert!(s.clock.is_some());
             });
@@ -437,6 +589,252 @@ mod tests {
             });
             DestroyWindow(hwnd);
             assert!(!HEADERS.with(|h| h.borrow().contains_key(&(hwnd as usize))));
+        }
+    }
+    #[test]
+    fn reentrant_visual_and_second_hwnd_paint_during_pace_vsync_never_panics() {
+        let _lock = crate::native_ui_test_lock();
+        struct ReentryProbe {
+            other: HWND,
+            header_free_in_paint: std::cell::Cell<bool>,
+            reentered: std::cell::Cell<bool>,
+        }
+        unsafe extern "system" fn probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            data: usize,
+        ) -> LRESULT {
+            let probe = &*(data as *const ReentryProbe);
+            if msg == WM_PAINT && !probe.reentered.get() {
+                probe.reentered.set(true);
+                probe.header_free_in_paint.set(HEADERS.with(|h| h.try_borrow_mut().is_ok()));
+                let _ = visual(probe.other);
+                SendMessageW(probe.other, WM_NCHITTEST, 0, 0);
+                SendMessageW(probe.other, WM_MOUSEMOVE, 0, (16isize << 16) | 16);
+                SendMessageW(probe.other, WM_PAINT, 0, 0);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            crate::motion::clear_pending_vsync();
+            let make_win = |name: &str| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    crate::model::wide("STATIC").as_ptr(),
+                    crate::model::wide(name).as_ptr(),
+                    WS_POPUP,
+                    -20000,
+                    -20000,
+                    240,
+                    180,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            let hwnd1 = make_win("Lumen header reentry 1");
+            let hwnd2 = make_win("Lumen header reentry 2");
+            assert!(!hwnd1.is_null() && !hwnd2.is_null());
+
+            let probe = Box::new(ReentryProbe {
+                other: hwnd2,
+                header_free_in_paint: false.into(),
+                reentered: false.into(),
+            });
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd1,
+                    Some(probe_proc),
+                    0x50524f42,
+                    &*probe as *const ReentryProbe as usize
+                ),
+                0
+            );
+            let _ = visual(hwnd1);
+            let _ = visual(hwnd2);
+
+            let plan = HEADERS.with(|h| {
+                let mut h = h.borrow_mut();
+                let s = h.get_mut(&(hwnd1 as usize)).unwrap();
+                s.target(true, Some(0), now());
+                s.frame_queued = true;
+                plan_schedule(s, now())
+            });
+            apply_schedule(hwnd1, plan);
+
+            let target2 = hwnd2 as usize;
+            let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ready_bg = ready.clone();
+            let done_bg = done.clone();
+            let sender = std::thread::spawn(move || {
+                ready_bg.wait();
+                SendMessageW(target2 as HWND, WM_NCHITTEST, 0, 0);
+                SendMessageW(target2 as HWND, WM_PAINT, 0, 0);
+                done_bg.store(true, std::sync::atomic::Ordering::Release);
+            });
+            ready.wait();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            SendMessageW(hwnd1, WM_PAINT, 0, 0);
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                let mut msg: MSG = zeroed();
+                PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                std::thread::yield_now();
+            }
+            sender.join().unwrap();
+
+            assert!(probe.reentered.get());
+            assert!(
+                probe.header_free_in_paint.get(),
+                "HEADERS must not be borrowed across DefSubclassProc in WM_PAINT"
+            );
+
+            HEADERS.with(|h| {
+                let _guard = h.borrow_mut();
+                let v = visual(hwnd2);
+                assert!((0.0..=1.0).contains(&v.alpha));
+                SendMessageW(hwnd2, WM_NCHITTEST, 0, 0);
+                SendMessageW(hwnd2, WM_PAINT, 0, 0);
+            });
+
+            RemoveWindowSubclass(hwnd1, Some(probe_proc), 0x50524f42);
+            DestroyWindow(hwnd1);
+            DestroyWindow(hwnd2);
+            crate::motion::clear_pending_vsync();
+        }
+    }
+    #[test]
+    fn ncdestroy_reentrant_visual_does_not_leak_headers_or_resubclass() {
+        let _lock = crate::native_ui_test_lock();
+        struct DestroyProbe {
+            saw_ncdestroy: std::cell::Cell<bool>,
+            was_destroying: std::cell::Cell<bool>,
+        }
+        unsafe extern "system" fn destroy_probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            id: usize,
+            data: usize,
+        ) -> LRESULT {
+            let probe = &*(data as *const DestroyProbe);
+            if msg == WM_NCDESTROY {
+                probe.saw_ncdestroy.set(true);
+                probe.was_destroying.set(is_destroying(hwnd as usize));
+                // Reentrant visual() during WM_NCDESTROY after RemoveWindowSubclass + DefSubclassProc.
+                let v = visual(hwnd);
+                assert!((v.alpha - 1.0).abs() < 0.001);
+                // Must NOT have re-subclassed or inserted into HEADERS.
+                assert_eq!(RemoveWindowSubclass(hwnd, Some(proc), SUBCLASS), 0);
+                RemoveWindowSubclass(hwnd, Some(destroy_probe_proc), id);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                crate::model::wide("STATIC").as_ptr(),
+                crate::model::wide("Lumen header destroy reentry").as_ptr(),
+                WS_POPUP,
+                -20000,
+                -20000,
+                200,
+                160,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let probe = Box::new(DestroyProbe {
+                saw_ncdestroy: false.into(),
+                was_destroying: false.into(),
+            });
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd,
+                    Some(destroy_probe_proc),
+                    0x44535452,
+                    &*probe as *const DestroyProbe as usize
+                ),
+                0
+            );
+            let _ = visual(hwnd);
+            let key = hwnd as usize;
+            assert!(HEADERS.with(|h| h.borrow().contains_key(&key)));
+            DestroyWindow(hwnd);
+            assert!(probe.saw_ncdestroy.get());
+            assert!(probe.was_destroying.get());
+            assert!(!is_destroying(key));
+            assert!(
+                !HEADERS.with(|h| h.borrow().contains_key(&key)),
+                "HEADERS must not leak entry on reentrant visual() during WM_NCDESTROY"
+            );
+        }
+    }
+    #[test]
+    fn unregistered_nchittest_calling_visual_does_not_recurse() {
+        let _lock = crate::native_ui_test_lock();
+        struct HitTestProbe {
+            calls: std::cell::Cell<u32>,
+        }
+        unsafe extern "system" fn hit_probe_proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            data: usize,
+        ) -> LRESULT {
+            let probe = &*(data as *const HitTestProbe);
+            if msg == WM_NCHITTEST {
+                probe.calls.set(probe.calls.get() + 1);
+                let v = visual(hwnd);
+                assert!((v.alpha - 1.0).abs() < 0.001);
+            }
+            DefSubclassProc(hwnd, msg, wp, lp)
+        }
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                crate::model::wide("STATIC").as_ptr(),
+                crate::model::wide("Lumen header hittest recursion").as_ptr(),
+                WS_POPUP,
+                -20000,
+                -20000,
+                200,
+                160,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let probe = Box::new(HitTestProbe { calls: 0.into() });
+            assert_ne!(
+                SetWindowSubclass(
+                    hwnd,
+                    Some(hit_probe_proc),
+                    0x48495452,
+                    &*probe as *const HitTestProbe as usize
+                ),
+                0
+            );
+            // Simulate WindowFromPoint delivering WM_NCHITTEST before hwnd is in HEADERS.
+            let _ = visual_with(hwnd, |h| {
+                SendMessageW(h, WM_NCHITTEST, 0, 0);
+                (false, None, false)
+            });
+            assert_eq!(probe.calls.get(), 1);
+            assert!(HEADERS.with(|h| h.borrow().contains_key(&(hwnd as usize))));
+            assert!(!IN_VISUAL.with(|s| s.borrow().contains(&(hwnd as usize))));
+            RemoveWindowSubclass(hwnd, Some(hit_probe_proc), 0x48495452);
+            DestroyWindow(hwnd);
         }
     }
 }

@@ -511,11 +511,11 @@ rust/zune-jpeg-0.5.15/LICENSE-APACHE
 rust/zune-jpeg-0.5.15/LICENSE-MIT
 rust/zune-jpeg-0.5.15/LICENSE-ZLIB
 
-Rust standard library 1.99.1
+Rust standard library 1.100.1
 License: MIT OR Apache-2.0; component notices apply
 https://github.com/rust-lang/rust
-runtime/rust-1.99.1/LICENSE-MIT
-runtime/rust-1.99.1/LICENSE-APACHE
+runtime/rust-1.100.1/LICENSE-MIT
+runtime/rust-1.100.1/LICENSE-APACHE
 
 lucide-music vendored
 License: ISC; Feather-derived icons MIT

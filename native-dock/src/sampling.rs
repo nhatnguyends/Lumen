@@ -1,4 +1,40 @@
 //! Premultiplied bilinear sprite sampling with continuous subpixel geometry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshVertex {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub u: f32,
+    pub v: f32,
+}
+
+#[derive(Clone, Copy)]
+struct CrumpleTri {
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    avg_z: f32,
+    normal: [f32; 3],
+    backfacing: bool,
+    // Signed crease strength per edge opposite (i0, i1, i2):
+    // >0 = ridge highlight, <0 = valley darkening.
+    edge_crease: [f32; 3],
+}
+
+impl Default for CrumpleTri {
+    fn default() -> Self {
+        Self {
+            i0: 0,
+            i1: 0,
+            i2: 0,
+            avg_z: 0.0,
+            normal: [0.0, 0.0, 1.0],
+            backfacing: false,
+            edge_crease: [0.0; 3],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Target {
     pub bits: *mut u8,
@@ -784,6 +820,431 @@ impl Target {
             }
         }
     }
+
+    pub unsafe fn draw_crumpled_mesh(
+        self,
+        source: &[u8],
+        size: [usize; 2],
+        vertices: &[MeshVertex],
+        cols: usize,
+        rows: usize,
+        opacity: f32,
+        crease_strength: f32,
+    ) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 || cols == 0 || rows == 0 || size[0] == 0 || size[1] == 0 {
+            return;
+        }
+        let expected_verts = (cols + 1).saturating_mul(rows + 1);
+        let expected_bytes = size[0].saturating_mul(size[1]).saturating_mul(4);
+        if vertices.len() < expected_verts || source.len() < expected_bytes {
+            return;
+        }
+        let clip_left = self.clip[0].max(0);
+        let clip_top = self.clip[1].max(0);
+        let clip_right = self.clip[2].min(self.width as i32);
+        let clip_bottom = self.clip[3].min(self.height as i32);
+        if clip_left >= clip_right || clip_top >= clip_bottom {
+            return;
+        }
+
+        let tri_count = cols * rows * 2;
+        let mut stack_tris = [CrumpleTri::default(); 256];
+        let mut heap_tris = if tri_count > 256 {
+            vec![CrumpleTri::default(); tri_count]
+        } else {
+            Vec::new()
+        };
+        let tris: &mut [CrumpleTri] = if tri_count <= 256 {
+            &mut stack_tris[..tri_count]
+        } else {
+            &mut heap_tris[..tri_count]
+        };
+
+        let make_tri = |i0: usize, i1: usize, i2: usize| -> CrumpleTri {
+            let p0 = vertices[i0];
+            let p1 = vertices[i1];
+            let p2 = vertices[i2];
+            let ux = p1.x - p0.x;
+            let uy = p1.y - p0.y;
+            let uz = p1.z - p0.z;
+            let vx = p2.x - p0.x;
+            let vy = p2.y - p0.y;
+            let vz = p2.z - p0.z;
+            let mut nx = uy * vz - uz * vy;
+            let mut ny = uz * vx - ux * vz;
+            let mut nz = ux * vy - uy * vx;
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 1e-6 {
+                nx /= len;
+                ny /= len;
+                nz /= len;
+            } else {
+                nx = 0.0;
+                ny = 0.0;
+                nz = 1.0;
+            }
+            let backfacing = nz < 0.0;
+            if backfacing {
+                nx = -nx;
+                ny = -ny;
+                nz = -nz;
+            }
+            CrumpleTri {
+                i0,
+                i1,
+                i2,
+                avg_z: (p0.z + p1.z + p2.z) * (1.0 / 3.0),
+                normal: [nx, ny, nz],
+                backfacing,
+                edge_crease: [0.0; 3],
+            }
+        };
+
+        let stride = cols + 1;
+        for iy in 0..rows {
+            for ix in 0..cols {
+                let i00 = iy * stride + ix;
+                let i10 = i00 + 1;
+                let i01 = i00 + stride;
+                let i11 = i01 + 1;
+                let base = (iy * cols + ix) * 2;
+                if ((ix + iy) & 1) == 0 {
+                    tris[base] = make_tri(i00, i10, i11);
+                    tris[base + 1] = make_tri(i00, i11, i01);
+                } else {
+                    tris[base] = make_tri(i00, i10, i01);
+                    tris[base + 1] = make_tri(i10, i11, i01);
+                }
+            }
+        }
+
+        let cs = crease_strength.clamp(0.0, 2.0);
+        if cs > 0.001 {
+            let tri_opp_vert = |t: &CrumpleTri, va: usize, vb: usize| -> usize {
+                if t.i0 != va && t.i0 != vb {
+                    t.i0
+                } else if t.i1 != va && t.i1 != vb {
+                    t.i1
+                } else {
+                    t.i2
+                }
+            };
+            let compute_crease = |n_a: [f32; 3], n_b: [f32; 3], va: usize, vb: usize, vc: usize, vd: usize| -> f32 {
+                let dot = (n_a[0] * n_b[0] + n_a[1] * n_b[1] + n_a[2] * n_b[2]).clamp(-1.0, 1.0);
+                let fold = (1.0 - dot).clamp(0.0, 1.0).sqrt();
+                if fold < 0.02 {
+                    return 0.0;
+                }
+                let edge_z = 0.5 * (vertices[va].z + vertices[vb].z);
+                let wings_z = 0.5 * (vertices[vc].z + vertices[vd].z);
+                if edge_z >= wings_z {
+                    fold
+                } else {
+                    -fold
+                }
+            };
+            for iy in 0..rows {
+                for ix in 0..cols {
+                    let base = (iy * cols + ix) * 2;
+                    let even = ((ix + iy) & 1) == 0;
+                    // Diagonal neighbor is always the other triangle in this quad.
+                    let n_diag = tris[base + 1].normal;
+                    let n0 = tris[base].normal;
+                    let (t0_diag_edge, t1_diag_edge) = if even { (1, 2) } else { (0, 1) };
+                    let (va, vb) = if even {
+                        (tris[base].i0, tris[base].i2)
+                    } else {
+                        (tris[base].i1, tris[base].i2)
+                    };
+                    let c_diag = compute_crease(
+                        n0,
+                        n_diag,
+                        va,
+                        vb,
+                        tri_opp_vert(&tris[base], va, vb),
+                        tri_opp_vert(&tris[base + 1], va, vb),
+                    );
+                    tris[base].edge_crease[t0_diag_edge] = c_diag;
+                    tris[base + 1].edge_crease[t1_diag_edge] = c_diag;
+
+                    // Neighbor quads along top, bottom, left, right edges.
+                    // Top edge (i00, i10): always belongs to t0 (edge opposite i11 or i01 -> idx 2 in both).
+                    if iy > 0 {
+                        let nb_idx = ((iy - 1) * cols + ix) * 2 + 1;
+                        let nb = tris[nb_idx];
+                        let va = tris[base].i0;
+                        let vb = tris[base].i1;
+                        tris[base].edge_crease[2] = compute_crease(
+                            tris[base].normal,
+                            nb.normal,
+                            va,
+                            vb,
+                            tris[base].i2,
+                            tri_opp_vert(&nb, va, vb),
+                        );
+                    }
+                    // Bottom edge (i11, i01): always belongs to t1 (edge opposite t1.i0).
+                    if iy + 1 < rows {
+                        let nb_idx = ((iy + 1) * cols + ix) * 2;
+                        let nb = tris[nb_idx];
+                        let t1 = tris[base + 1];
+                        let (va, vb) = (t1.i1, t1.i2);
+                        tris[base + 1].edge_crease[0] = compute_crease(
+                            t1.normal,
+                            nb.normal,
+                            va,
+                            vb,
+                            t1.i0,
+                            tri_opp_vert(&nb, va, vb),
+                        );
+                    }
+                    // Left edge: even -> t1 edge 1 (i00, i01); odd -> t0 edge 1 (i00, i01).
+                    if ix > 0 {
+                        let nb_even = ((ix - 1 + iy) & 1) == 0;
+                        let nb_idx = (iy * cols + (ix - 1)) * 2 + usize::from(!nb_even);
+                        let nb = tris[nb_idx];
+                        let (cur_idx, va, vb) = if even {
+                            (base + 1, tris[base + 1].i2, tris[base + 1].i0)
+                        } else {
+                            (base, tris[base].i2, tris[base].i0)
+                        };
+                        let cur = tris[cur_idx];
+                        tris[cur_idx].edge_crease[1] = compute_crease(
+                            cur.normal,
+                            nb.normal,
+                            va,
+                            vb,
+                            cur.i1,
+                            tri_opp_vert(&nb, va, vb),
+                        );
+                    }
+                    // Right edge: even -> t0 edge 0 (i10, i11); odd -> t1 edge 2 (i10, i11).
+                    if ix + 1 < cols {
+                        let nb_even = ((ix + 1 + iy) & 1) == 0;
+                        let nb_idx = (iy * cols + (ix + 1)) * 2 + usize::from(nb_even);
+                        let nb = tris[nb_idx];
+                        let (cur_idx, e_idx, va, vb) = if even {
+                            (base, 0, tris[base].i1, tris[base].i2)
+                        } else {
+                            (base + 1, 2, tris[base + 1].i0, tris[base + 1].i1)
+                        };
+                        let cur = tris[cur_idx];
+                        tris[cur_idx].edge_crease[e_idx] = compute_crease(
+                            cur.normal,
+                            nb.normal,
+                            va,
+                            vb,
+                            tri_opp_vert(&cur, va, vb),
+                            tri_opp_vert(&nb, va, vb),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Painter's sort back-to-front by average Z (+Z is toward the viewer/light).
+        tris.sort_unstable_by(|a, b| a.avg_z.total_cmp(&b.avg_z));
+
+        // Top-left directional light: L = normalize(-0.45, -0.68, 0.58).
+        let l_len = (0.45_f32 * 0.45 + 0.68 * 0.68 + 0.58 * 0.58).sqrt();
+        let lx = -0.45 / l_len;
+        let ly = -0.68 / l_len;
+        let lz = 0.58 / l_len;
+        // Half-vector H = normalize(L + (0, 0, 1)) for subtle paper sheen.
+        let h_len = (lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0)).sqrt();
+        let hx = lx / h_len;
+        let hy = ly / h_len;
+        let hz = (lz + 1.0) / h_len;
+
+        let sw = size[0] as i32;
+        let sh = size[1] as i32;
+        let sw_f = size[0] as f32;
+        let sh_f = size[1] as f32;
+        let row_bytes = size[0] * 4;
+        let dest = std::slice::from_raw_parts_mut(self.bits, self.width * self.height * 4);
+
+        #[inline]
+        fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+            (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        }
+        #[inline]
+        fn is_top_left(ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+            (ay == by && bx > ax) || by < ay
+        }
+
+        for tri in tris.iter() {
+            let v0 = vertices[tri.i0];
+            let mut v1 = vertices[tri.i1];
+            let mut v2 = vertices[tri.i2];
+            let mut ec = tri.edge_crease;
+            let mut area = edge_fn(v0.x, v0.y, v1.x, v1.y, v2.x, v2.y);
+            if !area.is_finite() || area.abs() < 1e-4 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut v1, &mut v2);
+                ec.swap(1, 2);
+                area = -area;
+            }
+            let inv_area = 1.0 / area;
+
+            let min_x = (v0.x.min(v1.x).min(v2.x).floor() as i32).max(clip_left);
+            let min_y = (v0.y.min(v1.y).min(v2.y).floor() as i32).max(clip_top);
+            let max_x = (v0.x.max(v1.x).max(v2.x).ceil() as i32).min(clip_right);
+            let max_y = (v0.y.max(v1.y).max(v2.y).ceil() as i32).min(clip_bottom);
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+
+            let [nx, ny, nz] = tri.normal;
+            let ndotl = (nx * lx + ny * ly + nz * lz).clamp(0.0, 1.0);
+            let ndoth = (nx * hx + ny * hy + nz * hz).clamp(0.0, 1.0);
+            let lit = ndotl / lz;
+            let back_dim = if tri.backfacing { 0.88 } else { 1.0 };
+            let base_shade =
+                (1.0 + (lit - 1.0) * 0.58 * cs.min(1.2)) * (1.0 - (1.0 - back_dim) * cs.min(1.0));
+            let base_shade = base_shade.clamp(0.38, 1.28);
+            let spec = ndoth.powi(10) * 0.14 * cs;
+            let base_highlight = ((ndotl - lz).max(0.0) * 0.18 + spec) * cs;
+
+            let tl0 = is_top_left(v1.x, v1.y, v2.x, v2.y);
+            let tl1 = is_top_left(v2.x, v2.y, v0.x, v0.y);
+            let tl2 = is_top_left(v0.x, v0.y, v1.x, v1.y);
+
+            let e0_dx = v1.y - v2.y;
+            let e0_dy = v2.x - v1.x;
+            let e1_dx = v2.y - v0.y;
+            let e1_dy = v0.x - v2.x;
+            let e2_dx = v0.y - v1.y;
+            let e2_dy = v1.x - v0.x;
+
+            let px0 = min_x as f32 + 0.5;
+            let py0 = min_y as f32 + 0.5;
+            let mut e0_row = edge_fn(v1.x, v1.y, v2.x, v2.y, px0, py0);
+            let mut e1_row = edge_fn(v2.x, v2.y, v0.x, v0.y, px0, py0);
+            let mut e2_row = edge_fn(v0.x, v0.y, v1.x, v1.y, px0, py0);
+
+            for y in min_y..max_y {
+                let mut e0 = e0_row;
+                let mut e1 = e1_row;
+                let mut e2 = e2_row;
+                let dst_row = y as usize * self.width * 4;
+                for x in min_x..max_x {
+                    let inside = (e0 > 0.0 || (e0 == 0.0 && tl0))
+                        && (e1 > 0.0 || (e1 == 0.0 && tl1))
+                        && (e2 > 0.0 || (e2 == 0.0 && tl2));
+                    if inside {
+                        let w0 = (e0 * inv_area).clamp(0.0, 1.0);
+                        let w1 = (e1 * inv_area).clamp(0.0, 1.0);
+                        let w2 = (1.0 - w0 - w1).clamp(0.0, 1.0);
+
+                        let u = (w0 * v0.u + w1 * v1.u + w2 * v2.u).clamp(0.0, 1.0);
+                        let v = (w0 * v0.v + w1 * v1.v + w2 * v2.v).clamp(0.0, 1.0);
+                        let sx = u * sw_f - 0.5;
+                        let sy = v * sh_f - 0.5;
+                        let ix = sx.floor() as i32;
+                        let iy = sy.floor() as i32;
+                        let fx = sx - ix as f32;
+                        let fy = sy - iy as f32;
+
+                        let x0 = ix.clamp(0, sw - 1) as usize;
+                        let x1 = (ix + 1).clamp(0, sw - 1) as usize;
+                        let y0 = iy.clamp(0, sh - 1) as usize;
+                        let y1 = (iy + 1).clamp(0, sh - 1) as usize;
+
+                        let p00 = y0 * row_bytes + x0 * 4;
+                        let p10 = y0 * row_bytes + x1 * 4;
+                        let p01 = y1 * row_bytes + x0 * 4;
+                        let p11 = y1 * row_bytes + x1 * 4;
+
+                        let a00 = source[p00 + 3];
+                        let a10 = source[p10 + 3];
+                        let a01 = source[p01 + 3];
+                        let a11 = source[p11 + 3];
+                        if (a00 | a10 | a01 | a11) != 0 {
+                            let wx0 = 1.0 - fx;
+                            let wy0 = 1.0 - fy;
+                            let k00 = wx0 * wy0;
+                            let k10 = fx * wy0;
+                            let k01 = wx0 * fy;
+                            let k11 = fx * fy;
+
+                            let sa = a00 as f32 * k00
+                                + a10 as f32 * k10
+                                + a01 as f32 * k01
+                                + a11 as f32 * k11;
+                            let a_out_f = (sa * opacity).clamp(0.0, 255.0);
+                            let a_out = a_out_f.round() as u32;
+                            if a_out > 0 {
+                                let mut shade = base_shade;
+                                let mut highlight = base_highlight;
+                                if cs > 0.001 {
+                                    for (w_opp, c_val) in [(w0, ec[0]), (w1, ec[1]), (w2, ec[2])] {
+                                        if c_val != 0.0 && w_opp < 0.16 {
+                                            let p = 1.0 - w_opp * (1.0 / 0.16);
+                                            let band = p * p * (3.0 - 2.0 * p);
+                                            if c_val < 0.0 {
+                                                shade *= (1.0 + c_val * band * 0.36 * cs.min(1.2))
+                                                    .clamp(0.45, 1.0);
+                                            } else {
+                                                highlight += c_val * band * 0.18 * cs;
+                                            }
+                                        }
+                                    }
+                                }
+                                let sb = source[p00] as f32 * k00
+                                    + source[p10] as f32 * k10
+                                    + source[p01] as f32 * k01
+                                    + source[p11] as f32 * k11;
+                                let sg = source[p00 + 1] as f32 * k00
+                                    + source[p10 + 1] as f32 * k10
+                                    + source[p01 + 1] as f32 * k01
+                                    + source[p11 + 1] as f32 * k11;
+                                let sr = source[p00 + 2] as f32 * k00
+                                    + source[p10 + 2] as f32 * k10
+                                    + source[p01 + 2] as f32 * k01
+                                    + source[p11 + 2] as f32 * k11;
+
+                                let cb = (sb * opacity * shade + highlight * 0.96 * a_out_f)
+                                    .round()
+                                    .clamp(0.0, a_out as f32)
+                                    as u32;
+                                let cg = (sg * opacity * shade + highlight * 0.98 * a_out_f)
+                                    .round()
+                                    .clamp(0.0, a_out as f32)
+                                    as u32;
+                                let cr = (sr * opacity * shade + highlight * a_out_f)
+                                    .round()
+                                    .clamp(0.0, a_out as f32)
+                                    as u32;
+
+                                let dst = dst_row + x as usize * 4;
+                                let inv = 255 - a_out;
+                                dest[dst] =
+                                    (cb + (dest[dst] as u32 * inv + 127) / 255).min(255) as u8;
+                                dest[dst + 1] =
+                                    (cg + (dest[dst + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                                dest[dst + 2] =
+                                    (cr + (dest[dst + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                                if !self.opaque {
+                                    dest[dst + 3] = (a_out + (dest[dst + 3] as u32 * inv + 127) / 255)
+                                        .min(255)
+                                        as u8;
+                                }
+                            }
+                        }
+                    }
+                    e0 += e0_dx;
+                    e1 += e1_dx;
+                    e2 += e2_dx;
+                }
+                e0_row += e0_dy;
+                e1_row += e1_dy;
+                e2_row += e2_dy;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1041,5 +1502,129 @@ mod tests {
                 "shift idx {idx}: area downsampler energy {e:.1} drifted >1% from mean {mean:.1} (rel={rel:.4})"
             );
         }
+    }
+
+    #[test]
+    fn crumpled_mesh_renders_faceted_shading_respects_clip_and_premultiplied_invariants() {
+        let sw = 40usize;
+        let sh = 40usize;
+        let mut src = vec![0u8; sw * sh * 4];
+        for y in 4..36 {
+            for x in 4..36 {
+                let i = (y * sw + x) * 4;
+                // Uniform warm paper interior, transparent 4px border around it.
+                src[i] = 170;
+                src[i + 1] = 200;
+                src[i + 2] = 220;
+                src[i + 3] = 255;
+            }
+        }
+
+        // 1. Flat 5x5 mesh at opacity=0.5 should have zero diagonal seams or cracks.
+        let cols = 5usize;
+        let rows = 5usize;
+        let mut flat_verts = Vec::with_capacity((cols + 1) * (rows + 1));
+        for iy in 0..=rows {
+            let v = iy as f32 / rows as f32;
+            for ix in 0..=cols {
+                let u = ix as f32 / cols as f32;
+                flat_verts.push(MeshVertex {
+                    x: 10.0 + u * 40.0,
+                    y: 10.0 + v * 40.0,
+                    z: 0.0,
+                    u,
+                    v,
+                });
+            }
+        }
+        let mut flat_dst = vec![0u8; 64 * 64 * 4];
+        unsafe {
+            Target {
+                bits: flat_dst.as_mut_ptr(),
+                width: 64,
+                height: 64,
+                clip: [0, 0, 64, 64],
+                opaque: false,
+            }
+            .draw_crumpled_mesh(&src, [sw, sh], &flat_verts, cols, rows, 0.5, 0.0);
+        }
+        for y in 16..44 {
+            for x in 16..44 {
+                let i = (y * 64 + x) * 4;
+                assert!(
+                    flat_dst[i + 3].abs_diff(128) <= 2,
+                    "crack or double-blend seam at ({x},{y}): a={}",
+                    flat_dst[i + 3]
+                );
+            }
+        }
+
+        // 2. Crumpled 5x5 mesh with central ridge, pinched corners, clip rect, and crease_strength=1.0.
+        let mut crumpled_verts = Vec::with_capacity((cols + 1) * (rows + 1));
+        for iy in 0..=rows {
+            let v = iy as f32 / rows as f32;
+            for ix in 0..=cols {
+                let u = ix as f32 / cols as f32;
+                let du = u - 0.5;
+                let dv = v - 0.5;
+                // Diagonal ridge at u - 0.5 = 0: left facets tilt toward top-left light, right facets away.
+                let z = 14.0 * (1.0 - (du * 2.0).abs()) - 6.0 * (dv * 2.0).abs();
+                let pinch = 1.0 - 0.25 * (du * du + dv * dv) * 4.0;
+                crumpled_verts.push(MeshVertex {
+                    x: 32.0 + du * 44.0 * pinch,
+                    y: 32.0 + dv * 44.0 * pinch,
+                    z,
+                    u,
+                    v,
+                });
+            }
+        }
+
+        let sentinel = [11u8, 22, 33, 44];
+        let mut dst = vec![0u8; 64 * 64 * 4];
+        for px in dst.chunks_exact_mut(4) {
+            px.copy_from_slice(&sentinel);
+        }
+        let clip = [12, 12, 52, 52];
+        unsafe {
+            Target {
+                bits: dst.as_mut_ptr(),
+                width: 64,
+                height: 64,
+                clip,
+                opaque: false,
+            }
+            .draw_crumpled_mesh(&src, [sw, sh], &crumpled_verts, cols, rows, 0.85, 1.0);
+        }
+
+        // Outside clip rect and inside transparent 4px texel border must stay untouched.
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                let i = (y as usize * 64 + x as usize) * 4;
+                assert!(
+                    dst[i] <= dst[i + 3] && dst[i + 1] <= dst[i + 3] && dst[i + 2] <= dst[i + 3]
+                        || dst[i..i + 4] == sentinel,
+                    "premultiplied invariant violated at ({x},{y}): {:?}",
+                    &dst[i..i + 4]
+                );
+                if x < clip[0] || x >= clip[2] || y < clip[1] || y >= clip[3] {
+                    assert_eq!(&dst[i..i + 4], &sentinel, "wrote outside clip at ({x},{y})");
+                }
+            }
+        }
+        // Top-left transparent texel border of the mesh stays sentinel.
+        assert_eq!(&dst[(12 * 64 + 12) * 4..(12 * 64 + 12) * 4 + 4], &sentinel);
+
+        // Faceted shading: left-facing slope (x=25, y=32) should be brighter than right-facing slope (x=39, y=32).
+        let left_i = (32 * 64 + 25) * 4;
+        let right_i = (32 * 64 + 39) * 4;
+        assert_ne!(&dst[left_i..left_i + 4], &sentinel);
+        assert_ne!(&dst[right_i..right_i + 4], &sentinel);
+        let left_lum = dst[left_i] as u32 + dst[left_i + 1] as u32 + dst[left_i + 2] as u32;
+        let right_lum = dst[right_i] as u32 + dst[right_i + 1] as u32 + dst[right_i + 2] as u32;
+        assert!(
+            left_lum > right_lum + 30,
+            "expected lit left facet ({left_lum}) brighter than shaded right facet ({right_lum})"
+        );
     }
 }
